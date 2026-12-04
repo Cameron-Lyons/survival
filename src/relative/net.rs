@@ -1,5 +1,3 @@
-#![allow(non_camel_case_types)]
-
 use pyo3::prelude::*;
 
 use crate::constants::clamped_normal_ci_bounds_95;
@@ -88,6 +86,7 @@ fn validate_crude_probability_inputs(
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[pyclass(module = "survival._survival", from_py_object)]
+#[allow(non_camel_case_types)]
 pub enum NetSurvivalMethod {
     EdererI,
     EdererII,

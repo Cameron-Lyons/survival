@@ -340,7 +340,6 @@ fn fast_cox_slices(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn fast_cox_array_view(
     x: ArrayView2<'_, f64>,
     time: ArrayView1<'_, f64>,

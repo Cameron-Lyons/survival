@@ -59,9 +59,7 @@ def test_the_wald_test_compares_coef_with_init(lung, kwargs, expected):
 
 def test_scale_validation_errors(lung):
     fit = r.coxph("Surv(time, status) ~ age + sex", lung)
-    # String scale is rejected.
     with pytest.raises(TypeError, match="scale must be numeric"):
         r.summary_coxph(fit, scale="invalid")
-    # Empty scale is rejected.
     with pytest.raises(ValueError, match="scale must have at least one value"):
         r.summary_coxph(fit, scale=[])

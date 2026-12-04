@@ -38,7 +38,7 @@ pub struct SurvObrienExpansion {
 #[cfg(feature = "python")]
 #[pymethods]
 impl SurvObrienExpansion {
-    #[doc = " Owned NumPy snapshots, avoiding per-element conversion in an R bridge."]
+    #[doc = " Owned NumPy snapshots, avoiding per-element conversion."]
     fn to_arrays<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
         use numpy::IntoPyArray;
         let result = pyo3::types::PyDict::new(py);

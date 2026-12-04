@@ -1086,7 +1086,7 @@ def _subset_coxms_curves(
 
 
 def _bare_strata_label(name: str, terms: Sequence[str] = ()) -> str:
-    """``rx=1`` -> ``1`` and ``a=1, b=x`` -> ``1, x`` (the labels the bridge names curves by).
+    """``rx=1`` -> ``1`` and ``a=1, b=x`` -> ``1, x``.
 
     R joins one ``term=value`` part per curve term with ``", "``. With the term labels
     each known prefix is removed once, so a term holding commas keeps its value whole:
@@ -1158,11 +1158,11 @@ def _subset_survfit(
 
 
 def _survfit_strata_curves(result: Any) -> Any:
-    """The bridge's shape for a stratified ``survfit``: ``{bare level label: curve}``.
+    """A stratified ``survfit`` split into ``{bare level label: curve}``.
 
     ``survfit.formula`` results lay their strata end to end with ``strata`` naming the
-    blocks (R's layout); the R bridge represents them as a named list of per-stratum
-    curves keyed by the bare levels.  Unstratified results are returned as they are.
+    blocks (R's layout); this splits them into per-stratum curves keyed by the bare
+    levels.  Unstratified results are returned as they are.
     """
 
     if not isinstance(result, SurvfitResult | SurvfitMultiStateResult) or not result.strata:
@@ -1177,14 +1177,12 @@ def _survfit_strata_curves(result: Any) -> Any:
 def _subset_survfit_multistate(
     result: SurvfitMultiStateResult,
     state_indices: Any,
-    keep_n_id: bool | None = None,
 ) -> SurvfitMultiStateResult:
     """``fit[, states]`` (``[.survfitms``): keep the selected states (0-based indices).
 
     The transition parts go unless every state is kept in its original order, which is
     also when R records no ``oldstate``.  R keeps ``n.id`` for a stratified object and drops
-    it otherwise (``[.survfitms`` reads ``x$id`` there); ``keep_n_id`` overrides that for
-    the bridge's split curves.
+    it otherwise (``[.survfitms`` reads ``x$id`` there).
     """
 
     if not isinstance(result, SurvfitMultiStateResult):
@@ -1198,18 +1196,16 @@ def _subset_survfit_multistate(
     if any(index < 0 or index >= len(result.states) for index in indices):
         raise IndexError("multi-state survfit state index is out of bounds")
     subset = _derived_survfit(result, _engine_of(result).select_states(indices), time0=result.time0)
-    if keep_n_id is None:
-        keep_n_id = bool(result.strata)
     every_state = indices == list(range(len(result.states)))
     return dataclasses.replace(
         subset,
-        n_id=subset.n_id if keep_n_id else None,
+        n_id=subset.n_id if result.strata else None,
         oldstate=None if every_state else tuple(result.states),
     )
 
 
 def _grouped_survfit_frame(result: Mapping[Any, Any]) -> dict[str, list[Any]]:
-    """The bridge's grouped curves as one table with a ``strata`` column (state-major
+    """Curves keyed by stratum label as one table with a ``strata`` column (state-major
     for multi-state curves, as R's ``summary(fit, data.frame = TRUE)`` lays them out)."""
 
     if result and all(isinstance(curve, SurvfitMultiStateResult) for curve in result.values()):

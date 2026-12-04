@@ -1,5 +1,3 @@
-#![allow(unused_parens)]
-
 use pyo3::prelude::*;
 
 use crate::constants::exp_ci_bounds_95;
@@ -207,12 +205,12 @@ pub fn relative_survival(
         n_events_vec.push(d);
         relative_survival_se.push((rel_surv * rel_surv * var_term).sqrt());
 
-        at_risk -= (time_idx
+        at_risk -= time_idx
             - indices
                 .iter()
                 .take(time_idx)
                 .filter(|&&i| time[i] < t)
-                .count());
+                .count();
         prev_time = t;
     }
 

@@ -4,7 +4,7 @@
 //! The log-likelihood and score are those of R's sweep, bit for bit. A sweep
 //! that meets an extreme risk or a non-finite weight or information entry
 //! returns `None`, and the caller evaluates R's sweep instead, so overflow and
-//! missing values behave as before.
+//! missing values behave as they do there.
 
 use super::*;
 pub(super) use crate::regression::cox_gram::GRAM_MIN_VARIABLES;
