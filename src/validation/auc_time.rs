@@ -42,7 +42,6 @@ impl fmt::Display for TimeDepAUCResult {
 #[pymethods]
 impl TimeDepAUCResult {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         auc: f64,
         time: f64,

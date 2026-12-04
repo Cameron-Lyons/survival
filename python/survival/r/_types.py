@@ -906,7 +906,7 @@ class PyearsResult:
 
     @property
     def group(self) -> list[str]:
-        """The cell labels in column-major order (the reticulate bridge's view)."""
+        """The cell labels in column-major order."""
 
         if not self.dimnames:
             return ["(all)"]

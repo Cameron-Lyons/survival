@@ -110,11 +110,10 @@ fn compared_sweep_order(
     rank: &[usize],
 ) -> (Vec<usize>, Vec<Range<usize>>) {
     let mut order: Vec<usize> = (0..stop.len()).collect();
-    // Stop times are finite or infinite, never NaN.
     order.sort_by(|&a, &b| {
         stop[b]
             .partial_cmp(&stop[a])
-            .unwrap()
+            .expect("stop times are never NaN")
             .then_with(|| status[a].cmp(&status[b]))
             .then_with(|| rank[a].cmp(&rank[b]))
     });
