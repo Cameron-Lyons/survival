@@ -1,6 +1,6 @@
 # Contributing
 
-This repository has two public surfaces that must stay in sync:
+This repository has two public APIs that must stay in sync:
 
 - the Rust crate in `src/`
 - the Python package in `python/survival/`, backed by PyO3 bindings
@@ -9,7 +9,7 @@ Prefer small, domain-scoped changes. Many modules mirror the upstream R
 `survival` package, so behavioral refactors should include focused tests and
 avoid changing established numerical conventions unless the change is explicit.
 
-## Local Setup
+## Local setup
 
 Use `uv` for the Python environment:
 
@@ -25,7 +25,7 @@ uv run --with maturin maturin develop --features extension-module
 ```
 
 Include optional ML bindings when the changed code touches ML or the full
-published Python surface:
+published Python API:
 
 ```sh
 uv run --with maturin maturin develop --features extension-module,ml
@@ -40,7 +40,7 @@ uv run --with maturin maturin build --sdist --locked --release --features extens
 This builds the wheel from the source distribution, so missing packaged sources
 are caught before publishing. CI uses this path for Python 3.11 through 3.14.
 
-## Preparing A Release
+## Preparing a release
 
 Keep the version in `Cargo.toml`, `pyproject.toml` and
 `python/survival/__init__.py` consistent, and put all pending changelog entries
@@ -78,7 +78,7 @@ gh workflow run release.yml --ref main
 Release pins its checked-out commit, creates the matching version tag and GitHub
 release, and explicitly dispatches Publish for both PyPI and crates.io. This
 dispatch is necessary because release events created with `GITHUB_TOKEN` do not
-start other workflows. Publish builds CPython 3.11–3.14 wheels for Linux x86-64
+start other workflows. Publish builds CPython 3.11 to 3.14 wheels for Linux x86-64
 and ARM64, macOS x86-64 and ARM64, and Windows x86-64, together with a source
 distribution.
 
@@ -92,11 +92,11 @@ Use the intended version tag in place of `v2.0.0`. The other manual targets are
 `testpypi`, `pypi` and `crates`; every dispatch requires an existing tag or full
 commit SHA that identifies the same commit as the workflow branch or tag selected
 by `--ref`. Publish rejects mismatches and always checks out the workflow's exact
-commit, keeping executed package code aligned with the run's branch and cache
+commit so executed package code matches the run's branch and cache
 scope. Re-running Release at the same commit also retries the publish
 dispatch. An existing version tag that points to a different commit is refused.
 
-## Feature Golden Path
+## Feature golden path
 
 Run the narrowest command that covers the code you changed, then run the
 relevant broader checks before handing off.
@@ -132,8 +132,8 @@ types, omitted survival rows, and callback serialization. Linux runs the full
 Python suite across every supported Python version and a separate source-tree
 installation. The `r-fixtures-current` job regenerates the formula-expression,
 exact-risk and missing-row references with pinned R 4.5.3 and survival 3.8-12
-and compares every field, allowing numerical differences within relative
-tolerance `1e-9` and absolute tolerance `1e-12`. Other values must match
+and compares every field with relative tolerance `1e-9` and absolute tolerance
+`1e-12` for numerical values. Other values must match
 exactly.
 
 Benchmark or performance-sensitive change:
@@ -190,11 +190,11 @@ The important feature combinations are:
   `extension-module`, so `build.rs` must keep libpython linkage working for
   local tests.
 
-`ComputeBackend::CUDA` (like `OpenCL`, `Metal` and `Vulkan`) is an API enum
-value only: this build implements the CPU backend, and the others report
-themselves unavailable rather than pretending to execute.
+`ComputeBackend::CUDA` (like `OpenCL`, `Metal`, and `Vulkan`) is an API enum
+value only. This build implements the CPU backend, and the other variants report
+themselves unavailable.
 
-## Binding And Stub Workflow
+## Binding and stub workflow
 
 When adding, removing, or renaming a PyO3 binding:
 
@@ -225,7 +225,7 @@ When adding, removing, or renaming a PyO3 binding:
    (from `PATH` or the running interpreter's environment) only to verify that,
    so it fails loudly when ruff is missing or would reformat its output.
 5. Update `python/survival/__init__.py` (and mirror it in `__init__.pyi`) only
-   when the package-level surface changes; `python/survival/sklearn_compat.pyi`
+   when the package-level API changes; `python/survival/sklearn_compat.pyi`
    is still maintained by hand.
 6. Run:
 
@@ -239,12 +239,12 @@ The manifest and `_survival.pyi` are generated; `test_binding_contract.py`
 checks every manifest symbol's stub signature against `inspect.signature` of the
 runtime object, so a stale stub fails the suite.
 
-## Python Module Layout
+## Python module layout
 
 New Python API should live in a domain module rather than adding another
 flattened root export. `python/survival/__init__.py` re-exports only the domain
 modules, the R-style names of `survival.r` and the scikit-learn estimators; the
-surface is domain-oriented:
+API is domain-oriented:
 
 - `core.py`: low-level shared routines and typed input containers
 - `regression.py`: Cox, AFT, competing risks, cure, and recurrent models
@@ -257,7 +257,7 @@ surface is domain-oriented:
 If a module needs many shared helpers, prefer a small private module with a
 leading underscore over duplicating validation or scoring logic.
 
-## Tests To Add
+## Tests to add
 
 Use the smallest test that proves the contract:
 
@@ -279,12 +279,12 @@ Record every difference from R, corrected R defect and deliberately reproduced R
 quirk in `docs/r-compatibility.md`. Keep algorithmic notes on scaling in
 `docs/performance.md`; leave before/after timings in the pull request.
 
-## Style Notes
+## Style notes
 
 - Keep generated files generated and hand-maintained files hand-maintained.
 - Prefer typed input structs in `src/internal/typed_inputs.rs` over repeating
   raw `Vec`/length validation in public internals.
 - Document every `unsafe` block with a concrete `SAFETY:` invariant.
 - Do not advertise feature flags or devices that are placeholders only.
-- Preserve compatibility exports, but mark narrower curated surfaces as the
+- Preserve compatibility exports, but mark narrower curated APIs as the
   preferred API for new code.

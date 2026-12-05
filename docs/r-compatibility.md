@@ -54,14 +54,14 @@ alongside the corrected oracle.
 
 ### Formulas and model matrices
 
-- **Integer literals in penalty terms**: R's `coxph` and `survreg` stop with
+- **Integer literals in penalty terms.** R's `coxph` and `survreg` stop with
   "missing value where TRUE/FALSE needed" for any penalty term whose call holds an
   integer literal, such as `pspline(age^2L)`, `pspline(age, df = 2L)` or
   `frailty(inst + 0L)`. Model-frame names keep the `L` while term labels drop it,
   so `match()` against the term labels returns NA. The port fits them; the
   coefficients take the names R's constructors give (`ps(age^2L)3`,
   `ridge(I(age^2))`).
-- **Strata interactions after a multi-column factor**: R's `predict.coxph` can
+- **Strata interactions after a multi-column factor.** R's `predict.coxph` can
   remove the wrong columns when a strata interaction follows a multi-column
   factor, so linear prediction errors and term predictions can silently use
   different columns. The port uses R's correct `model.matrix.coxph` design
@@ -69,48 +69,48 @@ alongside the corrected oracle.
   curves agree with separate fits within each stratum), and R's
   proportional-hazards test fails for redundant full factor indicators (the
   port's global test agrees with the equivalent treatment-coded model).
-- **`model.matrix.survreg` with strata interactions**: R's method can fail while
+- **`model.matrix.survreg` with strata interactions.** R's method can fail while
   rebuilding the terms. `model_matrix(survreg_fit, data)` builds the prediction
   rows with the fitted contrasts and drops incomplete rows.
 - **`model.matrix` of a `tt()` Cox fit** returns the time-expanded design the fit
   uses, with the transformed `tt()` columns. R's `model.matrix.coxph` rebuilds the
   unexpanded frame, where `tt(x)` is just `x`, which is not the fitted design.
-- **Cox model matrices**: the strata-removal branch of `model.matrix.coxph`
+- **Cox model matrices.** The strata-removal branch of `model.matrix.coxph`
   misspells `contrasts.arg`, so a rebuilt dense frailty loses its first indicator;
   the port keeps the fitted full contrasts. `makepredictcall.pspline` drops the
   original `df` and `penalty = FALSE` options, so a valid small unpenalized basis
   fails under the default `df = 4`; the port keeps the original options and
   fitted boundary knots. R's spline constructor fails on empty input; the port
   returns the fitted columns and assignments with zero rows.
-- **Interaction-only time transforms**: `coxph` counts main-effect terms rather
+- **Interaction-only time transforms.** `coxph` counts main-effect terms rather
   than distinct transform variables, so a `tt()` term that occurs only in an
   interaction can fail; the port runs each distinct transform once.
 
 ### Predictions and residuals
 
-- **Offsets in predictions**: the port includes AFT new-data offsets in the linear
+- **Offsets in predictions.** The port includes AFT new-data offsets in the linear
   predictor (see the [retained reference
   differences](#reference-differences-retained-deliberately)) and consistently
   centers Cox offsets, even for models without coefficients. For models without
   covariate terms, term prediction returns an empty-column matrix where R's method
   errors.
-- **Empty AFT term predictions**: stock AFT term prediction fails on empty new data,
-  when omission leaves zero rows (including entirely omitted new data, in
-  `attrassign()`) and for intercept-only models (in the empty term loop). The port
-  returns a matrix with the selected column names and width and the retained row
-  count, or missing-value padding under `na.exclude`.
-- **All spline inputs missing**: stock prediction raises an empty-derivatives error;
+- Stock AFT term prediction fails on empty new data, when omission leaves zero
+  rows (including entirely omitted new data, in `attrassign()`) and for
+  intercept-only models (in the empty term loop). The port returns a matrix with
+  the selected column names and width and the retained row count, or
+  missing-value padding under `na.exclude`.
+- **All spline inputs missing.** Stock prediction raises an empty-derivatives error;
   the port returns the empty or padded output.
-- **Penalized Cox survival predictions**: the stock penalized wrapper refuses `type
+- **Penalized Cox survival predictions.** The stock penalized wrapper refuses `type
   = "survival"`, before validating a term selector; the port computes the prediction
   from the fitted state.
-- **AFT term labels with standalone strata**: stock AFT prediction passes the full
+- **AFT term labels with standalone strata.** Stock AFT prediction passes the full
   formula terms to `attrassign()` after its model matrix has removed standalone
   strata columns. When strata precede covariates, the remaining columns get
   displaced labels (a `flag` contribution can be labeled `strata(g)`) and a named
   selection can choose the wrong contribution. The port names prediction columns
   from the fitted coefficient assignments.
-- **Grouped predictions and residuals**: stock sparse Cox predictions can be
+- **Grouped predictions and residuals.** Stock sparse Cox predictions can be
   collapsed both in the delegated prediction method and in the penalized method;
   sparse term reconstruction and partial residuals can fail for a one-column dense
   design; and Cox residuals reject logical group vectors through a scalar logical
@@ -118,111 +118,111 @@ alongside the corrected oracle.
   groups (excluded rows are covered under [Cox models](#cox-models)). The R wrapper
   keeps the group labels even where a stock method loses them while dropping a
   one-column matrix.
-- **Null Cox models**: stock expected and survival predictions for a null Cox model
-  fail when multiplying by `NULL` coefficients; the port returns the baseline hazard
-  and its exponential survival.
-- **Empty AFT probability requests**: stock Gaussian, lognormal and t predictions
+- Stock expected and survival predictions for a null Cox model fail when
+  multiplying by `NULL` coefficients; the port returns the baseline hazard and
+  its exponential survival.
+- **Empty AFT probability requests.** Stock Gaussian, lognormal and t predictions
   reject `p = NULL`, and estimated-scale empty predictions with `se.fit = TRUE`
   fail; some fixed-scale predictions keep a nonempty error vector beside an empty
   fit. The port returns empty fit and error matrices of the same width.
 
 ### Cox models
 
-- **Offsets in sequential `anova`**: R's `anova.coxph` refits each intermediate
+- **Offsets in sequential `anova`.** R's `anova.coxph` refits each intermediate
   model with `offset(object$offset)` only when the fit kept `x = TRUE`. A default
   fit with an offset therefore compares a NULL row and a full row that include
   the offset with intermediate rows that do not, and can report negative
   chi-squares. Lung `age + sex + offset(ph.ecog/10)`: R's `age` row has log
   likelihood -667.35 and Chisq -0.62; the port keeps the offset in every row
   (-664.80, Chisq 4.49).
-- **Non-converged variance** (`coxfit6.c`, `coxexact.c`): when iterations run
+- **Non-converged variance** (`coxfit6.c`, `coxexact.c`). When iterations run
   out with `iter.max > 1`, R hands the recomputed information matrix to `chinv2`
   without `cholesky2`, so its variance is not the inverse information. The port
   factors it. Lung `age + sex + ph.ecog`, `iter.max = 2`: R's `var[1, 1]` is
   8.330972e-05 (Efron), the port's 8.588522e-05.
-- **agfit4 center moves**: a center move of more than 709 raises "exp overflow
+- **`agfit4` center moves.** A center move of more than 709 raises "exp overflow
   due to covariates" whenever the running sums are positive. R tests only
   `denom` and carries on with the deaths already added: two tied deaths alone
   at risk with offsets 0 and 1419 give R a log likelihood of -709.5 (the true
   value is -1419), where the port raises; with offsets 0 and 1418 R returns
   -709 and the port -1418.
-- **Exact counting-process fits with a large common offset**: R's front end
+- **Exact counting-process fits with a large common offset.** R's front end
   rejects a common offset of +1,000; the port fits it, giving the fit obtained
   after removing the common shift.
-- **Large stratum offsets**: the port retains each stratum's offset origin
+- **Large stratum offsets.** The port retains each stratum's offset origin
   separately from its smaller covariate effects. Fitting, martingale and score
   residuals and subject survival probabilities therefore agree with the
   unshifted model even for opposite stratum offsets of ±1e308. This retained
   state survives copying and current-version serialization. Event-free data
   return unit survival and zero expected counts without exponentiating risks.
-- **Large coefficient terms and changing risk sets**: the port evaluates
+- **Large coefficient terms and changing risk sets.** The port evaluates
   covariate differences before multiplying by large coefficients. Risk totals
   retain the compensated predictor origin separately from their relative mass,
   so equal-risk multiplicities and case weights survive within-stratum shifts
   near 1e16 and beyond. Exact ties normalize each subset size by its largest
   possible product before accumulating probabilities. Fitting, diagnostics,
   new-data predictions and current-version serialization share these scales.
-- **Stratum-centered Cox predictions**: finite covariate means remain finite
+- **Stratum-centered Cox predictions.** Finite covariate means remain finite
   when their weighted sums overflow. A scaled fallback computes only the affected
   centers, keeping ordinary prediction arithmetic unchanged.
-- **coxph.detail**: extreme risk sets use normalized means and covariances;
+- **`coxph.detail`.** Extreme risk sets use normalized means and covariances;
   R computes `exp(lp)` and overflows. Absolute baseline hazards and weighted
   risk totals may still overflow or underflow when that is their true scale.
-- **Fitted Kalbfleisch–Prentice point estimates**: R computes a baseline survival
+- **Fitted Kalbfleisch-Prentice point estimates.** R computes a baseline survival
   increment before raising it to a subject's risk. It can round to zero or one,
   and tied deaths use a fixed-resolution root solve. For two equal-risk rows,
-  one death and common LP −7, stock 3.8-11 returns 0 instead of 0.5; with
+  one death and common LP -7, stock 3.8-11 returns 0 instead of 0.5; with
   two deaths among four equal-risk rows at LP 20 it returns 0.4971078884.
   The port computes log survival increments and returns 0.5 in both cases.
   It retains R's separate, scale-dependent `vartype=1` variance formula.
   The raw `agsurv` kernel retains its reference arithmetic.
-- **predict(type = "expected" | "survival") with new-data offsets**: the port
+- **`predict(type = "expected" | "survival")` with new-data offsets.** The port
   uses `chaz * exp(x beta + offset)`; R's `predict.coxph` computes
   `chaz * (exp(x beta) + offset)` (`newrisk <- exp(newx %*% coef) + newoffset`).
   Lung `age + offset(sex)`, newdata age = (60, 70), sex = (0, 2), time = 300:
   port 0.12554, 1.15698; R 0.12554, 0.42161.
-- **predict at an extreme offset**: `predict(type = "expected" | "survival",
-  se.fit = TRUE)` at an offset whose `exp()` overflows or underflows (ovarian
-  with offsets 707 / -740) returns finite values; R stops ("NA/NaN/Inf in
-  foreign function call") or returns NaN standard errors.
-- **cox.zph with a ridge penalty**: a diagonal `coxlist2$second` is used as
+- `predict(type = "expected" | "survival", se.fit = TRUE)` at an offset whose
+  `exp()` overflows or underflows (ovarian with offsets 707 / -740) returns
+  finite values; R stops ("NA/NaN/Inf in foreign function call") or returns NaN
+  standard errors.
+- **`cox.zph` with a ridge penalty.** A diagonal `coxlist2$second` is used as
   `diag(second)`. R's `matrix(second, nvar)` recycles it into
   `pmat[i, j] = second[i]`: lung `~ ridge(age, sex, theta = 1)` gives 2.514 on
   1.986 df here and 3.548 in R (2.514 with R patched to `diag()`).
-- **cox.zph with a sparse frailty that is not the last term**: R stops with
+- **`cox.zph` with a sparse frailty that is not the last term.** R stops with
   "subscript out of bounds"; each term gets its own df here.
-- **Collapsed residuals of an na.exclude fit**: `residuals(collapse = TRUE)` and
+- **Collapsed residuals of an `na.exclude` fit.** `residuals(collapse = TRUE)` and
   `predict(collapse =)` pad the excluded rows and sum the fit's rows; R checks a
   padded group vector against the unpadded response and fails in `rowsum` on
   vectors of different lengths.
 - **Stratified scaled Schoenfeld residuals** with several covariates keep
   their strata attribute; R loses it as a side effect of `%*%`.
-- **Tied deaths across strata in `Ccoxcount2`** (`coxcount1.c`): R indexes the
+- **Tied deaths across strata in `Ccoxcount2`** (`coxcount1.c`). R indexes the
   sorted stratum boundaries through original row indices while walking tied
   deaths, which affects counting-process `tt()` expansions with tied stop times.
   The reference checks use distinct stop times, so this case has no R reference.
 
 ### Penalized Cox models (`coxpenal.fit`)
 
-- **Extreme predictor scales**: when large offsets or coefficient contributions
+- **Extreme predictor scales.** When large offsets or coefficient contributions
   require the compensated risk path, the port uses those risks consistently for
   likelihoods, information, residuals and predictions. R's `coxsafe.c` clips
   predictors to [-200, 22]. The port retains that ordinary kernel arithmetic
   outside its extreme-scale fallback, while the fallback preserves finite
   likelihood differences such as -1e16 instead of clipping them to -22.
-- **Hazard between strata**: `coxfit5_c` never resets the hazard at a stratum
+- **Hazard between strata.** `coxfit5_c` never resets the hazard at a stratum
   boundary, so R's martingale residuals of a stratified penalized fit
   (`pspline(age, df = 3) + strata(sex)`) are wrong after the first stratum.
   The coefficients agree; the port computes each stratum's own residuals.
-- **Efron weights in agfit5b**: `agfit5.c:475` adds `risk * weights[p]` to the
+- **Efron weights in `agfit5b`.** `agfit5.c:475` adds `risk * weights[p]` to the
   Efron sum, weighting the tied deaths twice. Weighted `(start, stop]` pspline
   fit: R 0.325129, port 0.325615.
-- **Frailty diagonal in coxfit5**: `coxfit5.c:403` leaves the frailty diagonal
+- **Frailty diagonal in `coxfit5`.** `coxfit5.c:403` leaves the frailty diagonal
   of the information unweighted. With case weights, `age + frailty(inst)` gives
   0.0179368 in R's sparse fit; the port gives R's dense fit, 0.0179446, for
   both. This affects the covariance, frailty variance and degrees of freedom of
   weighted sparse fits, including time-transform frailties.
-- **nocenter with a sparse frailty first**: `coxpenal.fit.R:290` computes the
+- **`nocenter` with a sparse frailty first.** `coxpenal.fit.R:290` computes the
   0/1 column flags on `x` but applies them to `xx`, so R's means and
   `survfit(fit)` depend on the order of the terms (`frailty(inst) + age +
   female`: means (62.46, 0.4038), `survfit(fit)$surv[10]` 0.94156; with the
@@ -233,11 +233,11 @@ alongside the corrected oracle.
   the middle, and its wrapper can return malformed term dimensions), adds the
   fitted frailty contributions and errors (zeros for new data), and supports
   `terms =` and `collapse` with a frailty (R errors).
-- **Penalized time-transform martingale residuals**: R's cleanup can violate the
+- **Penalized time-transform martingale residuals.** R's cleanup can violate the
   risk-set sum identities (nonzero sums within one-event risk sets for
   transformed splines); the port computes the residuals with the ordinary Cox
   kernel at the fitted linear predictors.
-- **vcov of a sparse-only fit**: R's `vcov()` fails because the dense covariance
+- **`vcov` of a sparse-only fit.** R's `vcov()` fails because the dense covariance
   is `NULL`; the port returns an empty dense matrix.
 
 ### Multi-state Cox models (`coxph` on multi-state data, `survfit.coxphms`)
@@ -350,13 +350,13 @@ Curves (`survfit.coxphms`, `coxsurv1-4.c`):
   of the covariance matrix for dfbeta, standardized dfbeta and likelihood
   displacement residuals. Stock R 3.8-12 drops the scale columns from the
   score and multiplies by the full covariance matrix, raising
-  “non-conformable arguments”.
-- **Loglogistic with a zero lower bound**: `survreg.R:130` lists
+  "non-conformable arguments".
+- **Loglogistic with a zero lower bound.** `survreg.R:130` lists
   `"Log logisit"`, so R skips the zero-lower-bound conversion for the
   loglogistic family and errors "Invalid survival times for this distribution"
   on interval data with `l = 0`. The port converts, as for the other log-time
   families.
-- **t-family deviance**: R's `center` is `rowMeans(y)`, which averages the
+- **t-family deviance.** R's `center` is `rowMeans(y)`, which averages the
   status column into interval rows, and its log likelihood takes the log of a
   negative number (`survreg.distributions.R:147-148`). The port centers on the
   interval and evaluates the likelihood; response residuals of interval rows
@@ -384,7 +384,7 @@ Curves (`survfit.coxphms`, `coxsurv1-4.c`):
 - **Frailty terms** are refused by penalty kind; R greps "frailty" in every
   model-frame column name, so it also refuses a ridge/pspline model with a
   covariate named like `frailty_score`.
-- **Empty scale strata**: AFT keeps scale strata after subset or missing-row
+- **Empty scale strata.** AFT keeps scale strata after subset or missing-row
   removal, including zero covariance rows for empty groups. This matches R for
   empty interior strata. A trailing empty level makes R fail assigning scale
   names; R's quantile standard errors and influence residuals infer their column
@@ -392,10 +392,10 @@ Curves (`survfit.coxphms`, `coxsurv1-4.c`):
   penalized fitting tries to invert the intercept-only covariance including the
   empty scale's zero row and column. The port keeps every scale position and
   computes the penalized effective sample size from the observed scales only.
-- **Interval-censored callback fits**: fits with custom callback distributions
-  and interval-censored rows avoid R's unsafe callback C path; the reference
-  checks compare them with R's equivalent built-in families.
-- **Constant design columns**: AFT leaves constant columns unscaled, allowing
+- Fits with custom callback distributions and interval-censored rows avoid R's
+  unsafe callback C path; the reference checks compare them with R's equivalent
+  built-in families.
+- **Constant design columns.** AFT leaves constant columns unscaled, allowing
   nonbinary constants and unused Helmert contrasts to reach the rank-aware solver.
   The fit keeps the design, marks singular coefficients as NA and returns the
   identified fitted values and covariance. R's automatic zero-standard-deviation
@@ -535,14 +535,14 @@ Penalized survreg (`survpenal.fit`, `survreg7.c`):
   compares separate single-group fits. Neither the installed R namespace nor
   its numerical kernels are changed. Initial interval boundaries without
   events or terminal censoring are omitted, following the 3.8-12 grid rule.
-- **Infinite endpoints and near ties**: once R's `aeqSurv` finds a near tie it
+- **Infinite endpoints and near ties.** Once R's `aeqSurv` finds a near tie it
   applies finite cutpoints to every endpoint. Positive infinity then becomes the
   final finite time, and a negative-infinity zero index drops a value before R
   recycles or reconstructs columns, which can change censoring times, scramble
   response rows or give a dimension error. The port leaves nonfinite endpoints and
   their statuses in their own rows. Infinite-origin summary tables keep R's
   undefined arithmetic.
-- Reverse Kaplan–Meier curves remove deaths before censorings at the same
+- Reverse Kaplan-Meier curves remove deaths before censorings at the same
   time. Accumulating the remaining weight directly preserves small censoring
   weights when a much heavier subject dies. For an exhausted weighted risk set,
   rounding on opposite sides of zero can give tiny finite confidence limits in
@@ -561,7 +561,7 @@ Penalized survreg (`survpenal.fit`, `survreg7.c`):
   keep both the largest risk calculations and the smallest squared weight
   in range, the curve retains the original units and may encounter overflow.
 - Splitting an event-free counting-process interval at an interior time
-  preserves the cluster's Kaplan–Meier influence and standard error.
+  preserves the cluster's Kaplan-Meier influence and standard error.
   In survival 3.8-12, where the split time is absent from the output grid,
   the intermediate departure can clear the weight of another active subject
   in that cluster. For the regression case, splitting changes R's standard
@@ -571,7 +571,7 @@ Penalized survreg (`survpenal.fit`, `survreg7.c`):
   filtering, producing the wrong length, and R can access missing `id` or
   `cluster` arguments), and unused levels get empty influence components (some
   R combinations try to set row names on a missing matrix and fail).
-- Grouped Aalen–Johansen residual and pseudo-value tables work for a single
+- Grouped Aalen-Johansen residual and pseudo-value tables work for a single
   requested time. R 3.8-12 calls `col()` on a three-dimensional residual array
   and errors; the port agrees with the same rows of R's successful multi-time
   table. Excluded multi-time residual arrays retain their state and row
@@ -586,7 +586,7 @@ Penalized survreg (`survpenal.fit`, `survreg7.c`):
   whose intervals all end before `start.time`, the subject gets an empty curve
   (R stops in `apply(dt, 2, cumsum)`), and `id` names a newdata column (R
   evaluates it outside newdata: "object 'pid' not found").
-- `coxsurv.fit` Kalbfleisch–Prentice curves: after a terminal death in which the
+- `coxsurv.fit` Kalbfleisch-Prentice curves: after a terminal death in which the
   full weighted risk set dies, R's risk-set subtraction can leave a negative
   rounding residue before a fractional power and return NaN; the port bounds the
   survival increment to [0, 1], giving survival zero.
@@ -625,21 +625,20 @@ counts. Parallel fits preserve the sequential addition order.
 
 ### Population calculations
 
-- **Scalar rate mappings**: stock `survexp` passes literal scalar rate entries
-  to its native kernel without expanding them for multiple rows, which produced
-  incorrect values and a crash. The port expands scalar entries to the row count
-  before integration.
-- **Repeated requested times**: rate-table `survexp` without a response retains
-  duplicate requested times. R 3.8.11 deduplicates the integration grid but
-  selects from it using indices in the original requested grid; repeated
-  earlier requests can select incorrect rows or produce "subscript out of
-  bounds" for grouped fits. Selection here always uses the fitted grid.
+- Stock `survexp` passes literal scalar rate entries to its native kernel
+  without expanding them for multiple rows, which produced incorrect values and
+  a crash. The port expands scalar entries to the row count before integration.
+- Rate-table `survexp` without a response retains duplicate requested times. R
+  3.8.11 deduplicates the integration grid but selects from it using indices in
+  the original requested grid; repeated earlier requests can select incorrect
+  rows or produce "subscript out of bounds" for grouped fits. Selection here
+  always uses the fitted grid.
 - `survexp` with a coxph rate table and an individual method returns values
   when `subset =` or the na.action removes rows (R errors), and a row whose Cox
   response is missing is dropped with the others under `na.omit` (R returns NA
   for it when no other row is removed). `na.exclude` restores removed rows as
   NaN at positions relative to the selected subset.
-- **Cox rate models in the R bridge**: individual offsets enter inside the
+- **Cox rate models in the R bridge.** Individual offsets enter inside the
   exponential, and source rows stay aligned after subset and missing-value
   handling, as in Python. Stratified conditional and Hakulinen cohorts work where
   R 3.8-12 errors while indexing its hazard matrix. A singleton Ederer population
@@ -1139,7 +1138,7 @@ counts. Parallel fits preserve the sequential addition order.
 - Concordance rank tables contain event rows without R's model-frame row labels,
   and new-data stratum counts keep the fitted labels instead of R's integer codes.
 - `Surv` and `Surv2` reject arithmetic, comparisons and reductions as R does, and
-  Python additionally rejects NumPy ufuncs and implicit array conversion. Use
+  Python also rejects NumPy ufuncs and implicit array conversion. Use
   `left.equals(right)` for structural comparison; response objects are
   unhashable and have no truth value.
 - Rate tables canonicalize their axis titles in `dimid`, without R's distinction
@@ -1387,7 +1386,7 @@ of the historical reference JSON files were changed. The differences are:
 These cases remain explicit `xfail(strict=True)` entries (`KNOWN_FAILURES`), so
 a future change in behavior requires review. They are not counted as passing
 comparisons. The Rust fixture adapter also records cases it cannot construct;
-those harness limitations are separate from the Python tests of the same Rust
+those adapter limitations are separate from the Python tests of the same Rust
 engines.
 
 Two fixture transport details are handled by the adapters: CSV factor columns

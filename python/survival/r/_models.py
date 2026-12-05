@@ -182,7 +182,7 @@ def quantile(x: Any, probs: Any = (0.25, 0.5, 0.75), **kwargs: Any) -> QuantileS
     """R's quantile methods for ``Surv`` responses and fitted survival curves.
 
     ``probs`` defaults to the quartiles; ``conf_int``, ``scale`` and ``tolerance``
-    are the curve quantile options. Responses additionally accept ``na_rm``.
+    are the curve quantile options. Responses also accept ``na_rm``.
     """
 
     raise TypeError("quantile requires a Surv response or survfit object")
@@ -1086,11 +1086,11 @@ def _subset_coxms_curves(
 
 
 def _bare_strata_label(name: str, terms: Sequence[str] = ()) -> str:
-    """``rx=1`` -> ``1`` and ``a=1, b=x`` -> ``1, x``.
+    """Convert ``rx=1`` to ``1`` and ``a=1, b=x`` to ``1, x``.
 
     R joins one ``term=value`` part per curve term with ``", "``. With the term labels
     each known prefix is removed once, so a term holding commas keeps its value whole:
-    ``strata(sex, ecog)=sex=1, ecog=0`` -> ``sex=1, ecog=0``. Without them, or for a
+    ``strata(sex, ecog)=sex=1, ecog=0`` becomes ``sex=1, ecog=0``. Without them, or for a
     label they do not spell, any leading ``name=`` of a part goes.
     """
 

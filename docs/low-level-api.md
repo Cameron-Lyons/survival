@@ -84,7 +84,7 @@ weight is fractional. A multistate Cox fit uses subject IDs as its default
 clusters. Set `robust=False` in Python or `robust: Some(false)` in Rust to
 request model-based covariance.
 
-## Direct Kaplan–Meier fitting
+## Direct Kaplan-Meier fitting
 
 `r.survfitKM` fits a prepared factor and a right-censored or counting-process
 `Surv` with the same Rust engine as `r.survfit`, without a model frame.
@@ -407,7 +407,7 @@ asinh_normal = dict(name="Asinh normal", dist="gaussian", trans=np.arcsinh,
 `survregDtest` checks density output at 0.1 through 1 and transform inversion and
 positive finite derivatives at 1 through 10; fitting checks results again on the
 actual observations. Callback exceptions name the callback; Python exceptions
-during native fitting surface as `RuntimeError`, and invalid shapes or values
+during native fitting raise `RuntimeError`, and invalid shapes or values
 detected by Rust as `ValueError`. Pickle, `copy` and `deepcopy` keep custom
 distributions in fitted models when their callables are picklable. Generic serde
 serialization rejects runtime callbacks. Cloned native objects share their
@@ -499,7 +499,7 @@ assert curves.surv.shape == (3, 2)
   prediction risks may be zero, weights finite and nonnegative, and an observed
   risk set with zero weighted risk is refused. Responses and covariates must be
   finite, with `start < stop`.
-- `stype=1` selects Kalbfleisch–Prentice; `stype=2` the exponential of the
+- `stype=1` selects Kalbfleisch-Prentice; `stype=2` the exponential of the
   cumulative hazard with Breslow (`ctype=1`) or Efron (`ctype=2`) ties. Standard
   errors need a finite square `varmat`; `se_fit=False` (or `**{"se.fit": False}`)
   omits them. `cluster`, `position` and `oldid` are accepted and unused, as in R.
@@ -526,7 +526,7 @@ elements share their parent's storage; results and lists pickle. Unused levels,
 zero-column designs and empty trajectories have explicit zero-size outputs.
 
 `r.survfitcoxph_fit` is the older wrapper: `survtype` 1, 2 or 3 selects
-Kalbfleisch–Prentice, Breslow or Efron, `newrisk` is required and `vartype` is
+Kalbfleisch-Prentice, Breslow or Efron, `newrisk` is required and `vartype` is
 ignored, as in R. The Rust `surv_analysis::coxsurv_fit` takes `CoxSurvData` and
 `CoxSurvNewData` with zero-based stratum indices and exposes the optional
 baseline components as `CoxSurvBaselineDetails`; the domain binding

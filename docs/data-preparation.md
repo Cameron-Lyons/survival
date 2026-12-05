@@ -2,7 +2,7 @@
 
 This page covers the R-style data preparation functions in `survival.r`:
 time-dependent data (`tmerge`), date matching (`neardate`), carrying values
-forward (`lvcf`), Fine–Gray expansion (`finegray`) and O'Brien risk-set expansion
+forward (`lvcf`), Fine-Gray expansion (`finegray`) and O'Brien risk-set expansion
 (`survobrien`). Differences from R are listed in
 [R compatibility](r-compatibility.md#data-preparation).
 
@@ -169,9 +169,9 @@ observation and one column per time. An explicit empty request (`times=[]`)
 gives each row zero columns. With exactly one retained observation, the result
 is an empty list, following R's dimension dropping.
 
-## Fine–Gray expansion
+## Fine-Gray expansion
 
-`r.finegray` expands a multi-state response for the Fine–Gray model:
+`r.finegray` expands a multi-state response for the Fine-Gray model:
 
 ```python
 from survival import finegray

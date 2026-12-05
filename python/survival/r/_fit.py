@@ -96,7 +96,7 @@ class _ModelFrame:
     """What R's ``model.frame`` + ``model.matrix`` give a survival model function.
 
     ``x`` is the model matrix without its intercept column, ``names`` its column
-    names, ``assign`` R's ``attrassign`` (term label -> 0-based columns); the
+    names, ``assign`` R's ``attrassign`` (term label to 0-based columns); the
     ``strata``, ``offset``, ``weights``, ``cluster``, ``id`` and ``istate`` specials are
     already row-aligned with ``y`` (after ``subset`` and ``na.action``); ``na_action``
     records the rows the ``na.action`` removed.
