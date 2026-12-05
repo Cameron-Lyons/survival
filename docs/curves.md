@@ -9,12 +9,12 @@ in [R compatibility](r-compatibility.md#survival-curves).
 
 ## Fitting curves
 
-`r.survfit` fits Kaplan–Meier, Turnbull (interval-censored), Aalen–Johansen
+`r.survfit` fits Kaplan-Meier, Turnbull (interval-censored), Aalen-Johansen
 (multi-state) and Cox curves. Formula fits honor `conf_level=`, R's
 `conf_type=` choices and `start_time=` for conditional curves; `survfit0(...)`
 adds the starting row. Right-censored `Surv(time, event)` and counting-process
 `Surv(start, stop, event)` data are supported, with delayed-entry risk sets.
-Factor-valued events produce Aalen–Johansen curves, with subject histories
+Factor-valued events produce Aalen-Johansen curves, with subject histories
 through `id=`, observed initial states through `istate=`, event-type conversion
 through `etype=`, initial distributions through `p0=` and entry counts through
 `entry=True`. With `entry=True`, reporting times include subject entries,
@@ -38,7 +38,7 @@ fields, `dataclasses.asdict(fit)` or `to_arrays()` instead.
 `surv_analysis.survfitkm` accepts NumPy arrays, pandas or Polars columns and
 sequences for right-censored and counting-process curves. It checks status values
 for binary codes, accepts integral floats and releases the GIL during fitting.
-`ctype=1` gives the Nelson–Aalen cumulative hazard. The Rust
+`ctype=1` gives the Nelson-Aalen cumulative hazard. The Rust
 `surv_analysis::nelson_aalen` function reports this hazard at event times with
 unweighted observation counts, including when case weights are close to one.
 
@@ -52,7 +52,7 @@ infinities: negative infinity keeps all rows, positive infinity keeps only
 infinite stop times or reports that all rows were removed. Other routines, such
 as Cox fitting, keep their finite-time contracts.
 
-Aalen–Johansen fits also accept infinite endpoints, with `start < stop` for
+Aalen-Johansen fits also accept infinite endpoints, with `start < stop` for
 counting intervals. Their `start.time` and requested summary times must remain
 finite, as in R. Restricted-mean truncation can be infinite; time-in-state areas
 and their uncertainty retain R's infinite or undefined values when appropriate.
@@ -62,7 +62,7 @@ actual near ties collapse to the earliest time. Nonfinite endpoints stay in thei
 own rows with their statuses. When summing large finite times would overflow, the
 mean magnitude is computed with scaling, so distinct times such as
 `[1e308, 1.1e308, 1.2e308]` stay distinct and counting intervals keep their
-endpoints. The same normalization serves Kaplan–Meier, Cox and log-rank fits.
+endpoints. Kaplan-Meier, Cox, and log-rank fits use the same normalization.
 
 Counting-process KM curves keep every event time, including events on internal
 intervals of a subject. Initial interval boundaries without events or terminal
@@ -74,7 +74,7 @@ error, as R does.
 ## Summaries at requested times
 
 `r.summary_survfit` and `r.model_summary` take R's `times`, `censored`, `extend`,
-`scale`, `rmean` and `dosum` arguments for Kaplan–Meier, Turnbull, Cox and
+`scale`, `rmean` and `dosum` arguments for Kaplan-Meier, Turnbull, Cox and
 multi-state curves.
 
 ```python
@@ -102,7 +102,7 @@ confidence limits and a table of restricted mean time in each state, with the
 common, individual, numeric and omitted restricted-mean options. A requested time
 before the first curve time reports `p0`.
 
-For Aalen–Johansen fits with `influence=True`, restricted-mean standard errors
+For Aalen-Johansen fits with `influence=True`, restricted-mean standard errors
 come from integrating each cluster's retained probability influence before
 combining clusters. This includes truncation between fitted times and extension
 beyond the final observation. Without retained influences, summaries interpolate
@@ -297,7 +297,7 @@ original R group table, including factor order and unused declared levels, in
 
 ## Curves from transition matrices
 
-`survfit` accepts a square matrix whose cell `[i][j]` is a Kaplan–Meier or Cox
+`survfit` accepts a square matrix whose cell `[i][j]` is a Kaplan-Meier or Cox
 curve for the transition from state `i` to state `j`, with `None` for absent
 transitions (R's `survfit.matrix`). All cells must have the same curve class and
 numbers of strata and prediction columns, and at least two transitions are
@@ -359,7 +359,7 @@ supported. The fitted restricted-mean path follows R's infinitesimal jackknife;
 the direct time/status pseudo-value API keeps its delete-one calculation. Tied
 `ctype=2` diagnostics follow R's approximation.
 
-KM and Aalen–Johansen fits keep their missing-data action as `fit.na_action`
+KM and Aalen-Johansen fits keep their missing-data action as `fit.na_action`
 (one-based positions after any subset), which `survfit0`, copies and pickle keep:
 
 | Output | `na.omit` | `na.exclude` |
@@ -390,7 +390,7 @@ result = r.residuals_survfit(fit, times=[2, 3])
 ## Restricted-mean comparisons
 
 `validation.rmst_comparison` (Rust `validation::rmst_comparison`) fits a
-Kaplan–Meier curve per group, computes its restricted mean and uncertainty up to
+Kaplan-Meier curve per group, computes its restricted mean and uncertainty up to
 `tau`, and compares the groups with the smallest label as reference. Observation
 vectors must have equal lengths. `rmst_comparison` and `survmean_curves` accept
 NumPy vectors and release the GIL.
@@ -398,7 +398,7 @@ NumPy vectors and release the GIL.
 ## Log-rank tests
 
 `r.survdiff` and `kernels.survdiff` (Rust `surv_analysis::survdiff`) compute the G-rho family. `rho=0` is the log-rank test;
-nonzero `rho` weights events by the left-continuous Kaplan–Meier survival of
+nonzero `rho` weights events by the left-continuous Kaplan-Meier survival of
 their stratum, `S(t-)^rho`. The native functions also accept counting-process
 data, with the forward KM risk count at `t` equal to the number of starts below
 `t` less the intervals ending before `t`; the formula interface refuses

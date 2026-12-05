@@ -340,7 +340,7 @@ def survfitcoxph_fit(
 ) -> CoxsurvRawResult | CoxsurvRawList:
     """Legacy direct Cox curves. ``vartype`` is unused, as in R's wrapper.
 
-    ``survtype`` selects 1=Kalbfleisch–Prentice, 2=Breslow or 3=Efron.
+    ``survtype`` selects 1=Kalbfleisch-Prentice, 2=Breslow or 3=Efron.
     ``newrisk`` must supply one relative risk per prediction row.
     """
     code = _integer_scalar(survtype, "survtype")
