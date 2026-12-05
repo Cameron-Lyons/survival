@@ -103,49 +103,22 @@ with_missing = r.predict(fit, type="terms", terms=[1, float("nan")], se_fit=True
 
 In Python, `None` omits the argument, a list containing `None` represents logical
 missing values and a numeric NaN is a missing numeric index; NumPy scalars and
-vectors follow the same rules. The R bridge keeps the selector's original type,
-including an explicit `NULL`, so a numeric `NA` selects one missing column and a
-logical `NA` recycles; factor selectors use their level codes. Mixing positive and
-negative indices, unknown names, oversized masks and out-of-range selections raise
+vectors follow the same rules. Mixing positive and negative indices, unknown names, oversized masks and out-of-range selections raise
 R's errors, and integer coercion overflow signals R warnings.
 
 Cox predictions keep R's stricter validation: only valid term names and positive
 integral indices are accepted, also when `terms` accompanies a vector prediction.
-AFT ignores `terms` for other prediction types. An explicit R `terms=NULL` selects
-no Cox term columns, while AFT keeps all columns.
+AFT ignores `terms` for other prediction types.
 
 Prediction columns are named from the fitted coefficient assignments, excluding
 standalone strata terms: `strata(cl) + age + rx` predicts columns `age` and `rx`.
 `model_term_names()` still returns the complete formula labels, including strata.
-The R prediction bridge accepts `na.omit`, `na.exclude`, `na.pass` and `na.fail`
-functions as `na.action`.
 
-## Row labels in R
-
-The R bridge keeps source row labels on Cox and AFT predictions, including custom
-names, Unicode, repeated or reordered subsets and rows restored by `na.exclude`.
-Models keep their labels from before the missing-data action, and repeated subset
-rows get R's `make.unique` suffixes. Automatic row names stay implicit until
-needed. Names that R leaves absent stay absent:
-
-- an unstratified Cox model's stored linear predictor is unnamed without errors,
-  while term matrices name their rows;
-- expected-count predictions name the training fit but leave its errors unnamed,
-  and new-data expected outputs are unnamed;
-- AFT stored response and link fits are unnamed while their errors carry
-  model-matrix row names;
-- scalar new-data quantiles carry subject names, multiple quantiles can carry
-  scale-stratum names, untransformed quantile errors can be unnamed, and a
-  fixed-scale prediction for one subject repeats its name on the quantile errors.
-
-Models saved before row labels were retained cannot recover custom source names;
-their numerical behavior is unchanged.
+## Row labels
 
 For AFT fits built from a response and an indexed design matrix, Python keeps
 the index on stored predictions. When new data have an index, the model matrix
 and predictions keep the labels of the rows retained by the missing-data action.
-The R bridge carries matrix row and column names through the same fit and
-retains missing entries in integer and logical matrices.
 
 ## Grouped predictions and residuals
 
@@ -183,11 +156,7 @@ residuals = r.residuals(fit, type="score", collapse=groups)
   level order survives subsets and saved models; with neither, the call raises an
   error. Schoenfeld and scaled Schoenfeld residuals ignore `collapse`, as in R.
 
-Python returns lists and `PredictResult`; the R methods attach group labels as
-vector names or matrix row names, as plain character vectors, also when a
-one-column matrix is dropped. Empty grouped Cox term matrices keep explicit
-`character(0)` labels, and an all-omitted term result keeps its zero-row shape
-and column names.
+Python returns lists and `PredictResult`, without group labels.
 
 Grouped Cox predictions are summed inside the native call, and term predictions
 allocate one output row per group. Rust callers can use

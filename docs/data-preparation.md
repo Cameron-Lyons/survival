@@ -189,9 +189,7 @@ print(expanded["fgstart"], expanded["fgstop"], expanded["fgwt"])
 String labels use a recognized censor label as the censoring state; pandas
 categoricals keep their declared order. Python evaluates the formula and
 assembles the result; subject checks, time grids, censoring and entry curves and
-the interval expansion run in one native call. The R bridge evaluates its model
-frame once in R, keeps arbitrary transformed and matrix-valued columns, and indexes
-that frame with the returned source rows.
+the interval expansion run in one native call.
 
 - R's weight convention is kept: censoring and entry fits are unweighted, and user
   weights multiply each output row using its source position *within the stratum*,
@@ -236,10 +234,3 @@ builds only the risk sets (`continuous=[]` allowed); Rust callers have
 `validation::survobrien_expand`. A custom transformation is first checked on ten
 values, as in R, then receives one column of one risk set per call and must
 return one value per row.
-
-The R bridge evaluates formulas in R and uses the shared kernel for every
-expansion, including user-defined transformations, protected `I()` terms,
-factor/strata/cluster combinations, formula environments without a data argument
-and subsets. Character continuous terms follow R's rank ordering, and a
-matrix-valued continuous term uses its first column, as in R. Interaction terms
-and unsupported response types are rejected.
