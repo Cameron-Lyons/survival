@@ -474,7 +474,6 @@ pub fn cause_specific_cox(
     cause_specific_cox_fit(&x, n_obs, n_vars, &time, &cause, config, weights.as_deref())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn cause_specific_cox_fit(
     x: &[f64],
     n_obs: usize,

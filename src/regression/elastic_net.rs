@@ -277,7 +277,6 @@ fn linear_predictors(data: &ElasticNetData, beta: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-#[allow(clippy::needless_range_loop)]
 fn compute_cox_gradient_hessian(data: &ElasticNetData, beta: &[f64]) -> (Vec<f64>, Vec<f64>) {
     let mut gradient = vec![0.0; data.p];
     let mut hessian_diag = vec![0.0; data.p];

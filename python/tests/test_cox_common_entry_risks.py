@@ -97,8 +97,7 @@ def test_constant_large_covariate_has_exactly_zero_score(ties, counting):
         iter_max=0,
         method=ties,
     )
-    # Every risk-set mean is exactly the sole covariate value. Routing this
-    # counting input through ordinary agscore previously produced scores of -2.
+    # Every risk-set mean is exactly the sole covariate value.
     np.testing.assert_array_equal(fit.score_residuals(), np.zeros((8, 1)))
     np.testing.assert_array_equal(fit.schoenfeld_residuals().residuals, np.zeros((5, 1)))
     expected, _, _ = _decimal_residuals(

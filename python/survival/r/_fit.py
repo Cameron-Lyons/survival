@@ -944,7 +944,7 @@ def _row_width(values: list[Any]) -> int | None:
 
 
 def _prediction_values(result: Any, as_arrays: bool) -> tuple[Any, Any]:
-    """Read native snapshots for the R bridge, retaining the public list getters."""
+    """Read the fit and its standard errors as native array snapshots or as lists."""
     if as_arrays:
         arrays = result.to_arrays()
         return arrays["fit"], arrays["se_fit"]
