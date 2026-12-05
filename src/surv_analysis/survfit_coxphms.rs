@@ -65,10 +65,10 @@ impl Default for CoxphmsCurveOptions {
     }
 }
 
-/// Cox predictions on the reporting grid prepared by Aalen–Johansen.
+/// Cox predictions on the reporting grid prepared by Aalen-Johansen.
 ///
 /// `baseline` supplies the stacked time grid, observation counts, state labels,
-/// initial distributions and stratum ranges. Its empirical Aalen–Johansen
+/// initial distributions and stratum ranges. Its empirical Aalen-Johansen
 /// probabilities are not the Cox predictions: read `pstate` and `cumhaz` here.
 /// These owned arrays have axes `(time, prediction row, state)` and
 /// `(time, prediction row, transition)` respectively; transitions follow `cmap`.

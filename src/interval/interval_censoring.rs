@@ -197,7 +197,7 @@ pub fn interval_censored_regression(
 /// Supply covariates as a flat row-major array. Censor codes 0 and 1 mean
 /// exact and right-censored at left, 2 means left-censored at right, and 3
 /// means interval-censored between left and right. survival_prob is evaluated
-/// at that endpoint for codes 0–2 and at the interval midpoint for code 3.
+/// at that endpoint for codes 0 to 2 and at the interval midpoint for code 3.
 ///
 /// scale is exp(intercept). shape is the standard deviation of log time for
 /// lognormal, the Weibull or log-logistic shape for those families, and one
@@ -351,7 +351,7 @@ fn turnbull_jump_points(
     (jtimes, mintime)
 }
 
-/// Weighted Kaplan–Meier step on the fixed Turnbull jump grid. Every event
+/// Weighted Kaplan-Meier step on the fixed Turnbull jump grid. Every event
 /// (observed or imputed) lies on a jump. Rows between jumps are right censors.
 fn product_limit_at_jumps(
     order: &[usize],

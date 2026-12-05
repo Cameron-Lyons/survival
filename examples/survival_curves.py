@@ -19,7 +19,7 @@ def main():
     multistate = r.survfit(r.Surv(np.arange(1, 25), endpoint, type="mstate"))
     fig, axes = plt.subplots(2, 2, figsize=(10, 7), layout="constrained")
     plotting.plot_survfit(grouped, ax=axes[0, 0], conf_int=True, conf_style="band", mark_time=True)
-    axes[0, 0].set_title("Kaplan–Meier curves by sex")
+    axes[0, 0].set_title("Kaplan-Meier curves by sex")
     plotting.plot_survfit(grouped, ax=axes[0, 1], fun="cumhaz")
     axes[0, 1].set_title("Cumulative hazards")
     result = plotting.plot_survfit(predicted, ax=axes[1, 0], conf_int=True, conf_style="band")
