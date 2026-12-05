@@ -673,4 +673,37 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn hakulinen_extinction_stays_zero_instead_of_turning_nan() {
+        let baselines = [CoxExpectedBaseline {
+            time: vec![1., 2., 3.],
+            cumhaz: vec![0.1, 0.2, 0.3],
+        }];
+        let cumhaz = |position: usize| {
+            if position == 0 { 0.0 } else { f64::INFINITY }
+        };
+        let evaluator = |_: usize, previous: usize, current: usize| {
+            let log_increment = if current > previous {
+                1000.0
+            } else {
+                f64::NEG_INFINITY
+            };
+            (cumhaz(current), cumhaz(previous), log_increment)
+        };
+        let out = survexp_cox_evaluated(
+            &baselines,
+            &[1.0],
+            &[0],
+            &[0],
+            &[1.0],
+            Some(&[5.0]),
+            None,
+            "hakulinen",
+            Some(&evaluator),
+        )
+        .unwrap();
+        assert_eq!(out.time, vec![1., 2., 3.]);
+        assert_eq!(out.surv, vec![vec![0.0]; 3]);
+    }
 }
