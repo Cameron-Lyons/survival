@@ -53,7 +53,6 @@ pub struct MondrianConformalResult {
 
 #[pyfunction]
 #[pyo3(signature = (time, status, predicted, group_labels, coverage_level=None, min_group_size=None))]
-#[allow(clippy::too_many_arguments)]
 pub fn mondrian_conformal_calibrate(
     time: Vec<f64>,
     status: Vec<i32>,

@@ -55,7 +55,6 @@ fn shifted_exp_eta_with_shift_into(eta: &[f64], weights: &[f64], shift: f64, tar
 }
 
 #[cfg(test)]
-#[allow(clippy::needless_range_loop)]
 fn compute_gradient_hessian_diag_fast(
     data: &FastCoxData,
     beta: &[f64],
@@ -81,7 +80,7 @@ fn compute_gradient_hessian_diag_fast(
     (gradient, hessian_diag)
 }
 
-#[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn compute_gradient_hessian_diag_fast_into(
     data: &FastCoxData,
     beta: &[f64],
@@ -247,7 +246,6 @@ fn apply_edpp_screening_into(
     }));
 }
 
-#[allow(clippy::needless_range_loop)]
 fn compute_cox_deviance(data: &FastCoxData, beta: &[f64]) -> f64 {
     let mut eta = vec![0.0; data.n];
     let mut exp_eta = vec![0.0; data.n];

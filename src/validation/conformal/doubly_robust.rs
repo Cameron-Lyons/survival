@@ -188,7 +188,6 @@ fn compute_dr_conformity_scores(
 
 #[pyfunction]
 #[pyo3(signature = (time, status, predicted, coverage_level=None, cutoff=None, seed=None, trim=None))]
-#[allow(clippy::too_many_arguments)]
 pub fn doubly_robust_conformal_calibrate(
     time: Vec<f64>,
     status: Vec<i32>,

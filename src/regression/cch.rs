@@ -811,7 +811,6 @@ fn finish(computation: CchComputation, metadata: CchMetadata) -> CchFitResult {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[doc = " R's `cch`: a Cox model fitted to case-cohort data, with the variance of the"]
 #[doc = " chosen method."]
 pub fn cch(data: CchData, options: CchOptions) -> SurvivalResult<CchFitResult> {

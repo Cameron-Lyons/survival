@@ -19,7 +19,6 @@ pub struct ConformalSurvivalDistribution {
 
 #[pyfunction]
 #[pyo3(signature = (time_points, survival_probs_calib, time_calib, status_calib, survival_probs_new, coverage_level=None))]
-#[allow(clippy::too_many_arguments)]
 pub fn conformalized_survival_distribution(
     time_points: Vec<f64>,
     survival_probs_calib: Vec<Vec<f64>>,

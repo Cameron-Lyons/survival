@@ -160,7 +160,6 @@ fn pyears3b(
 /// in parallel into their own terms, which are then added to the shared sums in
 /// parallel over output times but in subject order. Each sum is therefore the one
 /// R's sequential loop computes, bit for bit.
-#[allow(clippy::too_many_arguments)]
 fn pyears3b_in_blocks(
     conditional: bool,
     table: &PystepTable<'_>,

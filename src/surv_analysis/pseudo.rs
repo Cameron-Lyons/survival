@@ -283,7 +283,6 @@ fn prepare_times(times: &[f64], timefix: bool) -> SurvivalResult<Vec<f64>> {
     Ok(times)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn survfitresid(
     data: &SurvfitKMData,
     options: &SurvfitKMOptions,

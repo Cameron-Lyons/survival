@@ -825,7 +825,7 @@ def _cox_fit_diagnostic_messages(
     *,
     offset_centered: bool = True,
 ) -> list[str]:
-    """The convergence warnings of R's Cox fitters for an engine fit (also the R bridge's).
+    """The convergence warnings of R's Cox fitters for an engine fit.
 
     ``infs = |u %*% imat|``, with the fitter's model-based variance (the naive one of a
     robust fit): after the iterations ran out the fit may be infinite; a converged fit
@@ -2461,8 +2461,8 @@ def residuals_coxph(
     )
     if not with_group_names:
         return output
-    # The R bridge's labels: R names the rows as names(object$residuals) and the partial
-    # residuals' columns by term, with attr(, "constant") unless naresid padded them.
+    # R names the rows as names(object$residuals) and the partial residuals' columns by
+    # term, with attr(, "constant") unless naresid padded them.
     labelled: dict[str, Any] = {"values": output, "group_names": group_names}
     if group_names is None:
         labelled["row_names"] = _fitted_row_labels(fit._prediction_rows, fit.n, fit.na_action)
@@ -2894,8 +2894,7 @@ def cox_zph(
         transform_arg = transform_name
     elif callable(transform):
         name = getattr(transform, "__name__", "")
-        # A lambda or a callable without a name is "user"; other names (the R bridge's
-        # deparsed label among them) are kept.
+        # A lambda or a callable without a name is "user"; other names are kept.
         transform_name = name if isinstance(name, str) and name and name[0] != "<" else "user"
         times = fit.fit.time if multistate else fit.y.time
         transform_arg = [float(value) for value in transform(list(times))]
