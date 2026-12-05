@@ -1,5 +1,6 @@
 use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::dist::qnorm;
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::FloatVec;
 use crate::internal::validation::validate_length;
 use pyo3::prelude::*;
@@ -240,6 +241,7 @@ pub fn survfit_confint(
 }
 
 #[doc = " Python binding of [`survfit_confint`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "survfit_confint")]
 #[pyo3(signature = (p, se, logse=true, conf_type="log", conf_int=0.95, selow=None, ulimit=true))]
 #[allow(clippy::too_many_arguments)]

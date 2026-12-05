@@ -11,6 +11,7 @@ pub enum GroupingMethod {
     Automatic,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl GroupingMethod {
     #[new]
@@ -36,6 +37,7 @@ pub enum LinkageType {
     Ward,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl LinkageType {
     #[new]
@@ -158,14 +160,17 @@ impl VariableGroupingResult {
         )
     }
 
+    #[cfg(feature = "python")]
     fn get_group(&self, group_id: usize) -> Option<FeatureGroup> {
         self.groups.iter().find(|g| g.group_id == group_id).cloned()
     }
 
+    #[cfg(feature = "python")]
     fn get_feature_group(&self, feature_idx: usize) -> Option<usize> {
         self.feature_to_group.get(feature_idx).copied()
     }
 
+    #[cfg(feature = "python")]
     fn get_group_by_feature(&self, feature_idx: usize) -> Option<FeatureGroup> {
         let group_id = self.feature_to_group.get(feature_idx)?;
         self.get_group(*group_id)

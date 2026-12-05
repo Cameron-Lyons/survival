@@ -1,4 +1,6 @@
-use super::survfit_summary::{RmeanOption, survfit0_aj, survfit0_aj_rows};
+#[cfg(feature = "python")]
+use super::survfit_summary::survfit0_aj_rows;
+use super::survfit_summary::{RmeanOption, survfit0_aj};
 use super::survfitaj::{SurvfitAJInfluence, SurvfitAJResult};
 use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::validation::{validate_finite, validate_no_nan};
@@ -21,6 +23,7 @@ pub fn survmean_aj(
     )
 }
 
+#[cfg(feature = "python")]
 pub(crate) fn survmean_coxms(
     fit: &SurvfitAJResult,
     ndata: usize,
@@ -357,6 +360,7 @@ fn summary_index(
     index
 }
 
+#[cfg(feature = "python")]
 pub(crate) fn summary_rows(
     fit: &SurvfitAJResult,
     times: Option<&[f64]>,

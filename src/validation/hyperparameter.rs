@@ -1,5 +1,7 @@
 use crate::constants::{DIVISION_FLOOR, same_time};
-use crate::internal::statistical::{concordance_index_with_horizon, two_sided_normal_quantile};
+use crate::internal::statistical::concordance_index_with_horizon;
+#[cfg(any(test, feature = "python"))]
+use crate::internal::statistical::two_sided_normal_quantile;
 use crate::internal::validation::{validate_binary_i32, validate_finite, validate_non_negative};
 use pyo3::prelude::*;
 use rayon::prelude::*;
@@ -13,6 +15,7 @@ fn value_error(message: impl Into<String>) -> PyErr {
     PyErr::new::<pyo3::exceptions::PyValueError, _>(message.into())
 }
 
+#[cfg(any(test, feature = "python"))]
 fn validate_alpha_quantile(alpha: f64) -> PyResult<f64> {
     two_sided_normal_quantile(alpha)
         .ok_or_else(|| value_error("alpha must be finite and between 0 and 1"))
@@ -179,6 +182,7 @@ impl HyperparameterResult {
         )
     }
 
+    #[cfg(feature = "python")]
     fn get_param(&self, name: &str) -> Option<f64> {
         self.best_params
             .iter()
@@ -379,6 +383,7 @@ impl BenchmarkResult {
         )
     }
 
+    #[cfg(feature = "python")]
     fn ranking(&self) -> Vec<(String, usize)> {
         let mut indexed: Vec<(usize, f64)> = self.c_indices.iter().copied().enumerate().collect();
         indexed.sort_by(|(_, a), (_, b)| b.total_cmp(a));
@@ -513,6 +518,7 @@ impl NestedCVResult {
         )
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn confidence_interval(&self, alpha: f64) -> PyResult<(f64, f64)> {
         let z = validate_alpha_quantile(alpha)?;
         let margin = z * self.std_score / (self.outer_scores.len() as f64).sqrt();

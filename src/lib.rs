@@ -1,5 +1,3 @@
-#![cfg_attr(not(feature = "python"), allow(dead_code, unused_imports))]
-
 #[cfg(not(feature = "python"))]
 extern crate self as pyo3;
 

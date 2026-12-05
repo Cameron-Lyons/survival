@@ -182,6 +182,7 @@ impl SuperLearnerResult {
         )
     }
 
+    #[cfg(feature = "python")]
     fn best_model(&self) -> (String, f64) {
         let (idx, &max_c) = self
             .individual_c_indices

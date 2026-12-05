@@ -1,7 +1,11 @@
+#[cfg(feature = "python")]
+use super::survfit_aj_summary::survmean_coxms;
+#[cfg(feature = "python")]
 use super::survfit_aj_summary::{
-    AJMeanTable, summary_rows, summary_survfit_aj_with_counts, survmean_aj, survmean_coxms,
+    AJMeanTable, summary_rows, summary_survfit_aj_with_counts, survmean_aj,
 };
 use super::survfit_confint::{ConfType, survfit_confint, validate_conf_int};
+#[cfg(feature = "python")]
 use super::survfit_summary::{RmeanOption, survfit0_aj_rows};
 use super::survfitkm::{
     check_curve_indices, curve_ranges, rows_by_curve, select_items, strata_index, survflag,
@@ -12,6 +16,7 @@ use crate::data_prep::{SubsetRenumbering, aeq_counting, first_appearance_codes};
 use crate::error::{SurvivalError, SurvivalResult};
 #[cfg(feature = "python")]
 use crate::internal::numpy_utils::readonly_view;
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatVec, IntVec};
 use crate::internal::sorting::ordered_subset;
 use crate::internal::validation::{
@@ -430,10 +435,10 @@ impl SurvfitAJResult {
     }
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl SurvfitAJResult {
     #[doc = " Pickle and copy support (see `internal::pickle`)."]
-    #[cfg(feature = "python")]
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<crate::internal::pickle::Reduced<'py>> {
         crate::internal::pickle::reduce(py, self)
     }
@@ -490,7 +495,6 @@ impl SurvfitAJResult {
     #[doc = " ndata, nstate)` and `p0` has a row per curve.  The rows run over the"]
     #[doc = " curves fastest, then the newdata rows, then the states.  The table is"]
     #[doc = " one pass over `pstate`, read in place."]
-    #[cfg(feature = "python")]
     #[pyo3(signature=(pstate, p0, scale=1.0, rmean="common"))]
     fn mean_table_data(
         &self,
@@ -1526,6 +1530,7 @@ pub fn survfitaj(
 }
 
 #[doc = " Python binding of [`survfitaj`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "survfitaj")]
 #[pyo3(signature = (time, state, states, start=None, weights=None, strata=None, id=None, istate=None, istate_levels=None, cluster=None, se_fit=true, conf_int=0.95, conf_type="log", influence=false, start_time=None, p0=None, entry=false, time0=false, timefix=true))]
 #[allow(clippy::too_many_arguments)]

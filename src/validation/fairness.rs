@@ -30,6 +30,7 @@ impl FairnessMetrics {
         )
     }
 
+    #[cfg(feature = "python")]
     fn is_fair(&self, threshold: f64) -> bool {
         self.demographic_parity.abs() < threshold && self.equalized_odds.abs() < threshold
     }

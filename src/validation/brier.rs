@@ -287,6 +287,7 @@ pub fn brier(input: BrierInput<'_>) -> SurvivalResult<BrierResult> {
 /// writes the `columns` event probabilities at `outcomes.times[i]`. Each row is
 /// scored as it is filled, so memory stays one row per thread and the result's
 /// `phat` is empty. Errors are those of [`brier`] on the stored rows, in its order.
+#[cfg(any(test, feature = "python"))]
 pub(crate) fn brier_of_rows<F>(
     outcomes: BrierOutcomes<'_>,
     columns: usize,

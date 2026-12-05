@@ -1,4 +1,5 @@
 use pyo3::prelude::*;
+#[cfg(any(test, feature = "python"))]
 use rayon::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -69,6 +70,7 @@ impl DeepPAMMConfig {
     }
 }
 
+#[cfg(any(test, feature = "python"))]
 fn compute_bspline_basis(t: f64, knots: &[f64], degree: usize) -> Vec<f64> {
     let n_basis = knots.len() - degree - 1;
     if n_basis == 0 {
@@ -127,6 +129,7 @@ fn create_knot_sequence(min_t: f64, max_t: f64, num_knots: usize, degree: usize)
     knots
 }
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct DeepPAMMModel {
@@ -142,6 +145,7 @@ pub struct DeepPAMMModel {
 
 #[pymethods]
 impl DeepPAMMModel {
+    #[cfg(any(test, feature = "python"))]
     fn predict_hazard(
         &self,
         covariates: Vec<Vec<f64>>,
@@ -190,6 +194,7 @@ impl DeepPAMMModel {
         Ok(hazards)
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn predict_survival(
         &self,
         covariates: Vec<Vec<f64>>,
@@ -220,6 +225,7 @@ impl DeepPAMMModel {
         Ok(survival)
     }
 
+    #[cfg(feature = "python")]
     fn predict_cumulative_hazard(
         &self,
         covariates: Vec<Vec<f64>>,
@@ -250,6 +256,7 @@ impl DeepPAMMModel {
         Ok(cumhaz)
     }
 
+    #[cfg(feature = "python")]
     fn get_baseline_hazard(&self, times: Vec<f64>) -> PyResult<Vec<f64>> {
         let baseline: Vec<f64> = times
             .iter()
@@ -267,6 +274,7 @@ impl DeepPAMMModel {
         Ok(baseline)
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn get_time_intervals(&self) -> Vec<f64> {
         self.time_intervals.clone()
     }

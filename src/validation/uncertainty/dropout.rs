@@ -61,6 +61,7 @@ impl UncertaintyResult {
         )
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn total_uncertainty(&self) -> Vec<f64> {
         self.epistemic_uncertainty
             .iter()

@@ -1,4 +1,5 @@
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::FloatVec;
 use ndarray::Array2;
 use pyo3::prelude::*;
@@ -360,6 +361,7 @@ impl RateTable {
     }
 
     #[doc = " Construct from R's attributes; `types` are R's integer codes 1-4."]
+    #[cfg(feature = "python")]
     #[new]
     #[pyo3(signature = (dims, dimid, dimnames, cutpoints, types, rates))]
     fn new(
@@ -389,11 +391,13 @@ impl RateTable {
     }
 
     #[doc = " R's integer type codes, one per dimension."]
+    #[cfg(feature = "python")]
     fn type_codes(&self) -> Vec<i64> {
         self.types.iter().map(|t| i64::from(t.code())).collect()
     }
 
     #[doc = " Match all declared factor levels, including unused levels, to one-based codes."]
+    #[cfg(feature = "python")]
     #[pyo3(name = "match_levels")]
     fn match_levels_py(&self, dimension: usize, labels: Vec<String>) -> PyResult<Vec<usize>> {
         Ok(self.match_levels(dimension, &labels)?)
@@ -405,6 +409,7 @@ impl RateTable {
     }
 
     #[doc = " The rate at a zero-based multi-index (`None` when out of range)."]
+    #[cfg(feature = "python")]
     #[pyo3(name = "rate")]
     fn rate_py(&self, index: Vec<usize>) -> Option<f64> {
         self.rate(&index)

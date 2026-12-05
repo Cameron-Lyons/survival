@@ -1,15 +1,23 @@
+#[cfg(feature = "python")]
 use super::{
-    Basehaz, CoxNewData, CoxPHFit, CoxPrediction, CoxSurvfitCurve, CoxTermsPrediction, CoxphData,
-    CoxphOptions, PredictReference, SurvfitOptions, default_assign,
+    Basehaz, CoxNewData, CoxPrediction, CoxSurvfitCurve, CoxTermsPrediction, PredictReference,
+    SurvfitOptions, default_assign,
 };
-use crate::error::{SurvivalError, SurvivalResult};
+use super::{CoxPHFit, CoxphData, CoxphOptions};
+use crate::error::SurvivalError;
+#[cfg(feature = "python")]
+use crate::error::SurvivalResult;
+#[cfg(feature = "python")]
 use crate::internal::matrix::matrix_rows;
 use crate::internal::numpy_utils::{FloatMatrix, FloatVec, IntVec};
 #[cfg(feature = "python")]
 use crate::internal::validation::validate_length;
 use crate::regression::cox_optimizer::TieMethod;
+#[cfg(feature = "python")]
 use crate::regression::coxph_diagnostics::SchoenfeldResiduals;
+#[cfg(feature = "python")]
 use crate::validation::BrierResult;
+#[cfg(feature = "python")]
 use crate::validation::brier::BrierOutcomes;
 use pyo3::prelude::*;
 
@@ -75,6 +83,7 @@ impl CoxSurvfitCurve {
     }
 }
 
+#[cfg(feature = "python")]
 pub(crate) fn newdata_from_python(
     x: Option<FloatMatrix>,
     strata: Option<IntVec>,
@@ -99,10 +108,10 @@ pub(crate) fn newdata_from_python(
     }))
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl CoxPHFit {
     #[doc = " Pickle and copy support (see `internal::pickle`)."]
-    #[cfg(feature = "python")]
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<crate::internal::pickle::Reduced<'py>> {
         crate::internal::pickle::reduce(py, self)
     }
@@ -316,7 +325,6 @@ impl CoxPHFit {
         })?)
     }
 
-    #[cfg(feature = "python")]
     #[doc = " `residuals(fit, type = \"martingale\", weighted, collapse)`."]
     #[pyo3(name = "martingale_residuals", signature = (weighted = false, collapse = None))]
     fn martingale_residuals_py<'py>(

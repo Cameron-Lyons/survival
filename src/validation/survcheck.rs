@@ -522,6 +522,7 @@ pub fn survcheck(input: &SurvCheckInput<'_>) -> SurvivalResult<SurvCheckResult> 
 
 #[doc = " Python entry point.  `istate` holds 1-based codes into `istate_levels`"]
 #[doc = " (defaulting to the sorted distinct codes, as labels)."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "survcheck")]
 #[pyo3(signature = (id, time2, status, states, time1=None, istate=None, istate_levels=None, istate0="(s0)", censor_label="censored", timefix=true))]
 #[allow(clippy::too_many_arguments)]

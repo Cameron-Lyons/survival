@@ -1,3 +1,4 @@
+#[cfg(feature = "python")]
 use crate::data_types::{FloatVec, IntVec};
 use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::dist::qnorm;
@@ -149,6 +150,7 @@ pub fn royston(input: &RoystonInput<'_>) -> SurvivalResult<RoystonResult> {
 
 #[doc = " Python entry point: `royston(eta, time, status, loglik, n_event,"]
 #[doc = " n_coef, entry_times=None, ties=True, adjust=False)`."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "royston")]
 #[pyo3(signature = (eta, time, status, loglik, n_event, n_coef, entry_times=None, ties=true, adjust=false))]
 #[allow(clippy::too_many_arguments)]

@@ -1,6 +1,9 @@
-use super::id_value::{IdValue, SubjectId, first_appearance_codes};
+#[cfg(feature = "python")]
+use super::id_value::IdValue;
+use super::id_value::{SubjectId, first_appearance_codes};
 use super::neardate::{NeardateBest, neardate};
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{BoolVec, FloatVec};
 use crate::internal::validation::{validate_finite, validate_length};
 use pyo3::prelude::*;
@@ -454,6 +457,7 @@ pub fn tmerge_step<I: SubjectId>(
 #[doc = " Python entry point of [`tmerge_step`].  `prior` is the existing numeric"]
 #[doc = " variable for `cumtdc` and `default` its value for rows without an"]
 #[doc = " update (`NaN` for `NA`)."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "tmerge_step")]
 #[pyo3(signature = (id, start, stop, update_id, update_time, kind, value=None, missing=None, prior=None, default=f64::NAN, delay=0.0, na_rm=true, check_ids=true))]
 #[allow(clippy::too_many_arguments)]

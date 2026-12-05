@@ -17,6 +17,7 @@ pub enum GBSurvLoss {
     Huber,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl GBSurvLoss {
     #[new]

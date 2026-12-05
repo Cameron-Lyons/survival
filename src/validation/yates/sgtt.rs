@@ -1,5 +1,6 @@
 use super::{YatesContrast, estimates, quadratic_form, transpose};
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatRows, FloatVec};
 use crate::internal::qr::{LinpackLeastSquares, LinpackQr};
 use crate::internal::validation::{validate_finite, validate_length};
@@ -140,6 +141,7 @@ pub fn yates_sgtt(input: &YatesSgttInput<'_>) -> SurvivalResult<YatesSgttResult>
 }
 
 #[doc = " Python entry point for the native SAS hypothesis construction."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "yates_sgtt")]
 #[pyo3(signature = (x, assign, adjustment_terms, beta, vmat, coefficient_assign, test_terms, sigma2=None, include_intercept=true))]
 #[allow(clippy::too_many_arguments)]

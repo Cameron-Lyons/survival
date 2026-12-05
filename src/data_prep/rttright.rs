@@ -1,5 +1,7 @@
 use super::aeq_surv::aeq_surv;
-use super::id_value::{IdValue, SubjectId, first_appearance_codes};
+#[cfg(feature = "python")]
+use super::id_value::IdValue;
+use super::id_value::{SubjectId, first_appearance_codes};
 use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::risk_weight::{RiskWeight, needs_exact_updates};
 use crate::internal::validation::{validate_finite, validate_length, validate_non_negative};
@@ -395,6 +397,7 @@ pub fn rttright<I: SubjectId>(input: RttrightInput<'_, I>) -> SurvivalResult<Rtt
 }
 
 #[doc = " Python entry point of [`rttright`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "rttright")]
 #[pyo3(signature = (time, status, start=None, strata=None, weights=None, id=None, times=None, timefix=true, renorm=true))]
 #[allow(clippy::too_many_arguments)]

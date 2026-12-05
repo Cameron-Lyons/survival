@@ -1,9 +1,11 @@
 use ndarray::{Array2, ArrayView2};
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
 use super::{SurvfitAJResult, SurvfitKMResult};
 use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::expm::survexpm;
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatMatrix, IntVec};
 use crate::internal::validation::{validate_finite, validate_length};
 
@@ -291,6 +293,7 @@ pub fn survfit_matrix(
     Ok(out)
 }
 
+#[cfg(feature = "python")]
 #[pyfunction(name = "survfit_matrix")]
 #[pyo3(signature = (curves, from_state, to_state, states, p0=None, method="discrete", start_time=None))]
 #[allow(clippy::too_many_arguments)]

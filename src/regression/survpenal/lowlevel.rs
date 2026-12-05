@@ -1,8 +1,14 @@
 use super::{SurvpenalData, SurvpenalFit, SurvpenalOptions};
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(any(test, feature = "python"))]
 use crate::internal::matrix::matrix_rows;
-use crate::regression::coxpenal::{CoxPenalty, ModelTerm, PenaltyHistory};
-use crate::regression::parametric_survival::{SurvregControl, SurvregData};
+#[cfg(feature = "python")]
+use crate::regression::coxpenal::CoxPenalty;
+use crate::regression::coxpenal::{ModelTerm, PenaltyHistory};
+#[cfg(feature = "python")]
+use crate::regression::parametric_survival::SurvregControl;
+use crate::regression::parametric_survival::SurvregData;
+#[cfg(any(test, feature = "python"))]
 use crate::regression::penalized::terms::model_terms;
 use crate::regression::survreg_distributions::SurvregDistribution;
 use crate::regression::survreg_lowlevel::fitting_distribution;
@@ -58,9 +64,9 @@ pub struct SurvpenalFitResult {
     pub scale: Vec<f64>,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl SurvpenalFitResult {
-    #[cfg(feature = "python")]
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<crate::internal::pickle::Reduced<'py>> {
         crate::internal::pickle::reduce(py, self)
     }
@@ -104,6 +110,7 @@ impl SurvpenalFitResult {
 }
 
 #[doc = " Bare penalized AFT fit; columns and term assignments are zero-based."]
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (data, distribution, penalties, pcols, assign=None, init=None, scale=0.0, control=None, nstrat=None))]
 #[allow(clippy::too_many_arguments)]

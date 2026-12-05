@@ -185,6 +185,7 @@ impl DriftReport {
         )
     }
 
+    #[cfg(feature = "python")]
     fn to_summary(&self) -> String {
         let mut s = String::new();
         s.push_str("=== Drift Detection Report ===\n\n");

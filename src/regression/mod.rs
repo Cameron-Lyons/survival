@@ -41,6 +41,7 @@ pub(crate) mod survreg_lowlevel;
 pub(crate) mod survreg_predict;
 pub(crate) mod survregc1;
 
+#[cfg(feature = "python")]
 pub(crate) use aareg_fit::aareg_fit_py;
 pub use aareg_fit::{AaregData, AaregFitResult, AaregOptions, AaregTest, aareg_fit};
 pub use blogit::LinkFunctionParams;
@@ -49,6 +50,7 @@ pub use cause_specific::{
     cause_specific_cox_all,
 };
 pub use cch::{CchData, CchFitResult, CchMethod, CchOptions, cch};
+#[cfg(feature = "python")]
 pub(crate) use cch::{cch_borgan_fit, cch_fit};
 pub use cox_optimizer::TieMethod;
 #[cfg(feature = "python")]
@@ -68,13 +70,17 @@ pub use coxph::{
     Basehaz, CoxNewData, CoxPHFit, CoxPrediction, CoxSurvfitCurve, CoxTermsPrediction, CoxphData,
     CoxphOptions, PredictReference, SurvfitOptions, coxph_fit,
 };
+#[cfg(feature = "python")]
 pub(crate) use coxph_detail::coxph_detail_py;
 pub use coxph_detail::{CoxphDetail, coxph_detail};
 pub use coxph_diagnostics::{CoxResidualType, Residuals, SchoenfeldResiduals};
 pub use coxph_lowlevel::CoxphFitResult;
+#[cfg(feature = "python")]
 pub(crate) use coxph_lowlevel::coxph_fit_raw;
+#[cfg(feature = "python")]
 pub(crate) use coxph_wtest::coxph_wtest_py;
 pub use coxph_wtest::{CoxphWtest, wald_tests};
+#[cfg(feature = "python")]
 pub(crate) use coxphms::coxphms_fit_py;
 pub use coxphms::{
     CoxphmsData, CoxphmsDesign, CoxphmsFit, CoxphmsShare, CoxphmsStack, coxphms_fit,
@@ -95,8 +101,10 @@ pub use fast_cox::{
     FastCoxCVConfig, FastCoxConfig, FastCoxPath, FastCoxPathConfig, FastCoxResult,
     FastCoxSolverConfig, ScreeningRule, fast_cox, fast_cox_cv, fast_cox_path,
 };
+#[cfg(feature = "python")]
 pub(crate) use finegray_data::finegray_py;
 pub use finegray_data::{FineGrayOutput, finegray};
+#[cfg(feature = "python")]
 pub(crate) use finegray_expand::finegray_expand_py;
 pub use finegray_expand::{FineGrayInput, finegray_expand};
 pub use functional_survival::{
@@ -117,6 +125,7 @@ pub use longitudinal_survival::{
     TimeVaryingCoxResult, joint_longitudinal_model, landmark_cox_analysis,
     longitudinal_dynamic_pred, time_varying_cox,
 };
+#[cfg(feature = "python")]
 pub(crate) use parametric_survival::survreg_fit_py;
 pub use parametric_survival::{
     SurvregControl, SurvregData, SurvregFit, survreg_fit, survreg_fit_with_nstrata,
@@ -138,6 +147,7 @@ pub use subdistribution::{
 };
 #[cfg(feature = "python")]
 pub use survpenal::survpenal_fit_from_state;
+#[cfg(feature = "python")]
 pub(crate) use survpenal::survpenal_fit_raw;
 pub use survpenal::{
     SurvpenalData, SurvpenalFit, SurvpenalFitResult, SurvpenalOptions, survpenal_fit,
@@ -147,5 +157,6 @@ pub use survreg_distributions::{
     qsurvreg, rsurvreg, survreg_dtest,
 };
 pub use survreg_lowlevel::SurvregFitResult;
+#[cfg(feature = "python")]
 pub(crate) use survreg_lowlevel::survreg_fit_raw;
 pub use survreg_predict::{SurvregNewdata, SurvregPredictType, SurvregPrediction, predict_survreg};

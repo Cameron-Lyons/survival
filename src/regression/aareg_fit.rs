@@ -1,4 +1,5 @@
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatMatrix, FloatVec, IntVec};
 use crate::internal::qr::LinpackLeastSquares;
 use ndarray::{Array2, ArrayView2};
@@ -1225,6 +1226,7 @@ pub fn aareg_fit(data: &AaregData, options: &AaregOptions) -> SurvivalResult<Aar
 }
 
 #[doc = " [`aareg_fit`] for Python; `taper` defaults to `[1]`."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "aareg_fit")]
 #[pyo3(signature = (
     stop,

@@ -76,6 +76,7 @@ fn validate_report_title(title: &str) -> PyResult<()> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "python"))]
 fn validate_alpha(alpha: f64) -> PyResult<()> {
     if !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
         return Err(value_error("alpha must be finite and between 0 and 1"));
@@ -83,6 +84,7 @@ fn validate_alpha(alpha: f64) -> PyResult<()> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "python"))]
 fn normalize_roc_threshold_method(method: &str) -> PyResult<&'static str> {
     let normalized = method.trim().to_ascii_lowercase().replace('-', "_");
     match normalized.as_str() {
@@ -158,6 +160,7 @@ impl KaplanMeierPlotData {
         )
     }
 
+    #[cfg(feature = "python")]
     fn to_step_data(&self) -> (Vec<f64>, Vec<f64>) {
         let mut step_x = Vec::new();
         let mut step_y = Vec::new();
@@ -268,6 +271,7 @@ impl ForestPlotData {
         format!("ForestPlotData(n_variables={})", self.variable_names.len())
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn significant_at(&self, alpha: f64) -> PyResult<Vec<bool>> {
         validate_alpha(alpha)?;
         Ok(self.p_values.iter().map(|&p| p < alpha).collect())
@@ -457,6 +461,7 @@ impl SurvivalReport {
         )
     }
 
+    #[cfg(feature = "python")]
     fn to_markdown(&self) -> String {
         let mut md = format!("# {}\n\n", self.title);
         md.push_str(&format!("**Sample Size:** {}\n\n", self.n_subjects));
@@ -498,6 +503,7 @@ impl SurvivalReport {
         md
     }
 
+    #[cfg(feature = "python")]
     fn to_latex(&self) -> String {
         let mut latex = format!("\\section{{{}}}\n\n", self.title);
         latex.push_str(&format!(
@@ -664,6 +670,7 @@ impl ROCPlotData {
         format!("ROCPlotData(AUC={:.4})", self.auc)
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn optimal_threshold(&self, method: &str) -> PyResult<f64> {
         let finite_indices = self
             .thresholds

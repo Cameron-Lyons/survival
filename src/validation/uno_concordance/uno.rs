@@ -25,6 +25,7 @@ impl fmt::Display for UnoCIndexResult {
     }
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl UnoCIndexResult {
     #[new]

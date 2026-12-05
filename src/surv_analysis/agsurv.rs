@@ -2,6 +2,7 @@ mod log_kp;
 
 use crate::core::strata_order::validate_intervals;
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
 use crate::internal::matrix::matrix_rows;
 use crate::internal::numpy_utils::{FloatMatrix, FloatVec};
 use crate::internal::step::{sort_unique, step_at};
@@ -167,6 +168,7 @@ impl AgsurvCurve {
     }
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl AgsurvCurve {
     #[doc = " `xbar`, one list per time."]

@@ -229,11 +229,13 @@ impl SemiMarkovResult {
         )
     }
 
+    #[cfg(feature = "python")]
     fn get_transition_prob(&self, from_state: usize, to_state: usize) -> f64 {
         let key = format!("{}_{}", from_state, to_state);
         *self.transition_probs.get(&key).unwrap_or(&0.0)
     }
 
+    #[cfg(feature = "python")]
     fn predict_state_at_time(&self, time: f64) -> Vec<f64> {
         if self.time_points.is_empty() {
             return vec![0.0; self.sojourn_params.len()];

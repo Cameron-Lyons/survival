@@ -1,8 +1,10 @@
 use super::survexp::SurvExpResult;
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatVec, IntVec};
 use crate::internal::validation::{validate_finite, validate_length, validate_non_negative};
 use crate::regression::CoxSurvfitCurve;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
 pub struct CoxExpectedBaseline {
@@ -271,6 +273,7 @@ fn log_sum(a: f64, b: f64) -> f64 {
 }
 
 #[doc = " Numeric entry point for baselines prepared outside a fitted Rust model."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "survexp_cox_prepared")]
 #[pyo3(signature=(time, cumhaz, lengths, risk, strata, group, weights, y=None, times=None, method="ederer"))]
 #[allow(clippy::too_many_arguments)]
@@ -489,6 +492,7 @@ pub fn survexp_cox(
     })
 }
 
+#[cfg(feature = "python")]
 #[pyfunction(name = "survexp_cox")]
 #[pyo3(signature=(curves, group, weights, y=None, times=None, method="ederer"))]
 pub(crate) fn survexp_cox_py(

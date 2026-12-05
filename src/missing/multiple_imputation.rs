@@ -37,6 +37,7 @@ pub enum ImputationMethod {
     KNN,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl ImputationMethod {
     #[new]

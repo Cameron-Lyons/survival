@@ -263,6 +263,7 @@ fn extract_strata_codes(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Option<usize>>> 
     obj.extract::<Vec<Option<usize>>>()
 }
 
+#[cfg(feature = "python")]
 #[cfg(not(feature = "python"))]
 fn extract_strata_codes(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Option<usize>>> {
     obj.extract::<Vec<Option<usize>>>()
@@ -270,6 +271,7 @@ fn extract_strata_codes(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Option<usize>>> 
 
 #[doc = " Python entry point of [`strata`]: parallel lists of names, level labels"]
 #[doc = " and per-observation codes."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "strata")]
 #[pyo3(signature = (names, levels, codes, na_group=false, shortlabel=false, sep=", "))]
 pub(crate) fn strata_py(

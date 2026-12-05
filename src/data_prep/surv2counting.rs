@@ -1,4 +1,6 @@
-use super::id_value::{IdValue, SubjectId};
+#[cfg(feature = "python")]
+use super::id_value::IdValue;
+use super::id_value::SubjectId;
 use super::tmerge::tmerge_carry_forward;
 use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::validation::{validate_finite, validate_length};
@@ -206,6 +208,7 @@ pub fn surv2counting<I: SubjectId>(
 
 #[doc = " Python entry point of [`surv2counting`]; `repeated` is `\"false\"`,"]
 #[doc = " `\"true\"` or `\"first\"`."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "surv2counting")]
 #[pyo3(signature = (id, time, status, has_states=false, repeated="false", missing=Vec::new()))]
 pub(crate) fn surv2counting_py(

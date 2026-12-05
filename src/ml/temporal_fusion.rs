@@ -1,4 +1,5 @@
 use pyo3::prelude::*;
+#[cfg(any(test, feature = "python"))]
 use rayon::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -79,6 +80,7 @@ impl TFTConfig {
     }
 }
 
+#[cfg(any(test, feature = "python"))]
 fn grn(
     input: &[f64],
     context: Option<&[f64]>,
@@ -110,6 +112,7 @@ fn grn(
     output
 }
 
+#[cfg(any(test, feature = "python"))]
 fn temporal_self_attention(
     queries: &[Vec<f64>],
     keys: &[Vec<f64>],
@@ -156,6 +159,7 @@ fn temporal_self_attention(
     outputs
 }
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct TemporalFusionTransformer {
@@ -177,6 +181,7 @@ pub struct TemporalFusionTransformer {
 
 #[pymethods]
 impl TemporalFusionTransformer {
+    #[cfg(any(test, feature = "python"))]
     fn predict_survival(
         &self,
         static_features: Vec<Vec<f64>>,
@@ -275,6 +280,7 @@ impl TemporalFusionTransformer {
         Ok(survival)
     }
 
+    #[cfg(feature = "python")]
     fn predict_quantiles(
         &self,
         static_features: Vec<Vec<f64>>,
@@ -300,6 +306,7 @@ impl TemporalFusionTransformer {
         Ok(quantile_predictions)
     }
 
+    #[cfg(feature = "python")]
     fn get_attention_weights(
         &self,
         static_features: Vec<f64>,
@@ -365,6 +372,7 @@ impl TemporalFusionTransformer {
         Ok(attention_weights)
     }
 
+    #[cfg(feature = "python")]
     fn get_time_bins(&self) -> Vec<f64> {
         self.time_bins.clone()
     }

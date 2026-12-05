@@ -1,5 +1,6 @@
 use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::matrix::matrix_rows;
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatMatrix, FloatVec, IntVec};
 use crate::regression::cox_optimizer::TieMethod;
 use crate::regression::coxph::{CoxPHFit, CoxphData, CoxphOptions};
@@ -29,6 +30,7 @@ fn normalized(value: &str) -> String {
 }
 
 impl UnstratifiedMethod {
+    #[cfg(feature = "python")]
     fn parse(value: &str) -> SurvivalResult<Self> {
         match normalized(value).as_str() {
             "prentice" => Ok(Self::Prentice),
@@ -50,6 +52,7 @@ impl UnstratifiedMethod {
 }
 
 impl BorganMethod {
+    #[cfg(feature = "python")]
     fn parse(value: &str) -> SurvivalResult<Self> {
         match normalized(value).as_str() {
             "iborgan" => Ok(Self::I),
@@ -994,6 +997,7 @@ fn cch_stratified(
 }
 
 #[doc = " Python binding of [`cch`]."]
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (stop, status, covariates, subcohort, id, cohort_size, start=None, method="Prentice", robust=false))]
 #[allow(clippy::too_many_arguments)]
@@ -1026,6 +1030,7 @@ pub(crate) fn cch_fit(
 }
 
 #[doc = " Python binding of [`cch`] for the Borgan methods."]
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (stop, status, covariates, subcohort, id, stratum, cohort_sizes, start=None, method="I.Borgan"))]
 #[allow(clippy::too_many_arguments)]

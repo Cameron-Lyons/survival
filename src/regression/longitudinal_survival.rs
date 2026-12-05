@@ -149,6 +149,7 @@ impl JointLongSurvResult {
         )
     }
 
+    #[cfg(feature = "python")]
     fn predict_longitudinal(&self, time: Vec<f64>, covariates: Vec<Vec<f64>>) -> Vec<f64> {
         time.iter()
             .zip(covariates.iter())
@@ -158,6 +159,7 @@ impl JointLongSurvResult {
             .collect()
     }
 
+    #[cfg(feature = "python")]
     fn predict_survival(&self, time: Vec<f64>, covariates: Vec<Vec<f64>>) -> Vec<f64> {
         time.iter()
             .zip(covariates.iter())
@@ -649,6 +651,7 @@ impl TimeVaryingCoxResult {
         )
     }
 
+    #[cfg(feature = "python")]
     fn coefficients_at_time(&self, t: f64) -> Vec<f64> {
         let idx = self
             .coefficient_times

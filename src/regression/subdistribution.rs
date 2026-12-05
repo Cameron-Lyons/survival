@@ -44,6 +44,7 @@ impl fmt::Display for FineGrayResult {
     }
 }
 
+#[cfg(any(test, feature = "python"))]
 #[pymethods]
 impl FineGrayResult {
     #[new]
@@ -147,6 +148,7 @@ impl fmt::Display for CompetingRisksCIF {
     }
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl CompetingRisksCIF {
     #[new]
