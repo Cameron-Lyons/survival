@@ -1,6 +1,7 @@
 use super::ratetable::RateTable;
 use super::survexp_fit::survexp_fit;
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatMatrix, FloatVec};
 use crate::internal::step::sort_unique;
 use crate::internal::validation::{validate_finite, validate_length, validate_non_negative};
@@ -258,6 +259,7 @@ pub fn survexp(ratetable: &RateTable, input: SurvexpInput<'_>) -> SurvivalResult
 #[doc = " Python entry point of [`survexp`]: `positions` is `match_ratetable(...).r`,"]
 #[doc = " `group` zero-based curve numbers, `method` one of R's choices or `None`."]
 #[doc = " The kernel runs with the GIL released."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "survexp")]
 #[pyo3(signature = (ratetable, positions, y=None, group=None, times=None, method=None, cohort=true, conditional=false, scale=1.0))]
 #[allow(clippy::too_many_arguments)]

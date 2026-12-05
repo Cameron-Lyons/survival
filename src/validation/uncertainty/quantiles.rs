@@ -208,6 +208,7 @@ impl QuantileRegressionResult {
         format!("QuantileRegressionResult(quantiles={:?})", self.quantiles)
     }
 
+    #[cfg(feature = "python")]
     fn prediction_interval_width(&self) -> Vec<Vec<f64>> {
         self.upper_quantile
             .iter()

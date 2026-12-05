@@ -1,5 +1,7 @@
 use super::aeq_surv::aeq_surv;
-use super::id_value::{IdValue, SubjectId};
+#[cfg(feature = "python")]
+use super::id_value::IdValue;
+use super::id_value::SubjectId;
 use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::validation::validate_length;
 use pyo3::prelude::*;
@@ -224,6 +226,7 @@ fn finish_surv(
 #[doc = " Python entry point of [`survsplit`]: a right-censored response is"]
 #[doc = " `(time, status)`, a counting-process one adds `start`, and timeline"]
 #[doc = " data adds `id` instead."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "survsplit")]
 #[pyo3(signature = (time, status, cut, start=None, id=None, zero=0.0, timefix=true))]
 #[allow(clippy::too_many_arguments)]

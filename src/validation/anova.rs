@@ -87,6 +87,7 @@ pub fn anova_coxph(
 
 #[doc = " Python entry point: `anova_coxph(loglik, df, names=None, sequential=True,"]
 #[doc = " test=\"Chisq\")`.  `names` default to `NULL` and the model index like R."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "anova_coxph")]
 #[pyo3(signature = (loglik, df, names=None, sequential=true, test=Some("Chisq")))]
 pub(crate) fn anova_coxph_py(

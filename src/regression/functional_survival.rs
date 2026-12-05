@@ -135,6 +135,7 @@ impl FunctionalSurvivalResult {
         )
     }
 
+    #[cfg(feature = "python")]
     fn predict_coefficient(&self, t: f64) -> f64 {
         if self.coefficient_times.is_empty() {
             return 0.0;

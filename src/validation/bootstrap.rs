@@ -23,6 +23,7 @@ pub struct BootstrapResult {
     #[pyo3(get)]
     pub bootstrap_samples: Vec<Vec<f64>>,
 }
+#[cfg(feature = "python")]
 #[pymethods]
 impl BootstrapResult {
     #[new]

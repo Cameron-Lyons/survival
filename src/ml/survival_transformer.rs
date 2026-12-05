@@ -1,4 +1,5 @@
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use rayon::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -103,6 +104,7 @@ fn _positional_encoding(seq_len: usize, d_model: usize) -> Vec<Vec<f64>> {
         .collect()
 }
 
+#[cfg(feature = "python")]
 fn softmax_attention(query: &[f64], keys: &[Vec<f64>], values: &[Vec<f64>]) -> Vec<f64> {
     let d_k = query.len() as f64;
     let scores: Vec<f64> = keys
@@ -132,6 +134,7 @@ fn softmax_attention(query: &[f64], keys: &[Vec<f64>], values: &[Vec<f64>]) -> V
     result
 }
 
+#[cfg(any(test, feature = "python"))]
 fn layer_norm(x: &[f64], eps: f64) -> Vec<f64> {
     let mean: f64 = x.iter().sum::<f64>() / x.len() as f64;
     let var: f64 = x.iter().map(|&xi| (xi - mean).powi(2)).sum::<f64>() / x.len() as f64;
@@ -139,6 +142,7 @@ fn layer_norm(x: &[f64], eps: f64) -> Vec<f64> {
     x.iter().map(|&xi| (xi - mean) / std).collect()
 }
 
+#[cfg(feature = "python")]
 fn feed_forward(x: &[f64], w1: &[Vec<f64>], b1: &[f64], w2: &[Vec<f64>], b2: &[f64]) -> Vec<f64> {
     let hidden: Vec<f64> = w1
         .iter()
@@ -158,6 +162,7 @@ fn feed_forward(x: &[f64], w1: &[Vec<f64>], b1: &[f64], w2: &[Vec<f64>], b2: &[f
         .collect()
 }
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct SurvivalTransformerModel {
@@ -175,6 +180,7 @@ pub struct SurvivalTransformerModel {
 
 #[pymethods]
 impl SurvivalTransformerModel {
+    #[cfg(feature = "python")]
     fn predict_survival(&self, covariates: Vec<Vec<f64>>) -> PyResult<Vec<Vec<f64>>> {
         if covariates.is_empty() {
             return Ok(Vec::new());
@@ -245,6 +251,7 @@ impl SurvivalTransformerModel {
         Ok(survival)
     }
 
+    #[cfg(feature = "python")]
     fn predict_hazard(&self, covariates: Vec<Vec<f64>>) -> PyResult<Vec<Vec<f64>>> {
         let survival = self.predict_survival(covariates)?;
         let hazards: Vec<Vec<f64>> = survival
@@ -266,6 +273,7 @@ impl SurvivalTransformerModel {
         Ok(hazards)
     }
 
+    #[cfg(feature = "python")]
     fn get_time_bins(&self) -> Vec<f64> {
         self.time_bins.clone()
     }

@@ -1,9 +1,9 @@
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
-use crate::constants::{
-    TIME_EPSILON, Z_SCORE_90, Z_SCORE_95, Z_SCORE_99, clamped_normal_ci_bounds, same_time,
-};
+#[cfg(any(test, feature = "python"))]
+use crate::constants::TIME_EPSILON;
+use crate::constants::{Z_SCORE_90, Z_SCORE_95, Z_SCORE_99, clamped_normal_ci_bounds, same_time};
 use crate::internal::validation::{validate_finite, validate_no_nan, validate_non_negative};
 use pyo3::exceptions::PyValueError;
 
@@ -17,6 +17,7 @@ pub enum VarianceEstimator {
     Bootstrap,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl VarianceEstimator {
     #[new]
@@ -41,6 +42,7 @@ pub enum TransitionType {
     Custom,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl TransitionType {
     #[new]
@@ -166,6 +168,7 @@ impl AalenJohansenExtendedResult {
         )
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn get_cif(&self, to_state: usize) -> PyResult<Vec<f64>> {
         if to_state >= self.n_states {
             return Err(PyErr::new::<pyo3::exceptions::PyIndexError, _>(
@@ -175,6 +178,7 @@ impl AalenJohansenExtendedResult {
         Ok(self.cumulative_incidence[to_state].clone())
     }
 
+    #[cfg(feature = "python")]
     fn get_state_prob(&self, from_state: usize, to_state: usize) -> PyResult<Vec<f64>> {
         if from_state >= self.n_states || to_state >= self.n_states {
             return Err(PyErr::new::<pyo3::exceptions::PyIndexError, _>(
@@ -188,6 +192,7 @@ impl AalenJohansenExtendedResult {
             .collect())
     }
 
+    #[cfg(feature = "python")]
     fn interpolate_at(&self, query_time: f64) -> Vec<Vec<f64>> {
         if self.time.is_empty() {
             return vec![vec![0.0; self.n_states]; self.n_states];

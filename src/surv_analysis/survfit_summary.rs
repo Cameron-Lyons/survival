@@ -1,6 +1,7 @@
 use super::survfitaj::{SurvfitAJCounts, SurvfitAJResult};
 use super::survfitkm::{SurvfitCounts, SurvfitInfluence, SurvfitKMResult};
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::FloatVec;
 use crate::internal::step::find_interval;
 use crate::internal::validation::validate_no_nan;
@@ -828,12 +829,14 @@ pub fn quantile_survfit_from(
 }
 
 #[doc = " Python binding of [`survfit0`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "survfit0")]
 pub(crate) fn survfit0_py(py: Python<'_>, fit: &SurvfitKMResult) -> SurvfitKMResult {
     py.detach(|| survfit0(fit))
 }
 
 #[doc = " Python binding of [`survfit0_aj`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "survfit0_aj")]
 pub(crate) fn survfit0_aj_py(py: Python<'_>, fit: &SurvfitAJResult) -> SurvfitAJResult {
     py.detach(|| survfit0_aj(fit))
@@ -841,6 +844,7 @@ pub(crate) fn survfit0_aj_py(py: Python<'_>, fit: &SurvfitAJResult) -> SurvfitAJ
 
 #[doc = " Python binding of [`survmean`]; `rmean` is `\"none\"`, `\"common\"`,"]
 #[doc = " `\"individual\"` or a number."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "survmean")]
 #[pyo3(signature = (fit, scale=1.0, rmean="common"))]
 pub(crate) fn survmean_py(
@@ -854,6 +858,7 @@ pub(crate) fn survmean_py(
 }
 
 #[doc = " Python binding of [`summary_survfit`] and [`summary_survfit_times`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "summary_survfit")]
 #[pyo3(signature = (fit, times=None, censored=false, extend=false, dosum=None))]
 pub(crate) fn summary_survfit_py(
@@ -873,6 +878,7 @@ pub(crate) fn summary_survfit_py(
 
 #[doc = " Python binding of [`quantile_survfit_from`]; `probs` defaults to the"]
 #[doc = " quartiles and `start_time` (R's `x$start.time`) to 0."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "quantile_survfit")]
 #[pyo3(signature = (fit, probs=None, conf_int=true, scale=1.0, tolerance=None, start_time=0.0))]
 pub(crate) fn quantile_survfit_py(

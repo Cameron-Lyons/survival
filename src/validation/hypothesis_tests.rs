@@ -99,6 +99,7 @@ pub fn score_test(score: &[f64], information: &[Vec<f64>]) -> SurvivalResult<Tes
     Ok(chi_square_result(statistic, score.len(), "ScoreTest"))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction(name = "lrt_test")]
 pub(crate) fn lrt_test_py(
     loglik_full: f64,
@@ -110,6 +111,7 @@ pub(crate) fn lrt_test_py(
 
 #[doc = " `wald_test(coef, var, init=None)`: `var` is the coefficient variance"]
 #[doc = " matrix as nested rows."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "wald_test")]
 #[pyo3(signature = (coef, var, init=None))]
 pub(crate) fn wald_test_py(
@@ -120,6 +122,7 @@ pub(crate) fn wald_test_py(
     Ok(wald_test(&coef, &var, init.as_deref())?)
 }
 
+#[cfg(feature = "python")]
 #[pyfunction(name = "score_test")]
 pub(crate) fn score_test_py(score: Vec<f64>, information: Vec<Vec<f64>>) -> PyResult<TestResult> {
     Ok(score_test(&score, &information)?)

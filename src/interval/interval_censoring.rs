@@ -23,6 +23,7 @@ pub enum IntervalDistribution {
     Generalized,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl IntervalDistribution {
     #[new]
@@ -40,6 +41,7 @@ impl IntervalDistribution {
     }
 }
 
+#[cfg(feature = "python")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub(crate) enum CensorType {
@@ -728,6 +730,7 @@ fn stacked_fit(
 #[doc = " group=None, conf_level=0.95, conf_type=\"log\", timefix=True,"]
 #[doc = " se_fit=True, robust=None)`; `status` uses R's `interval` coding (0"]
 #[doc = " right, 1 exact, 2 left, 3 interval)."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "turnbull")]
 #[pyo3(signature = (time1, time2, status, weights=None, group=None, conf_level=0.95, conf_type="log", timefix=true, se_fit=true, robust=None))]
 #[allow(clippy::too_many_arguments)]

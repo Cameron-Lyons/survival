@@ -5,6 +5,7 @@ use burn::{
     tensor::activation::relu,
 };
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use rayon::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -208,6 +209,7 @@ fn _compute_cox_time_loss(log_hazard: Tensor<2>, event: &[i32], time_order: &[us
     Tensor::from_data(burn::tensor::TensorData::new(vec![loss], [1]), &device)
 }
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct CoxTimeModel {
@@ -218,6 +220,7 @@ pub struct CoxTimeModel {
 
 #[pymethods]
 impl CoxTimeModel {
+    #[cfg(feature = "python")]
     fn predict_hazard(&self, covariates: Vec<Vec<f64>>, times: Vec<f64>) -> PyResult<Vec<f64>> {
         let n = covariates.len();
         if n == 0 || times.len() != n {
@@ -246,6 +249,7 @@ impl CoxTimeModel {
         Ok(hazards)
     }
 
+    #[cfg(feature = "python")]
     fn predict_survival(
         &self,
         covariates: Vec<Vec<f64>>,

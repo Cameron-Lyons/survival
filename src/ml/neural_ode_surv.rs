@@ -1,4 +1,5 @@
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use rayon::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -70,10 +71,12 @@ impl NeuralODESurvConfig {
     }
 }
 
+#[cfg(any(test, feature = "python"))]
 fn tanh(x: f64) -> f64 {
     x.tanh()
 }
 
+#[cfg(any(test, feature = "python"))]
 fn ode_func(state: &[f64], weights: &[Vec<f64>], biases: &[f64]) -> Vec<f64> {
     weights
         .iter()
@@ -85,6 +88,7 @@ fn ode_func(state: &[f64], weights: &[Vec<f64>], biases: &[f64]) -> Vec<f64> {
         .collect()
 }
 
+#[cfg(any(test, feature = "python"))]
 fn euler_step(state: &[f64], weights: &[Vec<f64>], biases: &[f64], dt: f64) -> Vec<f64> {
     let derivative = ode_func(state, weights, biases);
     state
@@ -94,6 +98,7 @@ fn euler_step(state: &[f64], weights: &[Vec<f64>], biases: &[f64], dt: f64) -> V
         .collect()
 }
 
+#[cfg(any(test, feature = "python"))]
 fn rk4_step(state: &[f64], weights: &[Vec<f64>], biases: &[f64], dt: f64) -> Vec<f64> {
     let k1 = ode_func(state, weights, biases);
 
@@ -125,6 +130,7 @@ fn rk4_step(state: &[f64], weights: &[Vec<f64>], biases: &[f64], dt: f64) -> Vec
         .collect()
 }
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct NeuralODESurvModel {
@@ -141,6 +147,7 @@ pub struct NeuralODESurvModel {
 
 #[pymethods]
 impl NeuralODESurvModel {
+    #[cfg(feature = "python")]
     fn predict_survival(
         &self,
         covariates: Vec<Vec<f64>>,
@@ -195,6 +202,7 @@ impl NeuralODESurvModel {
         Ok(survival)
     }
 
+    #[cfg(feature = "python")]
     fn predict_hazard(
         &self,
         covariates: Vec<Vec<f64>>,
@@ -233,6 +241,7 @@ impl NeuralODESurvModel {
         Ok(hazards)
     }
 
+    #[cfg(feature = "python")]
     fn get_trajectory(&self, covariates: Vec<f64>, times: Vec<f64>) -> PyResult<Vec<Vec<f64>>> {
         let initial_state: Vec<f64> = self
             .encoder_weights

@@ -4,6 +4,7 @@ use crate::data_prep::aeq_counting;
 use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::dist::pchisq;
 use crate::internal::matrix::LuDecomposition;
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatVec, IntVec};
 use crate::internal::sorting::ordered_subset;
 use crate::internal::validation::{
@@ -404,6 +405,7 @@ pub fn survdiff_one_sample(
 }
 
 #[doc = " Python binding of [`survdiff`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "survdiff")]
 #[pyo3(signature = (time, status, group, start=None, strata=None, rho=0.0, timefix=true))]
 #[allow(clippy::too_many_arguments)]
@@ -428,6 +430,7 @@ pub(crate) fn survdiff_py(
 }
 
 #[doc = " Python binding of [`survdiff_one_sample`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "survdiff_one_sample")]
 #[pyo3(signature = (status, expected, rho=0.0))]
 pub(crate) fn survdiff_one_sample_py(

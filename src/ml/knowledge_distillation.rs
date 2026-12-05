@@ -146,6 +146,7 @@ impl DistilledSurvivalModel {
         Ok(predictions)
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn predict_risk(&self, covariates: Vec<Vec<f64>>) -> PyResult<Vec<f64>> {
         let survival = self.predict(covariates)?;
         Ok(survival

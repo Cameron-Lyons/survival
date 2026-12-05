@@ -27,6 +27,7 @@ pub(crate) mod uncertainty;
 pub(crate) mod uno_concordance;
 pub(crate) mod yates;
 
+#[cfg(feature = "python")]
 pub(crate) use anova::anova_coxph_py;
 pub use anova::{AnovaCoxphResult, AnovaKind, AnovaRow, anova_coxph};
 pub use auc_time::{
@@ -45,7 +46,9 @@ pub use calibration_curves::{
 pub use censored_log_likelihood::{
     RCLLResult, compute_rcll, compute_rcll_single_time, rcll, rcll_single_time,
 };
+#[cfg(feature = "python")]
 pub(crate) use chisq::pchisq_py;
+#[cfg(feature = "python")]
 pub(crate) use cipoisson::cipoisson_py;
 pub use cipoisson::{CipoissonMethod, CipoissonResult, cipoisson};
 pub use conformal::{
@@ -87,6 +90,7 @@ pub use landmark::{
     ConditionalSurvivalResult, HazardRatioResult, LandmarkResult, LifeTableResult,
     SurvivalAtTimeResult,
 };
+#[cfg(feature = "python")]
 pub(crate) use landmark::{
     conditional_survival_py, hazard_ratio_py, landmark_analysis_batch_py, landmark_analysis_py,
     life_table_py, survival_at_times_py,
@@ -113,17 +117,21 @@ pub use rmst::{
     SurvfitCurveQuantiles, SurvfitSummaryRow, number_needed_to_treat, rmst_comparison,
     rmst_optimal_threshold,
 };
+#[cfg(feature = "python")]
 pub(crate) use rmst::{
     number_needed_to_treat_py, quantile_survfit_curves_py, rmst_comparison_py,
     rmst_optimal_threshold_py, survmean_curves_py,
 };
+#[cfg(feature = "python")]
 pub(crate) use royston::royston_py;
 pub use royston::{RoystonInput, RoystonResult, royston};
+#[cfg(feature = "python")]
 pub(crate) use survcheck::survcheck_py;
 pub use survcheck::{
     SurvCheckEvents, SurvCheckFlags, SurvCheckInput, SurvCheckIstate, SurvCheckProblem,
     SurvCheckResult, SurvCheckTransitions, survcheck,
 };
+#[cfg(feature = "python")]
 pub(crate) use survobrien::survobrien_py;
 pub use survobrien::{SurvObrienExpansion, SurvObrienInput, survobrien, survobrien_expand};
 pub use uncertainty::{
@@ -144,6 +152,7 @@ pub use yates::{
     yates, yates_estimable, yates_sgtt, yates_simulate, yates_simulate_with_draws,
     yates_survival_summary,
 };
+#[cfg(feature = "python")]
 pub(crate) use yates::{
     population_means_py, yates_estimable_py, yates_py, yates_risk_py, yates_sgtt_py,
     yates_survival_py, yates_survival_summary_py,

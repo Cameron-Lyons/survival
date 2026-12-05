@@ -3,9 +3,11 @@ use std::collections::BTreeMap;
 use crate::core::strata_order::validate_intervals;
 use crate::data_prep::aeq_counting;
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatVec, IntVec};
 use crate::internal::validation::{ValidationError, validate_finite, validate_length};
 use crate::surv_analysis::{SurvfitKMData, SurvfitKMOptions, survfitkm};
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
 use super::finegray_data::{FineGrayOutput, finegray};
@@ -301,6 +303,7 @@ pub fn finegray_expand(input: &FineGrayInput<'_>) -> SurvivalResult<FineGrayOutp
 
 #[doc = " Shared numerical preparation for R/Python formula interfaces. Integer id"]
 #[doc = " and strata codes are arbitrary. Covariates remain in the calling language."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "finegray_expand")]
 #[pyo3(signature = (time, status, event_type=1, start=None, strata=None, id=None, weights=None, timefix=true))]
 #[allow(clippy::too_many_arguments)]

@@ -3,6 +3,7 @@ use super::agsurv::{
     expand_curve_validated, individual_curve_validated, prepare_baseline,
 };
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatMatrix, FloatVec, IntVec};
 use crate::internal::validation::{validate_finite, validate_length, validate_non_negative};
 use ndarray::{Array1, Array2, ArrayView2};
@@ -266,6 +267,7 @@ pub fn coxsurv_fit(
     }
 }
 
+#[cfg(feature = "python")]
 #[pyfunction(name = "coxsurv_fit")]
 #[pyo3(signature = (y, x, weights, risk, strata, nstrata, x2, risk2, stype=2, ctype=1, varmat=None, y2=None, strata2=None, id2=None, keep_details=false))]
 #[allow(clippy::too_many_arguments)]

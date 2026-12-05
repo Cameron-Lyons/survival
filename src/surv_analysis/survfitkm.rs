@@ -5,6 +5,7 @@ use crate::data_prep::{SubsetRenumbering, aeq_counting_cow, first_appearance_cod
 use crate::error::{SurvivalError, SurvivalResult};
 #[cfg(feature = "python")]
 use crate::internal::numpy_utils::readonly_view;
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatMatrix, FloatVec, IntVec};
 use crate::internal::risk_weight;
 use crate::internal::sorting::{ordered_subset, sorted_indices_by};
@@ -206,10 +207,10 @@ pub struct SurvfitCounts {
     pub n_enter: Option<Vec<f64>>,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl SurvfitCounts {
     #[doc = " Pickle and copy support (see `internal::pickle`)."]
-    #[cfg(feature = "python")]
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<crate::internal::pickle::Reduced<'py>> {
         crate::internal::pickle::reduce(py, self)
     }
@@ -536,6 +537,7 @@ pub struct StackedCurves {
 
 /// The `ntime x ncurve` matrices of `survfit.coxph` curves for several new subjects: each
 /// column is one curve set beside the times and counts the columns share.
+#[cfg(any(test, feature = "python"))]
 #[derive(Debug, Clone)]
 struct CurveColumns {
     surv: Array2<f64>,
@@ -546,6 +548,7 @@ struct CurveColumns {
     upper: Option<Array2<f64>>,
 }
 
+#[cfg(any(test, feature = "python"))]
 impl CurveColumns {
     /// One copy of `shared` per column, holding that column's vectors (its own `surv`
     /// and optional curve vectors are replaced).  An empty `surv` is one empty column.
@@ -656,10 +659,10 @@ fn retained_rows<'a, T: Clone>(values: &'a [T], rows: Option<&[usize]>) -> Cow<'
     }
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl SurvfitKMResult {
     #[doc = " Pickle and copy support (see `internal::pickle`)."]
-    #[cfg(feature = "python")]
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<crate::internal::pickle::Reduced<'py>> {
         crate::internal::pickle::reduce(py, self)
     }
@@ -1994,6 +1997,7 @@ fn fit_with_counts_validated(
 
 #[doc = " Python binding of [`survfitkm`]; the keyword arguments mirror"]
 #[doc = " `survfit.formula` and `survfitKM`."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "survfitkm")]
 #[pyo3(signature = (time, status, start=None, weights=None, strata=None, id=None, cluster=None, stype=1, ctype=1, se_fit=true, conf_int=0.95, conf_type="log", conf_lower="usual", start_time=None, robust=None, influence=0, entry=false, timefix=true, reverse=false))]
 #[allow(clippy::too_many_arguments)]

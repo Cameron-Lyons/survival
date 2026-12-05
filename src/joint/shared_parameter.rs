@@ -13,6 +13,7 @@ pub enum AssociationStructure {
     SharedRandomEffects,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl AssociationStructure {
     #[new]

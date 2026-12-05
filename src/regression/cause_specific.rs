@@ -5,6 +5,7 @@ use crate::internal::validation::{
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use rayon::prelude::*;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -14,6 +15,7 @@ pub enum CensoringType {
     Competing,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl CensoringType {
     #[new]
@@ -133,6 +135,7 @@ impl CauseSpecificCoxResult {
         )
     }
 
+    #[cfg(feature = "python")]
     fn predict_cumulative_hazard(&self, x: Vec<f64>, n_obs: usize) -> Vec<Vec<f64>> {
         let n_vars = self.coefficients.len();
 
@@ -153,6 +156,7 @@ impl CauseSpecificCoxResult {
             .collect()
     }
 
+    #[cfg(feature = "python")]
     fn predict_survival(&self, x: Vec<f64>, n_obs: usize) -> Vec<Vec<f64>> {
         let cum_haz = self.predict_cumulative_hazard(x, n_obs);
         cum_haz
@@ -161,6 +165,7 @@ impl CauseSpecificCoxResult {
             .collect()
     }
 
+    #[cfg(feature = "python")]
     fn predict_cif(&self, x: Vec<f64>, n_obs: usize) -> Vec<Vec<f64>> {
         let n_vars = self.coefficients.len();
         let n_times = self.baseline_hazard_times.len();

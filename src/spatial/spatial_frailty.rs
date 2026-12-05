@@ -43,6 +43,7 @@ pub enum SpatialCorrelationStructure {
     Matern,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl SpatialCorrelationStructure {
     #[new]

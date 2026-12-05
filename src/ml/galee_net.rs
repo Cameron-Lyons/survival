@@ -20,6 +20,7 @@ pub enum UnimodalConstraint {
     MixtureOfUnimodal,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl UnimodalConstraint {
     #[new]

@@ -1,5 +1,6 @@
 use super::aggregate_arithmetic::{r_mean, r_row_mean, r_sum};
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatArray3, FloatMatrix};
 use crate::internal::validation::validate_length;
 use ndarray::{Array2, Array3};
@@ -555,6 +556,7 @@ fn python_scalar(value: &Bound<'_, PyAny>, numpy_number: &Bound<'_, PyAny>) -> P
     value.call_method0("item")?.extract::<f64>()
 }
 
+#[cfg(feature = "python")]
 #[cfg(not(feature = "python"))]
 pub fn aggregate_survfit_py(
     py: Python<'_>,

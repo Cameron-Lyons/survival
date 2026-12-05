@@ -1,6 +1,9 @@
-use super::id_value::{IdValue, SubjectId};
+#[cfg(feature = "python")]
+use super::id_value::IdValue;
+use super::id_value::SubjectId;
 use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::validation::validate_length;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 use std::collections::HashMap;
 
@@ -92,11 +95,13 @@ pub fn neardate<I: SubjectId>(
 
 #[doc = " Subject ids from Python: an int64 array is read without per-element"]
 #[doc = " conversion, anything else as int, float or str labels."]
+#[cfg(feature = "python")]
 pub(crate) enum NeardateIds {
     Ints(Vec<i64>),
     Labels(Vec<IdValue>),
 }
 
+#[cfg(feature = "python")]
 impl NeardateIds {
     fn into_labels(self) -> Vec<IdValue> {
         match self {
@@ -121,6 +126,7 @@ impl<'py> FromPyObject<'_, 'py> for NeardateIds {
 }
 
 #[doc = " Python entry point of [`neardate`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "neardate")]
 #[pyo3(signature = (id1, y1, id2, y2, best="after"))]
 pub(crate) fn neardate_py(

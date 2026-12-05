@@ -9,6 +9,7 @@ pub enum ChangepointMethod {
     BottomUp,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl ChangepointMethod {
     #[new]
@@ -33,6 +34,7 @@ pub enum CostFunction {
     Poisson,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl CostFunction {
     #[new]
@@ -155,6 +157,7 @@ impl ChangepointResult {
         )
     }
 
+    #[cfg(feature = "python")]
     fn get_segment_at(&self, time_idx: usize) -> usize {
         for (seg_idx, &(start, end)) in self.segments.iter().enumerate() {
             if time_idx >= start && time_idx < end {

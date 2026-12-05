@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::dist::qnorm;
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatMatrix, FloatRows, FloatVec};
 use crate::internal::qr::LinpackQr;
 use crate::internal::simd::dot_product;
@@ -19,6 +20,7 @@ const DRAW_CHUNK_BYTES: usize = 64 << 20;
 
 mod rng;
 mod sgtt;
+#[cfg(feature = "python")]
 pub(crate) use sgtt::yates_sgtt_py;
 pub use sgtt::{YatesSgttInput, YatesSgttResult, yates_sgtt};
 
@@ -603,6 +605,7 @@ impl YatesPrediction {
     }
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl YatesPrediction {
     #[new]
@@ -631,7 +634,6 @@ impl YatesPrediction {
         FloatMatrix::new(py.detach(|| self.evaluate(&eta)))
     }
 
-    #[cfg(feature = "python")]
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<crate::internal::pickle::Reduced<'py>> {
         crate::internal::pickle::reduce(py, self)
     }
@@ -940,6 +942,7 @@ pub fn yates_survival_summary(
     ))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction(name = "yates_survival_summary")]
 #[pyo3(signature = (mean, variance, conf_int=0.95))]
 pub(crate) fn yates_survival_summary_py(
@@ -953,6 +956,7 @@ pub(crate) fn yates_survival_summary_py(
 
 #[doc = " Python entry point: `yates(cmat, beta, vmat, offset=0.0, sigma2=None,"]
 #[doc = " estimable=None, test=\"global\")`."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "yates")]
 #[pyo3(signature = (cmat, beta, vmat, offset=0.0, sigma2=None, estimable=None, test="global"))]
 #[allow(clippy::too_many_arguments)]
@@ -978,6 +982,7 @@ pub(crate) fn yates_py(
     Ok(py.detach(|| yates(&input))?)
 }
 
+#[cfg(feature = "python")]
 fn simulate_py(
     py: Python<'_>,
     input: &YatesSimulation<'_>,
@@ -1026,6 +1031,7 @@ fn simulate_py(
 }
 
 #[doc = " Python entry point for `predict = \"risk\"`: see [`yates_simulate`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "yates_risk")]
 #[pyo3(signature = (xmatlist, beta, vmat, means, estimable=None, nsim=200, seed=0, test="global", term=None, normal_draws=None))]
 #[allow(clippy::too_many_arguments)]
@@ -1166,6 +1172,7 @@ pub(crate) fn yates_predict_py(
 
 #[doc = " Python entry point for `predict = \"survival\"`: see [`yates_simulate`];"]
 #[doc = " `time` and `cumhaz` are the baseline `survfit(fit, censor = FALSE)`."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "yates_survival")]
 #[pyo3(signature = (xmatlist, beta, vmat, means, time, cumhaz, rmean, conf_int=0.95, estimable=None, nsim=200, seed=0, test="global", term=None, normal_draws=None))]
 #[allow(clippy::too_many_arguments)]
@@ -1208,6 +1215,7 @@ pub(crate) fn yates_survival_py(
 
 #[doc = " Python entry point for [`population_means`]: `xmatlist` is a list of"]
 #[doc = " model matrices (nested rows), one per level."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "yates_population_means")]
 #[pyo3(signature = (xmatlist, weights=None))]
 pub(crate) fn population_means_py(
@@ -1220,6 +1228,7 @@ pub(crate) fn population_means_py(
 }
 
 #[doc = " Python entry point for [`yates_estimable`]: `x` is the fit's model matrix."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "yates_estimable")]
 #[pyo3(signature = (xmatlist, x, intercept=false))]
 pub(crate) fn yates_estimable_py(

@@ -40,6 +40,7 @@ impl StreamingCoxConfig {
     }
 }
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct StreamingCoxModel {
@@ -72,6 +73,7 @@ impl StreamingCoxModel {
         }
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn partial_fit(
         &mut self,
         covariates: Vec<Vec<f64>>,
@@ -170,6 +172,7 @@ impl StreamingCoxModel {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn predict_risk(&self, covariates: Vec<Vec<f64>>) -> PyResult<Vec<f64>> {
         let risks: Vec<f64> = covariates
             .iter()
@@ -187,6 +190,7 @@ impl StreamingCoxModel {
         Ok(risks)
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn predict_survival(&self, covariates: Vec<Vec<f64>>, time: f64) -> PyResult<Vec<f64>> {
         let cumulative_baseline: f64 = self
             .baseline_hazard
@@ -211,14 +215,17 @@ impl StreamingCoxModel {
         Ok(survival)
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn get_coefficients(&self) -> Vec<f64> {
         self.coefficients.clone()
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn get_n_samples_seen(&self) -> usize {
         self.n_samples_seen
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn get_n_events_seen(&self) -> usize {
         self.n_events_seen
     }
@@ -231,6 +238,7 @@ impl StreamingCoxModel {
     }
 }
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct StreamingKaplanMeier {
@@ -257,6 +265,7 @@ impl StreamingKaplanMeier {
         }
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn partial_fit(&mut self, time: Vec<f64>, event: Vec<i32>) -> PyResult<()> {
         let n = time.len();
         if event.len() != n {
@@ -301,6 +310,7 @@ impl StreamingKaplanMeier {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn update_survival(&mut self) {
         self.survival_probs.clear();
         let mut surv = 1.0;
@@ -316,6 +326,7 @@ impl StreamingKaplanMeier {
         }
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn predict_survival(&self, time: f64) -> f64 {
         if self.time_points.is_empty() {
             return 1.0;
@@ -334,6 +345,7 @@ impl StreamingKaplanMeier {
         }
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn get_survival_curve(&self) -> (Vec<f64>, Vec<f64>) {
         (self.time_points.clone(), self.survival_probs.clone())
     }
@@ -347,6 +359,7 @@ impl StreamingKaplanMeier {
     }
 }
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct ConceptDriftDetector {
@@ -377,6 +390,7 @@ impl ConceptDriftDetector {
         }
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn update(&mut self, log_likelihood: f64) -> bool {
         self.recent_log_likelihoods.push(log_likelihood);
         self.n_samples_seen += 1;
@@ -421,10 +435,12 @@ impl ConceptDriftDetector {
         false
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn is_drift_detected(&self) -> bool {
         self.drift_detected
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn reset(&mut self) {
         self.drift_detected = false;
         self.recent_log_likelihoods.clear();

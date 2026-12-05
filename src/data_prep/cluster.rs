@@ -1,4 +1,6 @@
-use super::id_value::{IdValue, SubjectId, first_appearance_codes};
+#[cfg(any(test, feature = "python"))]
+use super::id_value::IdValue;
+use super::id_value::{SubjectId, first_appearance_codes};
 use pyo3::prelude::*;
 
 #[doc = " Cluster membership codes."]
@@ -31,6 +33,7 @@ pub fn cluster<I: SubjectId>(id: &[I]) -> ClusterResult {
 }
 
 #[doc = " Python entry point of [`cluster`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "cluster")]
 pub(crate) fn cluster_py(id: Vec<IdValue>) -> PyResult<ClusterResult> {
     if id.iter().any(IdValue::is_missing) {

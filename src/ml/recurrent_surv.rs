@@ -1,4 +1,5 @@
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use rayon::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -179,6 +180,7 @@ impl _LSTMCell {
     }
 }
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct RecurrentSurvModel {
@@ -192,6 +194,7 @@ pub struct RecurrentSurvModel {
 
 #[pymethods]
 impl RecurrentSurvModel {
+    #[cfg(feature = "python")]
     fn predict_survival(&self, covariates: Vec<Vec<f64>>) -> PyResult<Vec<Vec<f64>>> {
         if covariates.is_empty() {
             return Ok(Vec::new());
@@ -236,6 +239,7 @@ impl RecurrentSurvModel {
         Ok(survival)
     }
 
+    #[cfg(feature = "python")]
     fn predict_hazard(&self, covariates: Vec<Vec<f64>>) -> PyResult<Vec<Vec<f64>>> {
         let survival = self.predict_survival(covariates)?;
         let hazards: Vec<Vec<f64>> = survival
@@ -257,6 +261,7 @@ impl RecurrentSurvModel {
         Ok(hazards)
     }
 
+    #[cfg(feature = "python")]
     fn predict_cumulative_hazard(&self, covariates: Vec<Vec<f64>>) -> PyResult<Vec<Vec<f64>>> {
         let survival = self.predict_survival(covariates)?;
         let cumhaz: Vec<Vec<f64>> = survival
@@ -266,6 +271,7 @@ impl RecurrentSurvModel {
         Ok(cumhaz)
     }
 
+    #[cfg(feature = "python")]
     fn get_time_bins(&self) -> Vec<f64> {
         self.time_bins.clone()
     }
@@ -400,6 +406,7 @@ impl LongitudinalSurvConfig {
     }
 }
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct LongitudinalSurvModel {
@@ -409,6 +416,7 @@ pub struct LongitudinalSurvModel {
 
 #[pymethods]
 impl LongitudinalSurvModel {
+    #[cfg(feature = "python")]
     fn predict_survival(
         &self,
         longitudinal_data: Vec<Vec<Vec<f64>>>,

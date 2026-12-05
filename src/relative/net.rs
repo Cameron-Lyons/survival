@@ -95,6 +95,7 @@ pub enum NetSurvivalMethod {
     Pohar_Perme,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl NetSurvivalMethod {
     #[new]
