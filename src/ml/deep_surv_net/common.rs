@@ -14,6 +14,7 @@ pub enum Activation {
     Tanh,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl Activation {
     #[new]

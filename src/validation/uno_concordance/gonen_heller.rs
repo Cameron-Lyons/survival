@@ -21,6 +21,7 @@ impl fmt::Display for GonenHellerResult {
     }
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl GonenHellerResult {
     #[new]

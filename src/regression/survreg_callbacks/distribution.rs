@@ -189,6 +189,7 @@ impl SurvregDistribution {
         }
     }
 
+    #[cfg(feature = "python")]
     pub(crate) fn detached_callbacks(&self) -> Self {
         let mut result = self.clone();
         result.callbacks = None;

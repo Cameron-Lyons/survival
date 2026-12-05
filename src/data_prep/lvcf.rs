@@ -1,7 +1,11 @@
-use super::id_value::{IdValue, SubjectId, first_appearance_codes};
+#[cfg(feature = "python")]
+use super::id_value::IdValue;
+use super::id_value::{SubjectId, first_appearance_codes};
 use crate::error::SurvivalResult;
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::FloatVec;
 use crate::internal::validation::validate_length;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 use std::cmp::Ordering;
 
@@ -51,6 +55,7 @@ pub fn lvcf<I: SubjectId>(
 }
 
 #[doc = " Python entry point of [`lvcf`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "lvcf")]
 #[pyo3(signature = (id, missing, time=None))]
 pub(crate) fn lvcf_py(

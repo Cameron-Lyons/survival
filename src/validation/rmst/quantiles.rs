@@ -1,7 +1,8 @@
+#[cfg(feature = "python")]
 use crate::data_types::FloatVec;
-use crate::surv_analysis::{
-    StackedCurves, SurvfitKMResult, SurvfitQuantiles, quantile_survfit_from,
-};
+use crate::surv_analysis::SurvfitQuantiles;
+#[cfg(any(test, feature = "python"))]
+use crate::surv_analysis::{StackedCurves, SurvfitKMResult, quantile_survfit_from};
 use pyo3::prelude::*;
 
 #[doc = " `quantile(fit, probs, conf.int)`: one row per curve, `NaN` for a"]
@@ -31,6 +32,7 @@ impl From<SurvfitQuantiles> for SurvfitCurveQuantiles {
 #[doc = " single curve).  `start_time` is R's `x$start.time` (0 when absent), the"]
 #[doc = " time reported for a probability of 0; `probs` defaults to the"]
 #[doc = " quartiles and `tolerance` to `sqrt(.Machine$double.eps)`."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "quantile_survfit_curves")]
 #[pyo3(signature = (time, surv, lower=None, upper=None, strata=None, probs=None, conf_int=true, start_time=0.0, scale=1.0, tolerance=None))]
 #[allow(clippy::too_many_arguments)]

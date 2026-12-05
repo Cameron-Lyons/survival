@@ -3,6 +3,7 @@ mod density_tests;
 mod kernel;
 mod lowlevel;
 pub use lowlevel::SurvpenalFitResult;
+#[cfg(feature = "python")]
 pub(crate) use lowlevel::survpenal_fit_raw;
 #[cfg(test)]
 mod tests;
@@ -10,6 +11,7 @@ mod tests;
 use self::kernel::{Survreg7Fit, survreg7};
 use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::matrix::{lu_inverse, matrix_rows};
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatMatrix, FloatVec};
 use crate::internal::validation::validate_finite;
 use crate::regression::coxpenal::CoxPenalty;
@@ -23,8 +25,10 @@ use crate::regression::penalized::terms::{
     drop_sparse_column, histories, model_terms, penalty_shape, update_controls, validate_terms,
 };
 use crate::regression::survreg_distributions::{SurvregDistribution, SurvregFamily};
+#[cfg(feature = "python")]
 use crate::regression::survreg_predict::SurvregPrediction;
 use crate::regression::survregc1::{SparseFrailty, SurvregKernel};
+#[cfg(feature = "python")]
 use crate::residuals::survreg_resid::SurvregResiduals;
 use ndarray::Array2;
 use pyo3::prelude::*;
@@ -529,6 +533,7 @@ impl SurvpenalFit {
         self.survreg.df_residual
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn check_not_sparse(&self, message: &str) -> SurvivalResult<()> {
         if self.frail.is_some() {
             return Err(SurvivalError::invalid_input(message.to_string()));
@@ -569,26 +574,31 @@ impl SurvpenalFit {
 
     #[doc = " The fit as a `SurvregFit` (a copy: a formula-level fit holds this"]
     #[doc = " and its own `SurvregModelResult.fit`)."]
+    #[cfg(feature = "python")]
     #[getter(survreg)]
     fn survreg_getter(&self) -> SurvregFit {
         self.survreg.clone()
     }
 
+    #[cfg(feature = "python")]
     #[getter]
     fn coefficients(&self) -> Vec<f64> {
         self.survreg.coefficients.clone()
     }
 
+    #[cfg(feature = "python")]
     #[getter]
     fn var(&self) -> Vec<Vec<f64>> {
         self.survreg.variance_matrix.clone()
     }
 
+    #[cfg(feature = "python")]
     #[getter(var2)]
     fn var2_getter(&self) -> Vec<Vec<f64>> {
         matrix_rows(&self.var2)
     }
 
+    #[cfg(feature = "python")]
     #[getter]
     fn loglik(&self) -> [f64; 2] {
         [
@@ -597,32 +607,38 @@ impl SurvpenalFit {
         ]
     }
 
+    #[cfg(feature = "python")]
     #[getter(df_residual)]
     fn df_residual_getter(&self) -> f64 {
         self.df_residual()
     }
 
+    #[cfg(feature = "python")]
     #[getter(pterms)]
     fn pterms_getter(&self) -> Vec<usize> {
         self.pterms.iter().map(|&p| usize::from(p)).collect()
     }
 
+    #[cfg(feature = "python")]
     #[getter]
     fn scale(&self) -> Vec<f64> {
         self.survreg.scale.clone()
     }
 
     #[doc = " `1 + nstrata` when the scales were estimated, else 1."]
+    #[cfg(feature = "python")]
     #[getter]
     fn idf(&self) -> usize {
         1 + self.survreg.coefficients.len() - self.survreg.nvar()
     }
 
+    #[cfg(feature = "python")]
     #[getter]
     fn icoef(&self) -> Vec<f64> {
         self.survreg.icoef.clone()
     }
 
+    #[cfg(feature = "python")]
     #[getter]
     fn linear_predictors(&self) -> Vec<f64> {
         self.survreg.linear_predictors.clone()
@@ -630,6 +646,7 @@ impl SurvpenalFit {
 
     #[doc = " `predict(object, ...)` as for a `SurvregFit`; R refuses a sparse"]
     #[doc = " frailty model."]
+    #[cfg(feature = "python")]
     #[pyo3(name = "predict")]
     #[pyo3(signature = (newdata=None, predict_type="response", se_fit=false, p=None, offset=None, strata=None, assign=None, terms=None))]
     #[allow(clippy::too_many_arguments)]
@@ -661,6 +678,7 @@ impl SurvpenalFit {
 
     #[doc = " `residuals(object, ...)` as for a `SurvregFit`; R refuses a sparse"]
     #[doc = " frailty model (its message, typo included)."]
+    #[cfg(feature = "python")]
     #[pyo3(name = "residuals")]
     #[pyo3(signature = (residual_type="response", rsigma=true, collapse=None, weighted=false))]
     fn residuals_py(

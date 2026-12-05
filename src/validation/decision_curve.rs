@@ -133,6 +133,7 @@ impl DecisionCurveResult {
         )
     }
 
+    #[cfg(feature = "python")]
     fn optimal_threshold(&self) -> f64 {
         let max_idx = self
             .net_benefit
@@ -144,6 +145,7 @@ impl DecisionCurveResult {
         self.thresholds[max_idx]
     }
 
+    #[cfg(feature = "python")]
     fn area_under_curve(&self) -> f64 {
         if self.thresholds.len() < 2 {
             return 0.0;

@@ -1,15 +1,24 @@
+#[cfg(any(test, feature = "python"))]
 use crate::constants::{
     PARALLEL_THRESHOLD_SMALL, clamped_normal_ci, exp_ci, z_score_for_confidence,
 };
+#[cfg(any(test, feature = "python"))]
 use crate::data_prep::aeq_times;
+#[cfg(any(test, feature = "python"))]
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(any(test, feature = "python"))]
 use crate::internal::dist::pnorm;
+#[cfg(any(test, feature = "python"))]
 use crate::internal::validation::{validate_binary_i32, validate_finite, validate_no_nan};
+#[cfg(any(test, feature = "python"))]
 use crate::surv_analysis::{SurvfitKMData, SurvfitKMOptions, survfitkm};
+#[cfg(any(test, feature = "python"))]
 use crate::validation::logrank::logrank_test;
 use pyo3::prelude::*;
+#[cfg(any(test, feature = "python"))]
 use rayon::prelude::*;
 
+#[cfg(any(test, feature = "python"))]
 fn bin_times(time: &[f64], query: &[f64]) -> (Vec<f64>, Vec<f64>) {
     let mut all = Vec::with_capacity(time.len() + query.len());
     all.extend_from_slice(time);
@@ -19,6 +28,7 @@ fn bin_times(time: &[f64], query: &[f64]) -> (Vec<f64>, Vec<f64>) {
     (binned, query)
 }
 
+#[cfg(any(test, feature = "python"))]
 struct KmStep {
     time: f64,
     survival: f64,
@@ -27,6 +37,7 @@ struct KmStep {
     cumulative_events: usize,
 }
 
+#[cfg(any(test, feature = "python"))]
 fn kaplan_meier_steps(time: &[f64], status: &[i32]) -> SurvivalResult<Vec<KmStep>> {
     let data = SurvfitKMData::right_censored(time.to_vec(), status.to_vec())?;
     let options = SurvfitKMOptions {
@@ -53,11 +64,13 @@ fn kaplan_meier_steps(time: &[f64], status: &[i32]) -> SurvivalResult<Vec<KmStep
     Ok(steps)
 }
 
+#[cfg(any(test, feature = "python"))]
 fn step_at(steps: &[KmStep], at: f64) -> Option<&KmStep> {
     let idx = steps.partition_point(|step| step.time <= at);
     idx.checked_sub(1).map(|i| &steps[i])
 }
 
+#[cfg(any(test, feature = "python"))]
 fn survival_variance(step: &KmStep) -> f64 {
     if step.survival > 0.0 && step.greenwood.is_finite() {
         step.survival * step.survival * step.greenwood
@@ -82,6 +95,7 @@ pub struct LandmarkResult {
     #[pyo3(get)]
     pub original_indices: Vec<usize>,
 }
+#[cfg(any(test, feature = "python"))]
 #[pymethods]
 impl LandmarkResult {
     #[new]
@@ -104,6 +118,7 @@ impl LandmarkResult {
     }
 }
 
+#[cfg(any(test, feature = "python"))]
 fn validate_survival_inputs(time: &[f64], status: &[i32]) -> SurvivalResult<()> {
     if status.len() != time.len() {
         return Err(SurvivalError::invalid_input(format!(
@@ -118,6 +133,7 @@ fn validate_survival_inputs(time: &[f64], status: &[i32]) -> SurvivalResult<()> 
     Ok(())
 }
 
+#[cfg(any(test, feature = "python"))]
 fn validate_finite_scalar(value: f64, name: &str) -> SurvivalResult<()> {
     if !value.is_finite() {
         return Err(SurvivalError::invalid_input(format!(
@@ -127,6 +143,7 @@ fn validate_finite_scalar(value: f64, name: &str) -> SurvivalResult<()> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "python"))]
 fn confidence_or_default(confidence_level: Option<f64>) -> SurvivalResult<f64> {
     let confidence = confidence_level.unwrap_or(0.95);
     if !confidence.is_finite() || confidence <= 0.0 || confidence >= 1.0 {
@@ -137,6 +154,7 @@ fn confidence_or_default(confidence_level: Option<f64>) -> SurvivalResult<f64> {
     Ok(confidence)
 }
 
+#[cfg(any(test, feature = "python"))]
 pub(crate) fn compute_landmark(time: &[f64], status: &[i32], landmark_time: f64) -> LandmarkResult {
     let (time, landmark) = bin_times(time, &[landmark_time]);
     let landmark = landmark[0];
@@ -165,6 +183,7 @@ pub(crate) fn compute_landmark(time: &[f64], status: &[i32], landmark_time: f64)
 }
 
 #[doc = " Python entry point of `compute_landmark`."]
+#[cfg(any(test, feature = "python"))]
 #[pyfunction(name = "landmark_analysis")]
 pub(crate) fn landmark_analysis_py(
     time: Vec<f64>,
@@ -176,6 +195,7 @@ pub(crate) fn landmark_analysis_py(
     Ok(compute_landmark(&time, &status, landmark_time))
 }
 
+#[cfg(any(test, feature = "python"))]
 pub fn compute_landmarks_parallel(
     time: &[f64],
     status: &[i32],
@@ -188,6 +208,7 @@ pub fn compute_landmarks_parallel(
 }
 
 #[doc = " Python entry point of `compute_landmarks_parallel`."]
+#[cfg(any(test, feature = "python"))]
 #[pyfunction(name = "landmark_analysis_batch")]
 pub(crate) fn landmark_analysis_batch_py(
     time: Vec<f64>,
@@ -216,6 +237,7 @@ pub struct ConditionalSurvivalResult {
     #[pyo3(get)]
     pub n_at_risk: usize,
 }
+#[cfg(feature = "python")]
 #[pymethods]
 impl ConditionalSurvivalResult {
     #[new]
@@ -238,6 +260,7 @@ impl ConditionalSurvivalResult {
     }
 }
 
+#[cfg(any(test, feature = "python"))]
 pub(crate) fn compute_conditional_survival(
     time: &[f64],
     status: &[i32],
@@ -288,6 +311,7 @@ pub(crate) fn compute_conditional_survival(
 }
 
 #[doc = " Python entry point of `compute_conditional_survival`."]
+#[cfg(any(test, feature = "python"))]
 #[pyfunction(name = "conditional_survival")]
 #[pyo3(signature = (time, status, given_time, target_time, confidence_level=None))]
 pub(crate) fn conditional_survival_py(
@@ -326,6 +350,7 @@ pub struct HazardRatioResult {
     #[pyo3(get)]
     pub p_value: f64,
 }
+#[cfg(feature = "python")]
 #[pymethods]
 impl HazardRatioResult {
     #[new]
@@ -348,6 +373,7 @@ impl HazardRatioResult {
     }
 }
 
+#[cfg(any(test, feature = "python"))]
 pub(crate) fn compute_hazard_ratio(
     time: &[f64],
     status: &[i32],
@@ -398,6 +424,7 @@ pub(crate) fn compute_hazard_ratio(
 }
 
 #[doc = " Python entry point of `compute_hazard_ratio`."]
+#[cfg(any(test, feature = "python"))]
 #[pyfunction(name = "hazard_ratio")]
 #[pyo3(signature = (time, status, group, confidence_level=None))]
 pub(crate) fn hazard_ratio_py(
@@ -435,6 +462,7 @@ pub struct SurvivalAtTimeResult {
     #[pyo3(get)]
     pub n_events: usize,
 }
+#[cfg(feature = "python")]
 #[pymethods]
 impl SurvivalAtTimeResult {
     #[new]
@@ -457,6 +485,7 @@ impl SurvivalAtTimeResult {
     }
 }
 
+#[cfg(any(test, feature = "python"))]
 pub(crate) fn compute_survival_at_times(
     time: &[f64],
     status: &[i32],
@@ -500,6 +529,7 @@ pub(crate) fn compute_survival_at_times(
 }
 
 #[doc = " Python entry point of `compute_survival_at_times`."]
+#[cfg(any(test, feature = "python"))]
 #[pyfunction(name = "survival_at_times")]
 #[pyo3(signature = (time, status, eval_times, confidence_level=None))]
 pub(crate) fn survival_at_times_py(
@@ -542,6 +572,7 @@ pub struct LifeTableResult {
     #[pyo3(get)]
     pub se_survival: Vec<f64>,
 }
+#[cfg(feature = "python")]
 #[pymethods]
 impl LifeTableResult {
     #[new]
@@ -571,6 +602,7 @@ impl LifeTableResult {
     }
 }
 
+#[cfg(any(test, feature = "python"))]
 pub(crate) fn compute_life_table(time: &[f64], status: &[i32], breaks: &[f64]) -> LifeTableResult {
     let n = time.len();
     let n_intervals = breaks.len().saturating_sub(1);
@@ -644,6 +676,7 @@ pub(crate) fn compute_life_table(time: &[f64], status: &[i32], breaks: &[f64]) -
     }
 }
 
+#[cfg(any(test, feature = "python"))]
 fn validate_life_table_inputs(time: &[f64], status: &[i32], breaks: &[f64]) -> SurvivalResult<()> {
     validate_survival_inputs(time, status)?;
     if breaks.len() < 2 {
@@ -680,6 +713,7 @@ fn validate_life_table_inputs(time: &[f64], status: &[i32], breaks: &[f64]) -> S
 }
 
 #[doc = " Python entry point of `compute_life_table`."]
+#[cfg(any(test, feature = "python"))]
 #[pyfunction(name = "life_table")]
 pub(crate) fn life_table_py(
     time: Vec<f64>,

@@ -1,9 +1,12 @@
+#[cfg(any(test, feature = "python"))]
 use crate::internal::dist;
+#[cfg(any(test, feature = "python"))]
 use pyo3::prelude::*;
 
 #[doc = " `pchisq(q, df, lower.tail, log.p)` for one quantile.  As in R, a missing"]
 #[doc = " argument or a negative `df` gives `NaN`, `df = 0` is the point mass at 0"]
 #[doc = " and `q <= 0` has lower tail 0."]
+#[cfg(any(test, feature = "python"))]
 #[pyfunction(name = "pchisq")]
 #[pyo3(signature = (q, df, lower_tail=true, log_p=false))]
 pub(crate) fn pchisq_py(q: f64, df: f64, lower_tail: bool, log_p: bool) -> f64 {

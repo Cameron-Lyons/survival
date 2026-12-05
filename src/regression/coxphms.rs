@@ -1,9 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use ndarray::{Array2, ArrayView1, ArrayView2, Axis, ShapeBuilder};
+#[cfg(feature = "python")]
+use ndarray::ShapeBuilder;
+use ndarray::{Array2, ArrayView1, ArrayView2, Axis};
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatMatrix, FloatVec, IntVec};
 use crate::internal::validation::{validate_finite, validate_length, validate_non_empty};
 use crate::regression::cox_optimizer::TieMethod;
@@ -573,6 +577,7 @@ fn check_init(init: &[f64], x: &Array2<f64>, offset: Option<&[f64]>) -> Survival
     Ok(())
 }
 
+#[cfg(feature = "python")]
 pub(crate) fn to_index(values: IntVec, name: &str) -> SurvivalResult<Vec<usize>> {
     values
         .iter()
@@ -583,6 +588,7 @@ pub(crate) fn to_index(values: IntVec, name: &str) -> SurvivalResult<Vec<usize>>
         .collect()
 }
 
+#[cfg(feature = "python")]
 fn column_major(values: IntVec, nrow: usize, name: &str) -> SurvivalResult<Array2<i32>> {
     let ncol = values.len().checked_div(nrow).unwrap_or(0);
     if nrow * ncol != values.len() {
@@ -594,6 +600,7 @@ fn column_major(values: IntVec, nrow: usize, name: &str) -> SurvivalResult<Array
         .map_err(|err| SurvivalError::invalid_input(err.to_string()))
 }
 
+#[cfg(feature = "python")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ms_design(
     nx: usize,
@@ -639,6 +646,7 @@ pub(crate) fn ms_design(
 #[doc = " Returns the fit of the stacked data, then, per stacked row, its 0-based"]
 #[doc = " source row, 1-based block, 0-based transition and stratum, and"]
 #[doc = " `share$vtype` and `share$scale` when the model has them."]
+#[cfg(feature = "python")]
 #[allow(clippy::type_complexity)]
 #[pyfunction(name = "coxphms_fit")]
 #[pyo3(signature = (time, endpoint, istate, x, cmap, cmap_nrow, baseline, trans_from, trans_to, id, x_assign, entry=None, strata_terms=None, strata_use=None, weights=None, offset=None, cluster=None, method="breslow", init=None, iter_max=None, eps=None, toler_chol=None, nocenter=None, robust=None))]

@@ -271,6 +271,7 @@ impl FederatedSurvivalResult {
         )
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn predict_risk(&self, covariates: Vec<Vec<f64>>) -> Vec<f64> {
         covariates
             .par_iter()
@@ -284,6 +285,7 @@ impl FederatedSurvivalResult {
             .collect()
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn predict_survival(
         &self,
         covariates: Vec<Vec<f64>>,
@@ -519,6 +521,7 @@ pub fn secure_aggregate(
     })
 }
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct PrivacyAccountant {
@@ -540,19 +543,23 @@ impl PrivacyAccountant {
         }
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn add_query(&mut self, epsilon: f64) {
         self.epsilon_spent += epsilon;
         self.queries.push(epsilon);
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn get_epsilon(&self) -> f64 {
         self.epsilon_spent
     }
 
+    #[cfg(feature = "python")]
     fn get_delta(&self) -> f64 {
         self.delta
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn remaining_budget(&self, total_budget: f64) -> f64 {
         (total_budget - self.epsilon_spent).max(0.0)
     }

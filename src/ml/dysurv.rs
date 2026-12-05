@@ -69,6 +69,7 @@ impl DySurvConfig {
     }
 }
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct DySurvModel {
@@ -87,6 +88,7 @@ fn relu(x: f64) -> f64 {
     x.max(0.0)
 }
 
+#[cfg(any(test, feature = "python"))]
 fn softplus(x: f64) -> f64 {
     if x > 20.0 { x } else { (1.0 + x.exp()).ln() }
 }
@@ -155,6 +157,7 @@ impl DySurvModel {
         Ok(survival)
     }
 
+    #[cfg(feature = "python")]
     fn predict_hazard(&self, covariates: Vec<Vec<f64>>) -> PyResult<Vec<Vec<f64>>> {
         let survival = self.predict_survival(covariates)?;
         let hazards: Vec<Vec<f64>> = survival
@@ -176,6 +179,7 @@ impl DySurvModel {
         Ok(hazards)
     }
 
+    #[cfg(feature = "python")]
     fn predict_latent(&self, covariates: Vec<Vec<f64>>) -> PyResult<Vec<(f64, f64)>> {
         if covariates.is_empty() {
             return Ok(Vec::new());
@@ -211,6 +215,7 @@ impl DySurvModel {
         Ok(latents)
     }
 
+    #[cfg(feature = "python")]
     fn get_time_bins(&self) -> Vec<f64> {
         self.time_bins.clone()
     }

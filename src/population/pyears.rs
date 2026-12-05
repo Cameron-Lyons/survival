@@ -2,6 +2,7 @@ use super::match_ratetable::align_us_year_axis_validated;
 use super::pystep::{PystepTable, pystep};
 use super::ratetable::RateTable;
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatMatrix, FloatVec};
 use crate::internal::validation::{validate_finite, validate_length, validate_non_negative};
 use ndarray::Array2;
@@ -108,6 +109,7 @@ pub enum PyearsExpect {
     Pyears,
 }
 
+#[cfg(any(test, feature = "python"))]
 impl PyearsExpect {
     fn parse(value: &str) -> SurvivalResult<Self> {
         match value {
@@ -503,6 +505,7 @@ pub fn pyears(
 #[doc = " Python entry point of [`pyears`]: `categories_data` and"]
 #[doc = " `ratetable_positions` have one row per observation, the latter being"]
 #[doc = " `match_ratetable(...).r`."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "pyears")]
 #[pyo3(signature = (
     stop,

@@ -189,6 +189,7 @@ impl IllnessDeathResult {
         )
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn get_survival_probability(&self, time: f64) -> f64 {
         if self.time_points.is_empty() {
             return 1.0;
@@ -203,6 +204,7 @@ impl IllnessDeathResult {
         self.state_occupation_probs[idx][0] + self.state_occupation_probs[idx][1]
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn get_illness_probability(&self, time: f64) -> f64 {
         if self.time_points.is_empty() {
             return 0.0;
@@ -217,6 +219,7 @@ impl IllnessDeathResult {
         self.state_occupation_probs[idx][1]
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn get_death_probability(&self, time: f64) -> f64 {
         if self.time_points.is_empty() {
             return 0.0;

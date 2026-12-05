@@ -36,6 +36,7 @@ pub enum SensitivityAnalysisType {
     DeltaAdjustment,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl SensitivityAnalysisType {
     #[new]

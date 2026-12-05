@@ -137,12 +137,9 @@ and G groups, beyond the model and prediction design.
   follow-up and requested times; it accepts NumPy vectors and releases the GIL.
   `SurvexpResult.to_arrays()` returns independent writable time-by-group survival
   and risk-count matrices.
-- The R bridge's `survexp` evaluates formulas, contrasts and factor levels in R
-  and computes cohort and individual predictions with the shared kernels for both
-  R and Python-backed Cox fits, keeping formula environments, retained data, row
-  names, subsets, `na.exclude` and non-syntactic mapping names. For individual
-  predictions, the fitted model's own response supplies the step lookup. Sparse
-  frailty models reject new cohort curves, as R does; individual predictions keep
+- For individual Cox predictions, the fitted model's own response supplies the
+  step lookup. Sparse frailty models reject new cohort curves, as R does;
+  individual predictions keep
   the fitted frailty in the training risk sets and use zero frailty for new rows.
   The native and Python results also supply risk counts for the Hakulinen and
   conditional methods.
@@ -194,16 +191,12 @@ result = survival.pyears(response, group=attained, scale=1)
   advance to the entry time before accumulation; without a rate table and without
   events, the response is the follow-up duration. A complete `Surv` or matrix cannot
   be combined with separate start or event values, follow-up cannot be supplied
-  twice, and formula strings reject direct response or group keywords. The R
-  bridge's direct vector form still needs formula calls for rate tables.
+  twice, and formula strings reject direct response or group keywords.
 - `pyears(ratetable=cox_fit)` is not supported (R also fails); use `survexp`.
 
 `PyearsResult.to_arrays()` returns independent writable NumPy snapshots of the
 column-major cell tables, dimension lengths, observation count and off-table
-exposure; event and expected tables are `None` when absent. The R bridge
-evaluates formulas once in R, passes prepared category and rate-position matrices
-as NumPy arrays and keeps model-frame metadata, X/Y components, missing-data
-actions, unused factor levels, category classes and table labels. A no-term
+exposure; event and expected tables are `None` when absent. A no-term
 formula with `data.frame=TRUE` returns person-years and counts.
 
 The low-level person-years summary checks each table extent and their product,
@@ -269,5 +262,4 @@ summaries, rate tables and their summaries, and the `tmerge` count table support
   dimensions have levels; others have bounds in native units, with calendar bounds
   as ISO dates.
 - `summary_tmerge` returns a column-oriented count table with one row per
-  operation. The R bridge drops retained `tmerge` metadata on subsetting and
-  follows ordinary data-frame dispatch.
+  operation.

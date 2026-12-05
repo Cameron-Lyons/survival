@@ -1,4 +1,5 @@
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use rayon::prelude::*;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -72,10 +73,12 @@ impl TransferLearningConfig {
     }
 }
 
+#[cfg(feature = "python")]
 fn relu(x: f64) -> f64 {
     x.max(0.0)
 }
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct PretrainedSurvivalModel {
@@ -91,6 +94,7 @@ pub struct PretrainedSurvivalModel {
 
 #[pymethods]
 impl PretrainedSurvivalModel {
+    #[cfg(feature = "python")]
     fn predict_risk(&self, covariates: Vec<Vec<f64>>) -> PyResult<Vec<f64>> {
         if covariates.is_empty() {
             return Ok(Vec::new());
@@ -133,6 +137,7 @@ impl PretrainedSurvivalModel {
         Ok(risks)
     }
 
+    #[cfg(feature = "python")]
     fn get_embeddings(&self, covariates: Vec<Vec<f64>>) -> PyResult<Vec<Vec<f64>>> {
         if covariates.is_empty() {
             return Ok(Vec::new());
@@ -219,6 +224,7 @@ pub fn pretrain_survival_model(
     })
 }
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct TransferredModel {
@@ -232,6 +238,7 @@ pub struct TransferredModel {
 
 #[pymethods]
 impl TransferredModel {
+    #[cfg(feature = "python")]
     fn predict_risk(&self, covariates: Vec<Vec<f64>>) -> PyResult<Vec<f64>> {
         if covariates.is_empty() {
             return Ok(Vec::new());
@@ -266,6 +273,7 @@ impl TransferredModel {
         Ok(risks)
     }
 
+    #[cfg(feature = "python")]
     fn predict_survival(
         &self,
         covariates: Vec<Vec<f64>>,

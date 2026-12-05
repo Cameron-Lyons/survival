@@ -12,15 +12,18 @@ pub use crate::regression::penalized::{
 use self::kernel::{InnerFit, Kernel, KernelData};
 use crate::constants::{COX_CONVERGENCE_TOLERANCE, COX_MAX_ITER, COX_RANK_TOLERANCE};
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
 use crate::internal::matrix::matrix_rows;
 use crate::internal::numpy_utils::{FloatMatrix, FloatVec, IntVec};
 use crate::internal::validation::validate_finite;
 use crate::regression::cox_optimizer::{
     TieMethod, add_predictor_parts, predictor_bound_needs_anchor,
 };
+#[cfg(feature = "python")]
+use crate::regression::coxph::newdata_from_python;
 use crate::regression::coxph::{
     Basehaz, CoxNewData, CoxPHFit, CoxSurvfitCurve, CoxphData, FittedCox, RiskPredictors,
-    SortedRows, SurvfitOptions, centre_offset_by_stratum, newdata_from_python, nocenter_columns,
+    SortedRows, SurvfitOptions, centre_offset_by_stratum, nocenter_columns,
     predictor_origin_scales, predictor_origins, predictor_scales,
 };
 use crate::regression::coxph_wtest::wald_statistic;
@@ -538,11 +541,11 @@ pub struct CoxPenalty {
     pub term: PenaltyTerm,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl CoxPenalty {
     #[doc = " Pickle and copy support (see `internal::pickle`); a callback term"]
     #[doc = " pickles its callable, which pickle must be able to reach by name."]
-    #[cfg(feature = "python")]
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
         match &self.term {
             PenaltyTerm::Controlled(callback) => (
@@ -637,7 +640,6 @@ impl CoxPenalty {
 
     #[doc = " A user-defined penalty: `fexpr(coef, which=which)` returns the"]
     #[doc = " `coxlist` of `cox_callback` for the term's coefficients."]
-    #[cfg(feature = "python")]
     #[staticmethod]
     #[pyo3(signature = (fexpr, diag=true, sparse=false))]
     fn callback(fexpr: Py<PyAny>, diag: bool, sparse: bool) -> Self {
@@ -654,7 +656,6 @@ impl CoxPenalty {
     #[doc = " returns positive penalty derivatives and an optional recentering."]
     #[doc = " `cfun(old, info)` returns the next scalar theta, done flag and optional"]
     #[doc = " numeric history; opaque state is passed back only within this fit."]
-    #[cfg(feature = "python")]
     #[staticmethod]
     #[pyo3(signature = (pfun, cfun, diag=true, sparse=false, needs_df=false))]
     fn controlled(
@@ -716,10 +717,10 @@ impl CoxPenalty {
     }
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl CoxpenalFit {
     #[doc = " Pickle and copy support (see `internal::pickle`)."]
-    #[cfg(feature = "python")]
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<crate::internal::pickle::Reduced<'py>> {
         crate::internal::pickle::reduce(py, self)
     }

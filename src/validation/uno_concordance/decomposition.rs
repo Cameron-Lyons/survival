@@ -26,6 +26,7 @@ impl fmt::Display for CIndexDecompositionResult {
     }
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl CIndexDecompositionResult {
     #[new]

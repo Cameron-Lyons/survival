@@ -1,10 +1,13 @@
 use super::kaplan_meier;
+#[cfg(feature = "python")]
 use crate::data_types::{FloatVec, IntVec};
 use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::dist::{pchisq, pnorm, qnorm};
 use crate::internal::matrix::{cholesky2, chsolve2};
 use crate::internal::validation::validate_length;
-use crate::surv_analysis::{RmeanOption, StackedCurves, SurvfitKMResult, SurvmeanTable, survmean};
+use crate::surv_analysis::{RmeanOption, survmean};
+#[cfg(any(test, feature = "python"))]
+use crate::surv_analysis::{StackedCurves, SurvfitKMResult, SurvmeanTable};
 use ndarray::Array2;
 use pyo3::prelude::*;
 use std::collections::BTreeMap;
@@ -28,6 +31,7 @@ pub struct SurvfitSummaryRow {
     pub upper: Option<f64>,
 }
 
+#[cfg(any(test, feature = "python"))]
 impl SurvfitSummaryRow {
     fn from_table(table: &SurvmeanTable) -> Vec<Self> {
         let column = |values: &Option<Vec<f64>>, curve: usize| values.as_ref().map(|v| v[curve]);
@@ -177,6 +181,7 @@ pub fn rmst_comparison(
 #[doc = " `fit$n.id` and `start_time` the `t0` the area under the curve starts"]
 #[doc = " from.  `rmean` is `\"none\"`, `\"common\"`, `\"individual\"` or a number;"]
 #[doc = " `rmean_at` gives a numeric truncation time directly."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "survmean_curves")]
 #[pyo3(signature = (time, surv, n_risk, n_event, n, lower=None, upper=None, strata=None, n_id=None, start_time=0.0, rmean="common", rmean_at=None, scale=1.0))]
 #[allow(clippy::too_many_arguments)]
@@ -224,6 +229,7 @@ pub(crate) fn survmean_curves_py(
 
 #[doc = " Python entry point: `rmst_comparison(time, status, group, tau,"]
 #[doc = " weights=None, conf_level=0.95)`."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "rmst_comparison")]
 #[pyo3(signature = (time, status, group, tau, weights=None, conf_level=0.95))]
 pub(crate) fn rmst_comparison_py(

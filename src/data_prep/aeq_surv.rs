@@ -1,3 +1,4 @@
+#[cfg(feature = "python")]
 use crate::data_types::FloatVec;
 use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::validation::validate_length;
@@ -176,6 +177,7 @@ pub fn aeq_times(time: &[f64]) -> Vec<f64> {
 }
 
 #[doc = " Python entry point of [`aeq_surv`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "aeq_surv")]
 #[pyo3(signature = (time, time2=None, tolerance=None))]
 pub(crate) fn aeq_surv_py(

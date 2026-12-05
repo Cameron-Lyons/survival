@@ -8,6 +8,7 @@ pub enum NonMixtureType {
     Destructive,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl NonMixtureType {
     #[new]

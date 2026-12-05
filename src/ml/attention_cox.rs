@@ -1,4 +1,5 @@
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use rayon::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -64,6 +65,7 @@ impl AttentionCoxConfig {
     }
 }
 
+#[cfg(feature = "python")]
 fn scaled_dot_product_attention(query: &[f64], keys: &[Vec<f64>], values: &[Vec<f64>]) -> Vec<f64> {
     let d_k = query.len() as f64;
 
@@ -96,6 +98,7 @@ fn scaled_dot_product_attention(query: &[f64], keys: &[Vec<f64>], values: &[Vec<
     result
 }
 
+#[cfg(feature = "python")]
 #[allow(clippy::too_many_arguments)]
 fn multi_head_attention(
     query: &[f64],
@@ -150,6 +153,7 @@ fn multi_head_attention(
         .collect()
 }
 
+#[cfg(any(test, feature = "python"))]
 fn layer_norm(x: &[f64], eps: f64) -> Vec<f64> {
     let mean: f64 = x.iter().sum::<f64>() / x.len() as f64;
     let var: f64 = x.iter().map(|&xi| (xi - mean).powi(2)).sum::<f64>() / x.len() as f64;
@@ -157,6 +161,7 @@ fn layer_norm(x: &[f64], eps: f64) -> Vec<f64> {
     x.iter().map(|&xi| (xi - mean) / std).collect()
 }
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct AttentionCoxModel {
@@ -177,6 +182,7 @@ pub struct AttentionCoxModel {
 
 #[pymethods]
 impl AttentionCoxModel {
+    #[cfg(feature = "python")]
     fn predict_risk(&self, covariates: Vec<Vec<f64>>) -> PyResult<Vec<f64>> {
         if covariates.is_empty() {
             return Ok(Vec::new());
@@ -255,6 +261,7 @@ impl AttentionCoxModel {
         Ok(risks)
     }
 
+    #[cfg(feature = "python")]
     fn predict_survival(
         &self,
         covariates: Vec<Vec<f64>>,
@@ -280,6 +287,7 @@ impl AttentionCoxModel {
         Ok(survival)
     }
 
+    #[cfg(feature = "python")]
     fn get_attention_weights(&self, covariates: Vec<f64>, layer: usize) -> PyResult<Vec<Vec<f64>>> {
         if layer >= self.config.n_layers {
             return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(

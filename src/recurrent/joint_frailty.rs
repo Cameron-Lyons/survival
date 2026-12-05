@@ -16,6 +16,7 @@ pub enum FrailtyDistribution {
     Positive_Stable,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl FrailtyDistribution {
     #[new]

@@ -20,6 +20,7 @@ pub enum SurvivalLossType {
     RankingLoss,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl SurvivalLossType {
     #[new]

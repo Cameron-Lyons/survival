@@ -252,6 +252,7 @@ pub fn summary_pyears(
 
 #[doc = " Python entry point of [`summary_pyears`]: the tables of a `pyears`"]
 #[doc = " result as column-major cells over `dims` (empty for a single cell)."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "summary_pyears")]
 #[pyo3(signature = (
     pyears,

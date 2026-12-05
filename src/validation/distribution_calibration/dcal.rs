@@ -24,6 +24,7 @@ pub struct DCalibrationResult {
     pub is_calibrated: bool,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl DCalibrationResult {
     #[new]

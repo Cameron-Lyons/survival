@@ -25,6 +25,7 @@ impl std::fmt::Display for MultiTimeCalibrationResult {
     }
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl MultiTimeCalibrationResult {
     #[new]

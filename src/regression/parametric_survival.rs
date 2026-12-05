@@ -1,7 +1,10 @@
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(any(test, feature = "python"))]
+use crate::internal::matrix::matrix_rows;
 use crate::internal::matrix::{
-    cholesky2, chsolve2, matrix_from_rows, matrix_rows, symmetric_inverse_via_cholesky,
+    cholesky2, chsolve2, matrix_from_rows, symmetric_inverse_via_cholesky,
 };
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatMatrix, FloatVec, IntVec};
 use crate::internal::validation::{
     validate_finite, validate_length, validate_non_empty, validate_positive,
@@ -79,6 +82,7 @@ impl SurvregControl {
         crate::internal::pickle::reduce(py, self)
     }
 
+    #[cfg(any(test, feature = "python"))]
     #[new]
     #[pyo3(signature = (iter_max=30, rel_tolerance=1e-9, toler_chol=1e-10, outer_max=10))]
     fn new(
@@ -272,6 +276,7 @@ impl SurvregData {
 
 #[pymethods]
 impl SurvregData {
+    #[cfg(feature = "python")]
     #[new]
     #[pyo3(signature = (time, status, covariates, time2=None, weights=None, offset=None, strata=None, cluster=None))]
     #[allow(clippy::too_many_arguments)]
@@ -301,6 +306,7 @@ impl SurvregData {
     }
 
     #[doc = " The design matrix, one list per row."]
+    #[cfg(feature = "python")]
     #[getter(covariates)]
     fn covariates_rows(&self) -> Vec<Vec<f64>> {
         matrix_rows(&self.covariates)
@@ -523,6 +529,7 @@ impl SurvregFit {
     #[doc = " `predict(object, newdata, type, se.fit, p, terms)`.  `offset` and"]
     #[doc = " `strata` describe the rows of `newdata`; `assign` gives the term"]
     #[doc = " number of every design column for `type = \"terms\"`."]
+    #[cfg(feature = "python")]
     #[pyo3(name = "predict")]
     #[pyo3(signature = (newdata=None, predict_type="response", se_fit=false, p=None, offset=None, strata=None, assign=None, terms=None))]
     #[allow(clippy::too_many_arguments)]
@@ -571,6 +578,7 @@ impl SurvregFit {
     }
 
     #[doc = " `residuals(object, type, rsigma, collapse, weighted)`."]
+    #[cfg(feature = "python")]
     #[pyo3(name = "residuals")]
     #[pyo3(signature = (residual_type="response", rsigma=true, collapse=None, weighted=false))]
     pub(crate) fn residuals_py(
@@ -586,6 +594,7 @@ impl SurvregFit {
     }
 
     #[doc = " `x`: the design matrix, one list per row."]
+    #[cfg(feature = "python")]
     #[getter(covariates)]
     fn covariates_rows(&self) -> Vec<Vec<f64>> {
         matrix_rows(&self.covariates)
@@ -1310,6 +1319,7 @@ pub(crate) fn survreg_from_codes(
 
 #[doc = " `survreg.fit` with typed inputs: [`survreg_fit`] for Python, accepting a"]
 #[doc = " user-defined [`SurvregDistribution`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "survreg_fit")]
 #[pyo3(signature = (data, distribution, init=None, scale=0.0, control=None, robust=None, nstrat=None))]
 #[allow(clippy::too_many_arguments)]

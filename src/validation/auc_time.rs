@@ -39,6 +39,7 @@ impl fmt::Display for TimeDepAUCResult {
     }
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl TimeDepAUCResult {
     #[new]
@@ -87,6 +88,7 @@ impl fmt::Display for CumulativeDynamicAUCResult {
     }
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl CumulativeDynamicAUCResult {
     #[new]

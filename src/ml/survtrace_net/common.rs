@@ -21,6 +21,7 @@ pub enum SurvTraceActivation {
     ReLU,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl SurvTraceActivation {
     #[new]

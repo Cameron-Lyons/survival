@@ -318,10 +318,7 @@ least two values; the gamma correction accepts at most ten million events in one
 group. Nonfinite or negative theta proposals are errors, including a df search
 with no upper point at an exact boundary. Rust callers use `PenaltyControl`,
 `PenaltyController::new`, `PenaltyControlInput` and `PenaltyControlState` from
-`regression`, also in builds without Python. The R bridge's `ridge`, `pspline`
-and `frailty` constructors use
-these searches through callbacks with R's signatures, history transitions and
-trace output.
+`regression`, also in builds without Python.
 
 ## AFT distributions and callbacks
 
@@ -467,10 +464,9 @@ reproduces R's `set.seed(s)` stream (Mersenne-Twister, inversion), also for cust
 families; seeds are R's 32-bit integers.
 
 Python arithmetic warnings use `RuntimeWarning`; callback warnings keep their
-category and exceptions keep their identity. The R bridge forwards
-`RuntimeWarning` and `UserWarning` as they occur, so warning-as-error settings
-stop evaluation. Rust's `pdf_values`, `cdf_values`, `quantile_values` and `sample`
-ignore arithmetic warnings; their `_with_warnings` variants pass each
+category and exceptions keep their identity. Rust's `pdf_values`, `cdf_values`,
+`quantile_values` and `sample` ignore arithmetic warnings; their `_with_warnings`
+variants pass each
 `regression::DpqrWarning` to a fallible callback.
 
 ## Direct Cox curves

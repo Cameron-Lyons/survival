@@ -2,7 +2,9 @@ use super::TieMethod;
 use super::coxph::{CoxphData, CoxphOptions, fit_cox_engine};
 use super::coxph_diagnostics::risk_scores;
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
 use crate::internal::matrix::matrix_rows;
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatMatrix, FloatVec, IntVec};
 use crate::residuals::{agmart::agmart_rows, coxmart::coxmart_rows};
 use ndarray::Array2;
@@ -42,9 +44,9 @@ pub struct CoxphFitResult {
     pub n: usize,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl CoxphFitResult {
-    #[cfg(feature = "python")]
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<crate::internal::pickle::Reduced<'py>> {
         crate::internal::pickle::reduce(py, self)
     }
@@ -161,6 +163,7 @@ impl CoxphFitResult {
 }
 
 #[doc = " Bare Cox fitting on explicit arrays, without full-model post-processing."]
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (time, status, x, entry=None, strata=None, weights=None, offset=None, method="efron", init=None, iter_max=None, eps=None, toler_chol=None, nocenter=None, resid=true))]
 #[allow(clippy::too_many_arguments)]

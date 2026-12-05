@@ -9,6 +9,7 @@ pub(crate) fn sample_normal(rng: &mut crate::internal::rng::Rng) -> f64 {
     (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
 }
 
+#[cfg(any(test, feature = "python"))]
 #[inline]
 pub(crate) fn probit(p: f64) -> f64 {
     normal_inverse_cdf(p)
