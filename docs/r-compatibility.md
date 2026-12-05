@@ -115,9 +115,7 @@ alongside the corrected oracle.
   sparse term reconstruction and partial residuals can fail for a one-column dense
   design; and Cox residuals reject logical group vectors through a scalar logical
   condition. The port groups each prediction or residual once and accepts logical
-  groups (excluded rows are covered under [Cox models](#cox-models)). The R wrapper
-  keeps the group labels even where a stock method loses them while dropping a
-  one-column matrix.
+  groups (excluded rows are covered under [Cox models](#cox-models)).
 - **Null Cox models**: stock expected and survival predictions for a null Cox model
   fail when multiplying by `NULL` coefficients; the port returns the baseline hazard
   and its exponential survival.
@@ -273,8 +271,8 @@ Fit (`coxph.R`, `stacker.R`, `parsecovar.R`):
   silently turns every check off when no name matches. An empty value keeps
   them all.
 - `vcov(matrix = TRUE)` fills each transition's block as R's documentation
-  describes (a dict of `NamedMatrix` keyed by transition; the R bridge returns
-  R's 3-D array); R 3.8's own array recycles an index.
+  describes (a dict of `NamedMatrix` keyed by transition); R 3.8's own array
+  recycles an index.
 - `concordance(fit)` and `brier(fit)` refuse a multi-state fit with explicit
   messages; R fails with unrelated errors.
 
@@ -530,10 +528,7 @@ Penalized survreg (`survpenal.fit`, `survreg7.c`):
 - Counting-process KM curves retain every event time, including events on
   internal intervals of a subject. R 3.8-12's grouped branch omits those
   times from its grid, unlike its single-curve branch, so it can lose events
-  and produce incorrect pseudo-values. The bridge's recurrent-event test
-  uses a local R reference with that one grid condition corrected and also
-  compares separate single-group fits. Neither the installed R namespace nor
-  its numerical kernels are changed. Initial interval boundaries without
+  and produce incorrect pseudo-values. Initial interval boundaries without
   events or terminal censoring are omitted, following the 3.8-12 grid rule.
 - **Infinite endpoints and near ties**: once R's `aeqSurv` finds a near tie it
   applies finite cutpoints to every endpoint. Positive infinity then becomes the
@@ -639,9 +634,8 @@ counts. Parallel fits preserve the sequential addition order.
   response is missing is dropped with the others under `na.omit` (R returns NA
   for it when no other row is removed). `na.exclude` restores removed rows as
   NaN at positions relative to the selected subset.
-- **Cox rate models in the R bridge**: individual offsets enter inside the
-  exponential, and source rows stay aligned after subset and missing-value
-  handling, as in Python. Stratified conditional and Hakulinen cohorts work where
+- **Cox rate models**: individual offsets enter inside the exponential, and
+  source rows stay aligned after subset and missing-value handling. Stratified conditional and Hakulinen cohorts work where
   R 3.8-12 errors while indexing its hazard matrix. A singleton Ederer population
   reports one person at risk instead of R's training-sample count. Baselines
   without events return survival one at the requested times instead of failing
@@ -826,8 +820,8 @@ counts. Parallel fits preserve the sequential addition order.
 
 ### Versions
 
-- Historical numerical fixtures use survival 3.8-11; the R bridge's CI and
-  current response/label references use 3.8-12. `Surv2` and
+- Historical numerical fixtures use survival 3.8-11; the `r-fixtures-current` CI
+  job and current response/label references use 3.8-12. `Surv2` and
   `surv2counting` follow 3.8-12: a missing 0/1 status stays NA (the interval is
   then removed by the na.action) and a missing factor outcome is censored
   without 3.8-11's level shift. The multi-state `parsecovar2` and `survfitAJ`
@@ -866,8 +860,7 @@ counts. Parallel fits preserve the sequential addition order.
   covariates (right-censored ones, penalized fits without a sparse frailty
   included, and counting-process fits) sum that information as two Gram matrices
   rather than at each death time, with the same agreement.
-- `kernels.coxph_fit` (and the R bridge's `coxph.fit`, `agreg.fit` and
-  `agexact.fit` wrappers) follows `coxph()` rather than the bare fitters: it
+- `kernels.coxph_fit` follows `coxph()` rather than the bare fitters: it
   centers the offset, so `agreg.fit`'s info rescale count differs for a large
   offset (0 instead of 5 for heart with offset -750; coefficients and loglik
   agree), and zero-event data get `coxph()`'s skeleton where R's `coxph.fit`
@@ -976,8 +969,7 @@ counts. Parallel fits preserve the sequential addition order.
   knots that coincide with a boundary knot as R does, without R's warning.
   `scale()` is recomputed on new data, as in R.
 - Python `subset` is zero-based and accepts integer positions or a full-length
-  Boolean mask; negative and fractional positions are refused. The R bridge uses
-  R's indexing rules.
+  Boolean mask; negative and fractional positions are refused.
 - Row and column numbers follow one convention per kind of value:
 
   | Value | Base |
@@ -1012,11 +1004,10 @@ counts. Parallel fits preserve the sequential addition order.
 - The bare Cox fitters accept only the method labels `"efron"`, `"breslow"` and
   `"exact"`; arbitrary R string labels are refused.
 - The bare AFT fitters use explicit callback distributions regardless of their
-  display name, also in the R bridge's `survreg.fit`; R's C fitter selects a
-  built-in density from the display name. Fractional stratum codes are refused
-  instead of being truncated.
+  display name; R's C fitter selects a built-in density from the display name.
+  Fractional stratum codes are refused instead of being truncated.
 - `survpenal_fit` takes zero-based column indices in `pcols` and `assign` and
-  returns a zero-based `assign2`; R's are one-based, as are the R bridge's.
+  returns a zero-based `assign2`; R's are one-based.
 - `concordancefit` keeps a keyword-only `names` for the columns of x, standing
   in for R's `colnames(x)`.
 - `survobrien` keeps plain string columns untransformed like factors (a Python
@@ -1042,8 +1033,7 @@ counts. Parallel fits preserve the sequential addition order.
 - `yates_setup` refuses full matrices for survival prediction, because R's
   `outer`/`cbind` recycling does not produce one row per predictor.
 - Direct Python `pyears` calls accept response vectors and the
-  `time`/`start`/`stop`/`event` keywords with rate tables; the R bridge's direct
-  vector form still requires formula calls for rate tables. Python direct `rmap`
+  `time`/`start`/`stop`/`event` keywords with rate tables. Python direct `rmap`
   vectors have no R expression-symbol names to add to retained models.
 - `match_ratetable` rejects duplicate required column names instead of selecting
   one, and does not run arbitrary R rate-table summary callbacks or read R's
@@ -1097,7 +1087,7 @@ counts. Parallel fits preserve the sequential addition order.
   columns of an unstratified newdata matrix are unnamed.
 - Python/native quantiles of a stratified `survfit.coxph` object with several
   curves have one row per (stratum, curve), ordered as `summary()`'s table;
-  R and the R bridge return a stratum x curve x probability array.
+  R returns a stratum x curve x probability array.
   Python/native quantiles and medians always return a `QuantileSurvfitResult`,
   including single-response and single-probability calls.
   Tolerance-induced interpolation ties use R's averaged indices
@@ -1107,7 +1097,7 @@ counts. Parallel fits preserve the sequential addition order.
 - `aggregate_survfit` without `by` keeps a data axis of length 1 (the package
   convention); R returns a time x state matrix. Native and Python group labels
   list observed levels only; R's bare factor `newdata` can include unused
-  declared levels, which the R bridge keeps. The `newdata` of multi-state Cox
+  declared levels. The `newdata` of multi-state Cox
   curves holds the rows actually used; R stores the user's data frame.
 - Residuals on multi-state Cox curves raise TypeError; R returns Aalen-Johansen
   residuals of the data that ignore the Cox model.
@@ -1157,8 +1147,7 @@ counts. Parallel fits preserve the sequential addition order.
   not store, strip trailing spaces and read no global print options. Curve and
   expected-curve output does not reconstruct omission notices, and expected-curve
   output omits R's rate-table prose.
-- In the R bridge, prints equal R's except for the trailing spaces the reports drop.
-  `anova()` of a survreg fit leaves out R's heading line ` distribution with  link`:
+- `anova()` of a survreg fit leaves out R's heading line ` distribution with  link`:
   `anova.survreg` reads `object$family`, which survreg fits lack, so R prints both
   names empty.
 - `print_survreg_penal` prints the Call block as `survreg(formula = ...)`; R
