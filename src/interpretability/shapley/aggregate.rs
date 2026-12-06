@@ -130,7 +130,6 @@ pub fn aggregate_survshap(
     config=None,
     aggregation_method=None
 ))]
-#[allow(clippy::too_many_arguments)]
 pub fn survshap_from_model(
     py: Python<'_>,
     x_explain: Vec<f64>,

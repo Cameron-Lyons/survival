@@ -397,7 +397,6 @@ pub fn rttright<I: SubjectId>(input: RttrightInput<'_, I>) -> SurvivalResult<Rtt
 #[doc = " Python entry point of [`rttright`]."]
 #[pyfunction(name = "rttright")]
 #[pyo3(signature = (time, status, start=None, strata=None, weights=None, id=None, times=None, timefix=true, renorm=true))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn rttright_py(
     py: Python<'_>,
     time: Vec<f64>,

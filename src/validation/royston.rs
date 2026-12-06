@@ -151,7 +151,6 @@ pub fn royston(input: &RoystonInput<'_>) -> SurvivalResult<RoystonResult> {
 #[doc = " n_coef, entry_times=None, ties=True, adjust=False)`."]
 #[pyfunction(name = "royston")]
 #[pyo3(signature = (eta, time, status, loglik, n_event, n_coef, entry_times=None, ties=true, adjust=false))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn royston_py(
     py: Python<'_>,
     eta: FloatVec,

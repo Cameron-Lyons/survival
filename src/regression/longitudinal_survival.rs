@@ -184,7 +184,6 @@ impl JointLongSurvResult {
     survival_covariates,
     config
 ))]
-#[allow(clippy::too_many_arguments)]
 pub fn joint_longitudinal_model(
     subject_id: Vec<usize>,
     longitudinal_times: Vec<f64>,

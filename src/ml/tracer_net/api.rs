@@ -1,4 +1,3 @@
-#[allow(clippy::too_many_arguments)]
 fn fit_tracer_inner(
     x: &[f64],
     mask: &[f64],
@@ -259,7 +258,6 @@ pub struct Tracer {
 impl Tracer {
     #[staticmethod]
     #[pyo3(signature = (x, mask, time_delta, seq_lengths, n_obs, max_seq_len, n_features, time, event, config))]
-    #[allow(clippy::too_many_arguments)]
     pub fn fit(
         py: Python<'_>,
         x: Vec<f64>,
@@ -320,7 +318,6 @@ impl Tracer {
     }
 
     #[pyo3(signature = (x, mask, time_delta, seq_lengths, n_new, max_seq_len, event_idx=0))]
-    #[allow(clippy::too_many_arguments)]
     pub fn predict_hazard(
         &self,
         x: Vec<f64>,
@@ -444,7 +441,6 @@ impl Tracer {
     }
 
     #[pyo3(signature = (x, mask, time_delta, seq_lengths, n_new, max_seq_len, event_idx=0))]
-    #[allow(clippy::too_many_arguments)]
     pub fn predict_cif(
         &self,
         x: Vec<f64>,
@@ -569,7 +565,6 @@ impl Tracer {
 
 #[pyfunction]
 #[pyo3(signature = (x, mask, time_delta, seq_lengths, n_obs, max_seq_len, n_features, time, event, config=None))]
-#[allow(clippy::too_many_arguments)]
 pub fn tracer(
     py: Python<'_>,
     x: Vec<f64>,

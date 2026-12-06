@@ -322,7 +322,6 @@ impl Reference {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn death_step(
         &mut self,
         denom: f64,

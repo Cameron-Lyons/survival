@@ -35,7 +35,6 @@ impl NeuralMTLRConfig {
         l2_reg=0.001,
         seed=None
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         hidden_dims: Option<Vec<usize>>,
         num_time_bins: usize,

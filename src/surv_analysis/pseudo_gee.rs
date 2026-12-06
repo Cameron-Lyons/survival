@@ -61,7 +61,6 @@ pub struct GEEResult {
 #[pymethods]
 impl GEEResult {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         coefficients: Vec<f64>,
         std_errors: Vec<f64>,

@@ -208,7 +208,6 @@ pub fn mondrian_conformal_predict(
 
 #[pyfunction]
 #[pyo3(signature = (time, status, predicted, group_labels, predicted_new, group_labels_new, coverage_level=None, min_group_size=None))]
-#[allow(clippy::too_many_arguments)]
 pub fn mondrian_conformal_survival(
     time: Vec<f64>,
     status: Vec<i32>,

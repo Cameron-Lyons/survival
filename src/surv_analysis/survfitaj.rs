@@ -42,7 +42,6 @@ pub struct SurvfitAJData {
 }
 
 impl SurvfitAJData {
-    #[allow(clippy::too_many_arguments)]
     pub fn try_new(
         start: Option<Vec<f64>>,
         time: Vec<f64>,
@@ -1528,7 +1527,6 @@ pub fn survfitaj(
 #[doc = " Python binding of [`survfitaj`]."]
 #[pyfunction(name = "survfitaj")]
 #[pyo3(signature = (time, state, states, start=None, weights=None, strata=None, id=None, istate=None, istate_levels=None, cluster=None, se_fit=true, conf_int=0.95, conf_type="log", influence=false, start_time=None, p0=None, entry=false, time0=false, timefix=true))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn survfitaj_py(
     py: Python<'_>,
     time: FloatVec,

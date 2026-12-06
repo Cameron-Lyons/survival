@@ -28,7 +28,6 @@ impl fmt::Display for UnoCIndexResult {
 #[pymethods]
 impl UnoCIndexResult {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         c_index: f64,
         concordant: f64,

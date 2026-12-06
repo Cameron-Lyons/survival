@@ -56,7 +56,6 @@ impl DeepHitConfig {
         validation_fraction=0.1,
         use_batch_norm=true
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         shared_layers: Option<Vec<usize>>,
         cause_specific_layers: Option<Vec<usize>>,

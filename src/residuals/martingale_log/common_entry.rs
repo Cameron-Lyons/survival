@@ -14,7 +14,6 @@ struct TimeHazard {
     event_hazard: LogScale,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn martingale(
     rows: &[usize],
     by_stop: &[usize],

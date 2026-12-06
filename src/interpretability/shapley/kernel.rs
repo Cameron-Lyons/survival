@@ -152,7 +152,6 @@ fn solve_positive_definite(a: &mut [f64], b: &[f64], n: usize) -> Vec<f64> {
     x
 }
 
-#[allow(clippy::too_many_arguments)]
 fn evaluate_coalition_predictions(
     _x_explain: &[f64],
     _x_background: &[f64],

@@ -128,7 +128,6 @@ impl FastCoxConfig {
         standardize=true,
         use_simd=true
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         lambda_: f64,
         l1_ratio: f64,

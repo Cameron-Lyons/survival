@@ -96,7 +96,6 @@ impl SurvTraceConfig {
         validation_fraction=0.1,
         layer_norm_eps=1e-12
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         hidden_size: usize,
         num_hidden_layers: usize,

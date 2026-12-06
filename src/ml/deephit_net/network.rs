@@ -297,7 +297,6 @@ fn compute_ranking_loss(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_combined_gradient(
     _logits: &[f32],
     pmf: &[f32],

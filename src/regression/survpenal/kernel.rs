@@ -29,7 +29,6 @@ pub(super) struct JjPenalty {
     second2: Vec<f64>,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn add_penalty(
     case: Case,
     nf: usize,
@@ -167,7 +166,6 @@ pub(super) fn ensure_jj(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn loglik_along(
     kernel: &SurvregKernel<'_>,
     frailty: Option<&SparseFrailty<'_>>,
@@ -198,7 +196,6 @@ fn loglik_along(
     Ok(loglik + penalty)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn survreg7(
     kernel: &SurvregKernel<'_>,
     frailty: Option<&SparseFrailty<'_>>,
