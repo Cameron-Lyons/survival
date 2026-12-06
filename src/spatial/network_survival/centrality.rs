@@ -737,7 +737,6 @@ fn compute_partial_loglik(time: &[f64], event: &[i32], eta: &[f64], exp_eta: &[f
     log_lik
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_se(
     time: &[f64],
     event: &[i32],

@@ -141,7 +141,6 @@ impl CoxPHFit {
     #[doc = " `predict(fit, newdata, type, se.fit, reference)` for the vector-valued"]
     #[doc = " types `lp`, `risk`, `expected` and `survival`."]
     #[pyo3(signature = (r#type = "lp", newdata = None, new_strata = None, new_offset = None, new_time = None, new_entry = None, se_fit = false, reference = "strata", *, collapse = None))]
-    #[allow(clippy::too_many_arguments)]
     fn predict(
         &self,
         py: Python<'_>,
@@ -180,7 +179,6 @@ impl CoxPHFit {
     #[doc = " `predict(fit, type = \"terms\")`; `assign` lists the columns of each"]
     #[doc = " term (default: one term per column)."]
     #[pyo3(name = "predict_terms", signature = (newdata = None, new_strata = None, new_offset = None, se_fit = false, reference = "sample", assign = None, *, collapse = None))]
-    #[allow(clippy::too_many_arguments)]
     fn predict_terms_py(
         &self,
         py: Python<'_>,
@@ -205,7 +203,6 @@ impl CoxPHFit {
 
     #[doc = " `survfit(fit, newdata, stype, ctype, se.fit, censor, start.time)`."]
     #[pyo3(name = "survfit", signature = (newdata = None, new_strata = None, new_offset = None, stype = 2, ctype = None, se_fit = true, censor = true, start_time = None))]
-    #[allow(clippy::too_many_arguments)]
     fn survfit_py(
         &self,
         py: Python<'_>,
@@ -251,7 +248,6 @@ impl CoxPHFit {
     #[doc = " probabilities is scored as it is evaluated and never stored, so the"]
     #[doc = " result's `phat` is empty. Omit newdata to score the training rows."]
     #[pyo3(name = "brier", signature = (time, status, times, weights=None, ties=true, efron=false, timefix=true, start=None, newdata=None, new_strata=None, new_offset=None))]
-    #[allow(clippy::too_many_arguments)]
     fn brier_py(
         &self,
         py: Python<'_>,
@@ -282,7 +278,6 @@ impl CoxPHFit {
     }
 
     #[pyo3(name = "expected_survival", signature = (newdata, group, weights, new_strata=None, new_offset=None, y=None, times=None, method="ederer"))]
-    #[allow(clippy::too_many_arguments)]
     fn expected_survival_py(
         &self,
         py: Python<'_>,
@@ -416,7 +411,6 @@ impl CoxPHFit {
 
     #[doc = " `survfit(fit, newdata, id)` for time-dependent new data."]
     #[pyo3(name = "survfit_individual", signature = (newdata, new_entry, new_time, id, new_strata = None, new_offset = None, stype = 2, ctype = None, se_fit = true, censor = true, start_time = None))]
-    #[allow(clippy::too_many_arguments)]
     fn survfit_individual_py(
         &self,
         py: Python<'_>,
@@ -460,7 +454,6 @@ impl CoxPHFit {
 #[doc = " select robust variance by default. Set `robust=False` for model-based variance."]
 #[pyfunction]
 #[pyo3(signature = (time, status, x, entry=None, strata=None, weights=None, offset=None, method="efron", init=None, iter_max=None, eps=None, toler_chol=None, nocenter=None, cluster=None, robust=None))]
-#[allow(clippy::too_many_arguments)]
 pub fn coxph_fit(
     py: Python<'_>,
     time: FloatVec,

@@ -100,7 +100,6 @@ impl ContrastiveSurvConfig {
         validation_fraction=0.1,
         seed=None
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         embedding_dim: usize,
         projection_dim: usize,

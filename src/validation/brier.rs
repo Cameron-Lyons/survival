@@ -344,7 +344,6 @@ where
 #[doc = " times of (start, stop] data."]
 #[pyfunction(name = "brier")]
 #[pyo3(signature = (time, status, times, phat, weights=None, ties=true, efron=false, timefix=true, start=None))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn brier_py(
     py: Python<'_>,
     time: crate::data_types::FloatVec,

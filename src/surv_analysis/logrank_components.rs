@@ -134,7 +134,6 @@ fn left_continuous_km(
     kaplan
 }
 
-#[allow(clippy::too_many_arguments)]
 fn survdiff_stratum(
     rows: &[usize],
     stratum: usize,
@@ -406,7 +405,6 @@ pub fn survdiff_one_sample(
 #[doc = " Python binding of [`survdiff`]."]
 #[pyfunction(name = "survdiff")]
 #[pyo3(signature = (time, status, group, start=None, strata=None, rho=0.0, timefix=true))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn survdiff_py(
     py: Python<'_>,
     time: FloatVec,

@@ -254,7 +254,6 @@ fn event_groups(stop: &[f64], status: &[i32]) -> Vec<(f64, Vec<usize>)> {
     groups
 }
 
-#[allow(clippy::too_many_arguments)]
 fn update_risk_sums(
     idx: usize,
     sign: f64,
@@ -673,7 +672,6 @@ fn nested_influence(
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn influence_values_rowwise(
     moments: &[RiskMoment],
     covariates: ArrayView2<'_, f64>,
@@ -932,7 +930,6 @@ fn cluster_influence_at_time(
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn update_cluster_risk_sums(
     row_idx: usize,
     sign: f64,
@@ -949,7 +946,6 @@ fn update_cluster_risk_sums(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn influence_values_clustered(
     moments: &[RiskMoment],
     covariates: ArrayView2<'_, f64>,
@@ -1091,7 +1087,6 @@ fn influence_values_clustered(
     (dfbeta, nested_square(robust, width))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn influence_values(
     moments: &[RiskMoment],
     covariates: ArrayView2<'_, f64>,
@@ -1240,7 +1235,6 @@ pub fn aareg_fit(data: &AaregData, options: &AaregOptions) -> SurvivalResult<Aar
     test="aalen",
     test_cluster=None
 ))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn aareg_fit_py(
     py: Python<'_>,
     stop: FloatVec,
@@ -1656,7 +1650,6 @@ mod tests {
 
     /// The row-by-row influence sweep before rows outside the risk set were skipped and
     /// the influences moved to one buffer: the bitwise reference for that change.
-    #[allow(clippy::too_many_arguments)]
     fn influence_values_rowwise_reference(
         moments: &[RiskMoment],
         covariates: ArrayView2<'_, f64>,

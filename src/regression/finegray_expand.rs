@@ -303,7 +303,6 @@ pub fn finegray_expand(input: &FineGrayInput<'_>) -> SurvivalResult<FineGrayOutp
 #[doc = " and strata codes are arbitrary. Covariates remain in the calling language."]
 #[pyfunction(name = "finegray_expand")]
 #[pyo3(signature = (time, status, event_type=1, start=None, strata=None, id=None, weights=None, timefix=true))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn finegray_expand_py(
     py: Python<'_>,
     time: FloatVec,

@@ -194,7 +194,6 @@ pub struct FlexibleParametricResult {
 #[pymethods]
 impl FlexibleParametricResult {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         coefficients: Vec<f64>,
         spline_coefficients: Vec<f64>,

@@ -41,7 +41,6 @@ impl CoxTimeConfig {
         early_stopping_patience=None,
         seed=None
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         hidden_dims: Option<Vec<usize>>,
         time_embedding_dim: usize,

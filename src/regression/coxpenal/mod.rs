@@ -606,7 +606,6 @@ impl CoxPenalty {
     #[doc = " frame, before `subset` and `na.action` (by default the rows fitted)."]
     #[staticmethod]
     #[pyo3(signature = (distribution="gamma", sparse=true, theta=None, df=None, eps=None, method=None, tdf=5.0, caic=false, init=None, n=None))]
-    #[allow(clippy::too_many_arguments)]
     fn frailty(
         distribution: &str,
         sparse: bool,
@@ -808,7 +807,6 @@ impl CoxpenalFit {
 
     #[doc = " `survfit(fit, newdata, stype, ctype, se.fit, censor, start.time)`."]
     #[pyo3(name = "survfit", signature = (newdata = None, new_strata = None, new_offset = None, stype = 2, ctype = None, se_fit = true, censor = true, start_time = None))]
-    #[allow(clippy::too_many_arguments)]
     fn survfit_py(
         &self,
         py: Python<'_>,
@@ -833,7 +831,6 @@ impl CoxpenalFit {
     }
 
     #[pyo3(name = "expected_survival", signature = (newdata, group, weights, new_strata=None, new_offset=None, y=None, times=None, method="ederer"))]
-    #[allow(clippy::too_many_arguments)]
     fn expected_survival_py(
         &self,
         py: Python<'_>,
@@ -869,7 +866,6 @@ impl CoxpenalFit {
 
     #[doc = " `survfit(fit, newdata, id)` for time-dependent new data."]
     #[pyo3(name = "survfit_individual", signature = (newdata, new_entry, new_time, id, new_strata = None, new_offset = None, stype = 2, ctype = None, se_fit = true, censor = true, start_time = None))]
-    #[allow(clippy::too_many_arguments)]
     fn survfit_individual_py(
         &self,
         py: Python<'_>,
@@ -912,7 +908,6 @@ impl CoxpenalFit {
 #[doc = " only enters the concordance (a penalised fit has no robust variance)."]
 #[pyfunction]
 #[pyo3(signature = (time, status, x, penalties, pcols, assign=None, entry=None, strata=None, weights=None, offset=None, method="efron", init=None, iter_max=None, outer_max=None, eps=None, toler_chol=None, nocenter=None, cluster=None))]
-#[allow(clippy::too_many_arguments)]
 pub fn coxpenal_fit(
     py: Python<'_>,
     time: FloatVec,

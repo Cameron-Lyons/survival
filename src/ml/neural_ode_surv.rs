@@ -38,7 +38,6 @@ impl NeuralODESurvConfig {
         n_epochs=100,
         seed=None
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         hidden_dims: Option<Vec<usize>>,
         ode_hidden_dim: usize,

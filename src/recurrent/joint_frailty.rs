@@ -83,7 +83,6 @@ pub struct JointFrailtyResult {
     max_iter=500,
     tol=1e-5
 ))]
-#[allow(clippy::too_many_arguments)]
 pub fn joint_frailty_model(
     subject_id: Vec<usize>,
     rec_start: Vec<f64>,

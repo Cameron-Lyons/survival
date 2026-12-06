@@ -1,7 +1,6 @@
 //! Fitted K-P point increments, retaining log(-log(S)) before baseline rounding.
 use super::{AgsurvData, group_index, reverse_cumsum};
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn increments(
     data: &AgsurvData<'_>,
     rows: &[usize],

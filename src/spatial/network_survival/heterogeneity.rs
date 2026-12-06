@@ -167,7 +167,6 @@ fn detect_communities(adjacency: &[f64], n: usize, k: usize) -> (Vec<usize>, f64
     (communities, modularity)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_modularity_delta(
     adjacency: &[f64],
     degree: &[f64],

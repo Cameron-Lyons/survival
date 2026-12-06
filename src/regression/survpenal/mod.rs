@@ -632,7 +632,6 @@ impl SurvpenalFit {
     #[doc = " frailty model."]
     #[pyo3(name = "predict")]
     #[pyo3(signature = (newdata=None, predict_type="response", se_fit=false, p=None, offset=None, strata=None, assign=None, terms=None))]
-    #[allow(clippy::too_many_arguments)]
     fn predict_py(
         &self,
         py: Python<'_>,
@@ -697,7 +696,6 @@ impl SurvpenalFit {
 #[doc = " as for `survreg_fit`."]
 #[pyfunction]
 #[pyo3(signature = (data, distribution, penalties, pcols, assign=None, init=None, scale=0.0, control=None, robust=None, nstrat=None))]
-#[allow(clippy::too_many_arguments)]
 pub fn survpenal_fit(
     py: Python<'_>,
     data: &SurvregData,

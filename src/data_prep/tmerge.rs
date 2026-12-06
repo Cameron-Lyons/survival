@@ -456,7 +456,6 @@ pub fn tmerge_step<I: SubjectId>(
 #[doc = " update (`NaN` for `NA`)."]
 #[pyfunction(name = "tmerge_step")]
 #[pyo3(signature = (id, start, stop, update_id, update_time, kind, value=None, missing=None, prior=None, default=f64::NAN, delay=0.0, na_rm=true, check_ids=true))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn tmerge_step_py(
     py: Python<'_>,
     id: Vec<IdValue>,

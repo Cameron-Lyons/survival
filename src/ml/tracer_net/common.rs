@@ -76,7 +76,6 @@ impl TracerConfig {
         layer_norm_eps=1e-12,
         seed=None
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         embedding_dim: usize,
         num_factorized_layers: usize,
