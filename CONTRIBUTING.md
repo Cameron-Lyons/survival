@@ -159,12 +159,13 @@ that does not require the native extension:
 python -m unittest discover -s scripts/tests -v
 ruff format --check scripts/check_coverage.py scripts/compare_benchmarks.py scripts/create_release.py \
   scripts/project_requirement.py scripts/check_workflow_tool_pins.py \
-  scripts/check_package_fixtures.py scripts/tests/
+  scripts/check_package_fixtures.py scripts/check_unsafe_safety.py scripts/tests/
 ruff check scripts/check_coverage.py scripts/compare_benchmarks.py scripts/create_release.py \
   scripts/project_requirement.py scripts/check_workflow_tool_pins.py \
-  scripts/check_package_fixtures.py scripts/tests/
+  scripts/check_package_fixtures.py scripts/check_unsafe_safety.py scripts/tests/
 python3 scripts/check_workflow_tool_pins.py
 python3 scripts/check_package_fixtures.py
+python3 scripts/check_unsafe_safety.py
 ```
 
 Before a PR or broad refactor:
@@ -291,7 +292,8 @@ quirk in `docs/r-compatibility.md`. Keep algorithmic notes on scaling in
 - Keep generated files generated and hand-maintained files hand-maintained.
 - Prefer typed input structs in `src/internal/typed_inputs.rs` over repeating
   raw `Vec`/length validation in public internals.
-- Document every `unsafe` block with a concrete `SAFETY:` invariant.
+- Document every `unsafe` block with a concrete `SAFETY:` invariant;
+  `python3 scripts/check_unsafe_safety.py` enforces it under `src/`.
 - Do not advertise feature flags or devices that are placeholders only.
 - Preserve compatibility exports, but mark narrower curated APIs as the
   preferred API for new code.

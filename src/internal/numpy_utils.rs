@@ -875,12 +875,20 @@ pub(crate) fn extract_optional_vec_f64(
     obj.map(extract_vec_f64).transpose()
 }
 
+/// Build a read-only NumPy view of `array` whose lifetime is tied to `owner`.
+///
+/// # Safety
+/// `array` must point at memory owned by `owner` for as long as the returned
+/// view is reachable (typically a field of the `#[pyclass]` bound as `owner`).
+/// Callers must not mutate `array` through Rust while Python holds the view.
 #[cfg(feature = "python")]
 pub(crate) unsafe fn readonly_view<'py, D: ndarray::Dimension>(
     array: &ndarray::Array<f64, D>,
     owner: &pyo3::Bound<'py, pyo3::PyAny>,
 ) -> pyo3::Bound<'py, numpy::PyArray<f64, D>> {
     use numpy::{PyArray, PyArrayMethods};
+    // SAFETY: caller upholds the `# Safety` contract of `readonly_view`;
+    // `borrow_from_array` attaches the view to `owner`.
     let view = unsafe { PyArray::borrow_from_array(array, owner.clone()) };
     view.readwrite().make_nonwriteable();
     view

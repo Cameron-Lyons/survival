@@ -196,16 +196,17 @@ impl SurvfitAJInfluence {
     #[doc = " The `clusters x times x states` array as a read-only NumPy array."]
     #[getter(values)]
     fn values_array<'py>(this: &Bound<'py, Self>) -> Bound<'py, numpy::PyArray3<f64>> {
+        // SAFETY: `values` is a field of this Bound pyclass.
         unsafe { readonly_view(&this.get().values, this.as_any()) }
     }
 
     #[doc = " The `clusters x states` matrix as a read-only NumPy array."]
     #[getter(i0)]
     fn i0_array<'py>(this: &Bound<'py, Self>) -> Option<Bound<'py, numpy::PyArray2<f64>>> {
-        this.get()
-            .i0
-            .as_ref()
-            .map(|i0| unsafe { readonly_view(i0, this.as_any()) })
+        this.get().i0.as_ref().map(|i0| {
+            // SAFETY: `i0` is a field of this Bound pyclass.
+            unsafe { readonly_view(i0, this.as_any()) }
+        })
     }
 }
 
