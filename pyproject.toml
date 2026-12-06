@@ -179,9 +179,11 @@ ignore = []
 "scripts/create_release.py" = ["S603"]
 "scripts/generate_stubs.py" = ["E731", "S603"]
 "scripts/tests/test_check_coverage.py" = ["PT009", "PT027"]
+"scripts/tests/test_check_workflow_tool_pins.py" = ["PT009", "PT027"]
 "scripts/tests/test_compare_benchmarks.py" = ["PT009", "PT027", "S603"]
 "scripts/tests/test_compare_fixtures.py" = ["PT009", "PT027"]
 "scripts/tests/test_create_release.py" = ["PT009", "PT027", "S101"]
+"scripts/tests/test_project_requirement.py" = ["PT009", "PT027"]
 
 [tool.ruff.format]
 quote-style = "double"

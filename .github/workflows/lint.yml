@@ -136,16 +136,23 @@ jobs:
         with:
           python-version: '3.14'
 
-      - name: Install Ruff
-        run: python -m pip install ruff==0.17.5
+      - name: Install Ruff from the pyproject pin
+        run: python -m pip install "$(python3 scripts/project_requirement.py ruff)"
 
       - name: Check helper formatting
         run: >-
-          ruff format --check scripts/check_coverage.py scripts/compare_benchmarks.py scripts/create_release.py scripts/tests/
+          ruff format --check scripts/check_coverage.py scripts/compare_benchmarks.py
+          scripts/create_release.py scripts/project_requirement.py
+          scripts/check_workflow_tool_pins.py scripts/tests/
 
       - name: Lint CI helpers
         run: >-
-          ruff check scripts/check_coverage.py scripts/compare_benchmarks.py scripts/create_release.py scripts/tests/
+          ruff check scripts/check_coverage.py scripts/compare_benchmarks.py
+          scripts/create_release.py scripts/project_requirement.py
+          scripts/check_workflow_tool_pins.py scripts/tests/
+
+      - name: Reject hardcoded ruff/ty pins in workflows
+        run: python3 scripts/check_workflow_tool_pins.py
 
       - name: Test CI helpers without the extension
         run: python -m unittest discover -s scripts/tests -v
