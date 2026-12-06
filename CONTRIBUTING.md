@@ -288,3 +288,6 @@ quirk in `docs/r-compatibility.md`. Keep algorithmic notes on scaling in
 - Do not advertise feature flags or devices that are placeholders only.
 - Preserve compatibility exports, but mark narrower curated APIs as the
   preferred API for new code.
+- Long R-shaped entry points are expected; `clippy.toml` sets
+  `too-many-arguments-threshold`. Do not add
+  `#[allow(clippy::too_many_arguments)]`.

@@ -381,7 +381,6 @@ fn ipcw_treatment_effect_typed(input: IPCWTreatmentInput) -> PyResult<IPCWResult
 }
 
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (time, status, treatment, outcome, x_confounders, n_obs, n_vars, tau=None))]
 pub fn ipcw_treatment_effect(
     time: Vec<f64>,

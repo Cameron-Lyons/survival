@@ -79,7 +79,6 @@ pub struct IntervalCensoredResult {
 /// right, 2 for left and 3 for interval. The baseline time scale is the
 /// exponentiated intercept. Coefficients and standard errors contain only the
 /// supplied covariates. Aliased slopes have a NaN coefficient and zero variance.
-#[allow(clippy::too_many_arguments)]
 pub fn interval_censored_regression(
     mut left: Vec<f64>,
     right: Vec<f64>,
@@ -207,7 +206,6 @@ pub fn interval_censored_regression(
 #[pyo3(signature = (
     left, right, censor_type, x, n_obs, n_vars, distribution, max_iter=500, tol=1e-6
 ))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn interval_censored_regression_py(
     py: Python<'_>,
     left: Vec<f64>,
@@ -730,7 +728,6 @@ fn stacked_fit(
 #[doc = " right, 1 exact, 2 left, 3 interval)."]
 #[pyfunction(name = "turnbull")]
 #[pyo3(signature = (time1, time2, status, weights=None, group=None, conf_level=0.95, conf_type="log", timefix=true, se_fit=true, robust=None))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn turnbull_py(
     py: Python<'_>,
     time1: Vec<f64>,

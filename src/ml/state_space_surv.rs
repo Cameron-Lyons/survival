@@ -44,7 +44,6 @@ impl MambaSurvConfig {
         n_epochs=100,
         seed=None
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         d_model: usize,
         d_state: usize,

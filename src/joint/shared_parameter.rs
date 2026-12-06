@@ -191,7 +191,6 @@ fn longitudinal_model_slope(
     slope
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_survival_contribution(
     event_time: f64,
     event_status: i32,
@@ -293,7 +292,6 @@ fn compute_survival_contribution(
     log_hazard - cum_hazard * linear_pred.exp()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_longitudinal_contribution(
     y_obs: &[f64],
     times_obs: &[f64],
@@ -333,7 +331,6 @@ fn compute_longitudinal_contribution(
     n_surv_vars,
     config
 ))]
-#[allow(clippy::too_many_arguments)]
 pub fn joint_model(
     y_longitudinal: Vec<f64>,
     times_longitudinal: Vec<f64>,

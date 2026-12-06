@@ -169,7 +169,6 @@ struct DirectResiduals {
     schoenfeld: Vec<Vec<f64>>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn direct_residuals(
     start: Option<&[f64]>,
     stop: &[f64],

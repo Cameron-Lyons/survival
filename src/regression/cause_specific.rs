@@ -271,7 +271,6 @@ fn observation_weight(weights: Option<&[f64]>, idx: usize) -> f64 {
     weights.map_or(1.0, |values| values[idx])
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_cause_specific_gradient_hessian(
     x: &[f64],
     n: usize,
@@ -611,7 +610,6 @@ fn cause_specific_cox_fit(
 
 #[pyfunction]
 #[pyo3(signature = (x, n_obs, n_vars, time, cause, max_cause, weights=None, max_iter=100, tol=1e-9))]
-#[allow(clippy::too_many_arguments)]
 pub fn cause_specific_cox_all(
     x: Vec<f64>,
     n_obs: usize,

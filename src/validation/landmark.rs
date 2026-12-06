@@ -545,7 +545,6 @@ pub struct LifeTableResult {
 #[pymethods]
 impl LifeTableResult {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         interval_start: Vec<f64>,
         interval_end: Vec<f64>,

@@ -522,7 +522,6 @@ impl Kernel {
     /// them once the set's steps are done. Without a sparse frailty, a set of
     /// several deaths only records the step, and [`Self::finish_information`]
     /// adds the information of all its steps.
-    #[allow(clippy::too_many_arguments)]
     fn death_step(
         &mut self,
         denom: f64,
@@ -849,7 +848,6 @@ impl Kernel {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn newton(
         &mut self,
         maxiter: usize,

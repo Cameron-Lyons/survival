@@ -248,7 +248,6 @@ pub struct CalibrationResult {
 #[pymethods]
 impl CalibrationResult {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         risk_groups: Vec<f64>,
         predicted: Vec<f64>,
@@ -772,7 +771,6 @@ pub struct AdvancedCalibrationResult {
 #[pymethods]
 impl AdvancedCalibrationResult {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         ici: f64,
         e50: f64,

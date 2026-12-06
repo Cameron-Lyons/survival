@@ -29,7 +29,6 @@ impl FastCoxCvFold {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn push_train(
         &mut self,
         idx: usize,
@@ -48,7 +47,6 @@ impl FastCoxCvFold {
         self.train_offset.push(offset[idx]);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn push_test(
         &mut self,
         idx: usize,
@@ -214,7 +212,6 @@ fn unstandardize_standard_fast_cox_coefficients_into(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn fit_fast_cox_coefficients(
     x: &[f64],
     n_obs: usize,
@@ -272,7 +269,6 @@ fn fit_fast_cox_coefficients(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn fast_cox_slices(
     x: &[f64],
     n_obs: usize,
@@ -700,7 +696,6 @@ pub(crate) fn fast_cox_cv_typed(
     Ok((lambda_min, lambda_1se, mean_deviances, se_deviances))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn fast_cox(
     x: Vec<f64>,
     n_obs: usize,
@@ -720,7 +715,6 @@ pub fn fast_cox(
     fast_cox_typed(&input, config)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn fast_cox_path(
     x: Vec<f64>,
     n_obs: usize,
@@ -752,7 +746,6 @@ pub fn fast_cox_path(
     fast_cox_path_typed(&input, Some(&config))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn fast_cox_cv(
     x: Vec<f64>,
     n_obs: usize,

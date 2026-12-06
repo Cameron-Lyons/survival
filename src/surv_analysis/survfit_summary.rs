@@ -279,7 +279,6 @@ fn minmin(y: &[f64], x: &[f64], scale: f64) -> f64 {
     x[first] / scale
 }
 
-#[allow(clippy::too_many_arguments)]
 fn survmean_row(
     nused: f64,
     time: &[f64],

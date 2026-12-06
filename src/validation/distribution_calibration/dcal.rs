@@ -27,7 +27,6 @@ pub struct DCalibrationResult {
 #[pymethods]
 impl DCalibrationResult {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         statistic: f64,
         p_value: f64,

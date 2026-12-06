@@ -228,7 +228,6 @@ fn log_likelihood_gradient(
     gradient
 }
 
-#[allow(clippy::too_many_arguments)]
 fn hmc_step(
     x: &[f64],
     n: usize,

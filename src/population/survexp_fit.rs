@@ -36,7 +36,6 @@ struct SubjectIncrements<'a> {
 /// R's `pyears3b` walk of one subject, entering the rate table at `start` and
 /// followed for `y`, through the output `times`; `data2` and `limits` are scratch.
 /// Returns how many output times the subject reaches.
-#[allow(clippy::too_many_arguments)]
 fn walk_subject(
     conditional: bool,
     table: &PystepTable<'_>,

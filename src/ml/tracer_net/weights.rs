@@ -407,7 +407,6 @@ fn extract_weights(model: &TracerNetwork, config: &TracerConfig) -> StoredWeight
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_mha_cpu(
     x: &[f64],
     query_w: &[f32],
@@ -494,7 +493,6 @@ fn apply_factorized_layer_cpu(
     layer_norm_cpu(&residual3, &layer.ln_ffn_gamma, &layer.ln_ffn_beta, eps)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn predict_with_weights(
     x: &[f64],
     mask: &[f64],

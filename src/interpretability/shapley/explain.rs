@@ -1,5 +1,4 @@
 
-#[allow(clippy::too_many_arguments)]
 fn compute_shap_inner(
     x_explain: &[f64],
     x_background: &[f64],
@@ -81,7 +80,6 @@ fn compute_shap_inner(
     config=None,
     aggregation_method=None
 ))]
-#[allow(clippy::too_many_arguments)]
 pub fn survshap(
     x_explain: Vec<f64>,
     x_background: Vec<f64>,
@@ -162,7 +160,6 @@ pub fn survshap(
     confidence_level=0.95,
     config=None
 ))]
-#[allow(clippy::too_many_arguments)]
 pub fn survshap_bootstrap(
     x_explain: Vec<f64>,
     x_background: Vec<f64>,
@@ -312,7 +309,6 @@ pub fn survshap_bootstrap(
     seed=None,
     parallel=true
 ))]
-#[allow(clippy::too_many_arguments)]
 pub fn permutation_importance(
     predictions: Vec<f64>,
     time_points: Vec<f64>,

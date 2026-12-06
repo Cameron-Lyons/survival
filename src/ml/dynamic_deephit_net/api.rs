@@ -136,7 +136,6 @@ impl DynamicDeepHit {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn fit_dynamic_deephit_inner(
     x: &[f64],
     seq_lengths: &[usize],
@@ -281,7 +280,6 @@ fn fit_dynamic_deephit_inner(
 
 #[pyfunction]
 #[pyo3(signature = (x, seq_lengths, n_obs, max_seq_len, n_features, time, event, config=None))]
-#[allow(clippy::too_many_arguments)]
 pub fn dynamic_deephit(
     py: Python<'_>,
     x: Vec<f64>,

@@ -233,7 +233,6 @@ fn bootstrap_qaly_ci(
     horizon=None,
     n_bootstrap=1000
 ))]
-#[allow(clippy::too_many_arguments)]
 pub fn qaly_comparison(
     time_treated: Vec<f64>,
     status_treated: Vec<i32>,

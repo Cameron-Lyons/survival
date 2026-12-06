@@ -406,7 +406,6 @@ impl SurvregDistribution {
     #[doc = " when nonempty, are passed as a final argument (a dict when named)."]
     #[staticmethod]
     #[pyo3(name = "from_callbacks", signature = (name, init, density, deviance, quantile, variance=None, transform=None, scale=None, parms=None, parm_names=None, fitting_variance=None))]
-    #[allow(clippy::too_many_arguments)]
     fn from_callbacks_py(
         py: Python<'_>,
         name: String,

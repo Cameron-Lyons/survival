@@ -36,7 +36,6 @@ impl DistillationConfig {
         batch_size=64,
         seed=None
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         temperature: f64,
         alpha: f64,
