@@ -53,10 +53,11 @@ cargo package --allow-dirty --locked
 The standard crates.io upload limit is 10 MB. The `Cargo.toml` package allowlist
 keeps unrelated Python and R files out of the Rust archive, while retaining the
 datasets and fixtures required by its tests. When adding a Rust test that embeds
-a fixture outside `src/` or `tests/`, add that fixture to the allowlist. CI checks
-the archive size and runs the library and integration tests from its extracted
-contents. Maturin includes the Python package and shim in the source distribution
-independently of that allowlist.
+a fixture outside `src/` or `tests/`, add that fixture to the allowlist;
+`python3 scripts/check_package_fixtures.py` fails with the missing path if you
+forget. CI also checks the archive size and runs the library and integration
+tests from its extracted contents. Maturin includes the Python package and shim
+in the source distribution independently of that allowlist.
 
 Before creating a release, validate the complete hosted wheel matrix from the
 release branch and its exact commit without publishing to a registry:
@@ -157,10 +158,13 @@ that does not require the native extension:
 ```sh
 python -m unittest discover -s scripts/tests -v
 ruff format --check scripts/check_coverage.py scripts/compare_benchmarks.py scripts/create_release.py \
-  scripts/project_requirement.py scripts/check_workflow_tool_pins.py scripts/tests/
+  scripts/project_requirement.py scripts/check_workflow_tool_pins.py \
+  scripts/check_package_fixtures.py scripts/tests/
 ruff check scripts/check_coverage.py scripts/compare_benchmarks.py scripts/create_release.py \
-  scripts/project_requirement.py scripts/check_workflow_tool_pins.py scripts/tests/
+  scripts/project_requirement.py scripts/check_workflow_tool_pins.py \
+  scripts/check_package_fixtures.py scripts/tests/
 python3 scripts/check_workflow_tool_pins.py
+python3 scripts/check_package_fixtures.py
 ```
 
 Before a PR or broad refactor:
