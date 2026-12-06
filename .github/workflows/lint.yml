@@ -144,20 +144,23 @@ jobs:
           ruff format --check scripts/check_coverage.py scripts/compare_benchmarks.py
           scripts/create_release.py scripts/project_requirement.py
           scripts/check_workflow_tool_pins.py scripts/check_package_fixtures.py
-          scripts/tests/
+          scripts/check_unsafe_safety.py scripts/tests/
 
       - name: Lint CI helpers
         run: >-
           ruff check scripts/check_coverage.py scripts/compare_benchmarks.py
           scripts/create_release.py scripts/project_requirement.py
           scripts/check_workflow_tool_pins.py scripts/check_package_fixtures.py
-          scripts/tests/
+          scripts/check_unsafe_safety.py scripts/tests/
 
       - name: Reject hardcoded ruff/ty pins in workflows
         run: python3 scripts/check_workflow_tool_pins.py
 
       - name: Reject Rust fixtures missing from the crates.io allowlist
         run: python3 scripts/check_package_fixtures.py
+
+      - name: Require SAFETY comments on unsafe fns and blocks
+        run: python3 scripts/check_unsafe_safety.py
 
       - name: Test CI helpers without the extension
         run: python -m unittest discover -s scripts/tests -v

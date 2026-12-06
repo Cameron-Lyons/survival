@@ -261,6 +261,7 @@ impl SurvfitInfluence {
     #[doc = " The `clusters x times` matrix as a read-only NumPy array."]
     #[getter(values)]
     fn values_array<'py>(this: &Bound<'py, Self>) -> Bound<'py, numpy::PyArray2<f64>> {
+        // SAFETY: `values` is a field of this Bound pyclass.
         unsafe { readonly_view(&this.get().values, this.as_any()) }
     }
 }
