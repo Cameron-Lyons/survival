@@ -156,8 +156,11 @@ that does not require the native extension:
 
 ```sh
 python -m unittest discover -s scripts/tests -v
-ruff format --check scripts/check_coverage.py scripts/compare_benchmarks.py scripts/create_release.py scripts/tests/
-ruff check scripts/check_coverage.py scripts/compare_benchmarks.py scripts/create_release.py scripts/tests/
+ruff format --check scripts/check_coverage.py scripts/compare_benchmarks.py scripts/create_release.py \
+  scripts/project_requirement.py scripts/check_workflow_tool_pins.py scripts/tests/
+ruff check scripts/check_coverage.py scripts/compare_benchmarks.py scripts/create_release.py \
+  scripts/project_requirement.py scripts/check_workflow_tool_pins.py scripts/tests/
+python3 scripts/check_workflow_tool_pins.py
 ```
 
 Before a PR or broad refactor:
