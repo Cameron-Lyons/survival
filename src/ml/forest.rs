@@ -136,7 +136,6 @@ pub struct SurvivalForestConfig {
 #[pymethods]
 impl SurvivalForestConfig {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         n_trees=500,
         max_depth=None,

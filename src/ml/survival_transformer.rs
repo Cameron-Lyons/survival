@@ -44,7 +44,6 @@ impl SurvivalTransformerConfig {
         n_epochs=100,
         seed=None
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         d_model: usize,
         n_heads: usize,

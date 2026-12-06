@@ -10,7 +10,6 @@ pub struct CoxExpectedBaseline {
     pub cumhaz: Vec<f64>,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn survexp_cox_prepared(
     baselines: &[CoxExpectedBaseline],
     risk: &[f64],
@@ -31,7 +30,6 @@ pub fn survexp_cox_prepared(
 /// on the same cohort grid and validation path as ordinary prepared baselines.
 type CoxEventEvaluator<'a> = dyn Fn(usize, usize, usize) -> (f64, f64, f64) + 'a;
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn survexp_cox_evaluated(
     baselines: &[CoxExpectedBaseline],
     risk: &[f64],
@@ -273,7 +271,6 @@ fn log_sum(a: f64, b: f64) -> f64 {
 #[doc = " Numeric entry point for baselines prepared outside a fitted Rust model."]
 #[pyfunction(name = "survexp_cox_prepared")]
 #[pyo3(signature=(time, cumhaz, lengths, risk, strata, group, weights, y=None, times=None, method="ederer"))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn survexp_cox_prepared_py(
     py: Python<'_>,
     time: FloatVec,

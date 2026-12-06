@@ -80,7 +80,6 @@ fn compute_gradient_hessian_diag_fast(
     (gradient, hessian_diag)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_gradient_hessian_diag_fast_into(
     data: &FastCoxData,
     beta: &[f64],

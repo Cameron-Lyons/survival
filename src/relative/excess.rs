@@ -44,7 +44,6 @@ fn validate_relative_inputs(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_excess_hazard_inputs(
     time: &[f64],
     status: &[i32],
@@ -263,7 +262,6 @@ pub struct ExcessHazardModelResult {
     max_iter=100,
     tol=1e-6
 ))]
-#[allow(clippy::too_many_arguments)]
 pub fn excess_hazard_regression(
     time: Vec<f64>,
     status: Vec<i32>,
@@ -392,7 +390,6 @@ pub fn excess_hazard_regression(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_baseline_excess_hazard(
     time: &[f64],
     status: &[i32],

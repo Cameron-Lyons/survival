@@ -61,7 +61,6 @@ pub fn schoenfeld_residuals(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn coxscho(
     start: Option<&[f64]>,
     stop: &[f64],
@@ -80,7 +79,6 @@ pub(crate) fn coxscho(
 
 /// [`coxscho`] for rows already in its stable (stratum, stop) order: the
 /// order a fit's sorted rows keep, so a fit passes them instead of sorting.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn coxscho_ordered(
     order: &[usize],
     start: Option<&[f64]>,

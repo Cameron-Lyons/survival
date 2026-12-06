@@ -61,7 +61,6 @@ pub struct BayesianParametricConfig {
 impl BayesianParametricConfig {
     #[new]
     #[pyo3(signature = (distribution=BayesianDistribution::Weibull, beta_prior_scale=2.5, shape_prior_mean=1.0, shape_prior_sd=1.0, n_samples=2000, n_warmup=1000, n_chains=4, seed=None))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         distribution: BayesianDistribution,
         beta_prior_scale: f64,
@@ -179,7 +178,6 @@ fn exponential_log_lik(time: f64, status: i32, rate: f64) -> f64 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn log_likelihood(
     time: &[f64],
     status: &[i32],
@@ -231,7 +229,6 @@ fn log_prior(beta: &[f64], shape: f64, config: &BayesianParametricConfig) -> f64
     beta_prior + shape_prior
 }
 
-#[allow(clippy::too_many_arguments)]
 fn metropolis_step(
     time: &[f64],
     status: &[i32],

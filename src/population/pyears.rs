@@ -236,7 +236,6 @@ impl PyearsCells {
 const PY_PARALLEL_THRESHOLD: usize = 8_192;
 const PY_PARALLEL_CHUNK: usize = 4_096;
 
-#[allow(clippy::too_many_arguments)]
 fn pyears1_range(
     range: std::ops::Range<usize>,
     followup: &PyearsFollowup,
@@ -518,7 +517,6 @@ pub fn pyears(
     expect="event",
     scale=365.25,
 ))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn pyears_py(
     py: Python<'_>,
     stop: FloatVec,

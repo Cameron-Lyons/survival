@@ -117,7 +117,6 @@ pub struct MetaAnalysisResult {
 #[pymethods]
 impl MetaAnalysisResult {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         pooled_effect: f64,
         pooled_se: f64,
@@ -415,7 +414,6 @@ pub struct MetaForestPlotData {
 #[pymethods]
 impl MetaForestPlotData {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         study_names: Vec<String>,
         effects: Vec<f64>,
@@ -503,7 +501,6 @@ pub struct PublicationBiasResult {
 #[pymethods]
 impl PublicationBiasResult {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         egger_intercept: f64,
         egger_se: f64,

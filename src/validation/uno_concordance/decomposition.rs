@@ -29,7 +29,6 @@ impl fmt::Display for CIndexDecompositionResult {
 #[pymethods]
 impl CIndexDecompositionResult {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         c_index: f64,
         c_index_ee: f64,

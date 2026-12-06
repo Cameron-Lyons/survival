@@ -270,7 +270,6 @@ pub fn summary_pyears(
     conf_level=0.95,
     scale=1.0,
 ))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn summary_pyears_py(
     pyears: Vec<f64>,
     n: Vec<f64>,

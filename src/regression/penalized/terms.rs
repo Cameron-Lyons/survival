@@ -214,7 +214,6 @@ pub(crate) struct TermState<'a> {
     callback_state: Option<super::callbacks::CallbackState>,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_term_states<'a>(
     terms: &'a [ModelTerm],
     assign2: &[Vec<usize>],
@@ -501,7 +500,6 @@ pub(crate) fn events_by_group(groups: &[i64], status: &[i32]) -> Vec<f64> {
     sums.into_values().collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn update_controls(
     terms: &mut [TermState<'_>],
     outer: usize,

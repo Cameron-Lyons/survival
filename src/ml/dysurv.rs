@@ -38,7 +38,6 @@ impl DySurvConfig {
         kl_weight=0.1,
         seed=None
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         latent_dim: usize,
         hidden_dims: Option<Vec<usize>>,

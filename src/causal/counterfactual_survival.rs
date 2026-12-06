@@ -35,7 +35,6 @@ impl CounterfactualSurvivalConfig {
         dropout_rate=0.1,
         seed=None
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         representation_dim: usize,
         hidden_dims: Option<Vec<usize>>,

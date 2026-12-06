@@ -84,7 +84,6 @@ impl Kernel {
     /// the score terms and step means of [`Self::death_step`], recorded in
     /// `gram`; returns the time's `(alpha, gamma)` and adds each step's
     /// log-likelihood term to `newlk` as the sweeps do.
-    #[allow(clippy::too_many_arguments)]
     fn gram_death_steps(
         &self,
         gram: &mut CoxGram,

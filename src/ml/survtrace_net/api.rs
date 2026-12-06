@@ -1,4 +1,3 @@
-#[allow(clippy::too_many_arguments)]
 fn fit_survtrace_inner(
     x_cat: Option<&[i64]>,
     x_num: &[f64],
@@ -222,7 +221,6 @@ pub struct SurvTrace {
 impl SurvTrace {
     #[staticmethod]
     #[pyo3(signature = (x_cat, x_num, n_obs, num_cat_features, num_num_features, cat_cardinalities, time, event, config))]
-    #[allow(clippy::too_many_arguments)]
     pub fn fit(
         py: Python<'_>,
         x_cat: Option<Vec<i64>>,
@@ -441,7 +439,6 @@ impl SurvTrace {
 
 #[pyfunction]
 #[pyo3(signature = (x_cat, x_num, n_obs, num_cat_features, num_num_features, cat_cardinalities, time, event, config=None))]
-#[allow(clippy::too_many_arguments)]
 pub fn survtrace(
     py: Python<'_>,
     x_cat: Option<Vec<i64>>,

@@ -35,7 +35,6 @@ impl CausalForestConfig {
         honesty_fraction=0.5,
         seed=None
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         n_trees: usize,
         max_depth: usize,

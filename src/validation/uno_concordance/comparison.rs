@@ -25,7 +25,6 @@ pub struct ConcordanceComparisonResult {
 #[pymethods]
 impl ConcordanceComparisonResult {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         c_index_1: f64,
         c_index_2: f64,

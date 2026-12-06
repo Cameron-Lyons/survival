@@ -54,7 +54,6 @@ pub(crate) fn coxscore2_rows(
 /// [`coxscore2_rows`] for rows already in its (stratum, time, status
 /// descending, row) order, which a fit derives from its sorted rows with
 /// [`crate::core::strata_order::events_first_within_ties`] instead of sorting.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn coxscore2_rows_ordered(
     order: &[usize],
     time: &[f64],

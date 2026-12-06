@@ -278,7 +278,6 @@ pub fn doubly_robust_conformal_calibrate(
 
 #[pyfunction]
 #[pyo3(signature = (time_calib, status_calib, predicted_calib, predicted_new, coverage_level=None, cutoff=None, seed=None, trim=None))]
-#[allow(clippy::too_many_arguments)]
 pub fn doubly_robust_conformal_survival(
     time_calib: Vec<f64>,
     status_calib: Vec<i32>,

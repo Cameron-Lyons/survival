@@ -114,7 +114,6 @@ fn predict_survival(model: &OutcomeModel, x_row: &[f64], time_points: &[f64]) ->
 
 #[pyfunction]
 #[pyo3(signature = (time, status, treatment, x_confounders, n_obs, n_vars, tau=None, n_bootstrap=None))]
-#[allow(clippy::too_many_arguments)]
 pub fn g_computation(
     time: Vec<f64>,
     status: Vec<i32>,
@@ -252,7 +251,6 @@ fn compute_rmst(time_points: &[f64], survival: &[f64], tau: f64) -> f64 {
     rmst
 }
 
-#[allow(clippy::too_many_arguments)]
 fn bootstrap_se(
     time: &[f64],
     status: &[i32],

@@ -30,7 +30,6 @@ impl std::fmt::Display for BrierCalibrationResult {
 #[pymethods]
 impl BrierCalibrationResult {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         time_point: f64,
         brier_score: f64,

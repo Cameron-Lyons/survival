@@ -260,7 +260,6 @@ pub fn survexp(ratetable: &RateTable, input: SurvexpInput<'_>) -> SurvivalResult
 #[doc = " The kernel runs with the GIL released."]
 #[pyfunction(name = "survexp")]
 #[pyo3(signature = (ratetable, positions, y=None, group=None, times=None, method=None, cohort=true, conditional=false, scale=1.0))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn survexp_py(
     py: Python<'_>,
     ratetable: &RateTable,

@@ -677,7 +677,6 @@ impl SurvfitKMResult {
         cumhaz=None, std_chaz=None, lower=None, upper=None, logse=true, conf_int=0.95,
         conf_type="log", r#type="right", t0=0.0
     ))]
-    #[allow(clippy::too_many_arguments)]
     fn py_from_stacked(
         time: Vec<f64>,
         n_risk: Vec<f64>,
@@ -729,7 +728,6 @@ impl SurvfitKMResult {
         cumhaz=None, std_chaz=None, lower=None, upper=None, logse=true, conf_int=0.95,
         conf_type="log", r#type="right", t0=0.0
     ))]
-    #[allow(clippy::too_many_arguments)]
     fn py_from_stacked_columns(
         time: FloatVec,
         n_risk: FloatVec,
@@ -1996,7 +1994,6 @@ fn fit_with_counts_validated(
 #[doc = " `survfit.formula` and `survfitKM`."]
 #[pyfunction(name = "survfitkm")]
 #[pyo3(signature = (time, status, start=None, weights=None, strata=None, id=None, cluster=None, stype=1, ctype=1, se_fit=true, conf_int=0.95, conf_type="log", conf_lower="usual", start_time=None, robust=None, influence=0, entry=false, timefix=true, reverse=false))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn survfitkm_py(
     py: Python<'_>,
     time: FloatVec,

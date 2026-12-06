@@ -163,7 +163,6 @@ impl CoxphFitResult {
 #[doc = " Bare Cox fitting on explicit arrays, without full-model post-processing."]
 #[pyfunction]
 #[pyo3(signature = (time, status, x, entry=None, strata=None, weights=None, offset=None, method="efron", init=None, iter_max=None, eps=None, toler_chol=None, nocenter=None, resid=true))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn coxph_fit_raw(
     py: Python<'_>,
     time: FloatVec,

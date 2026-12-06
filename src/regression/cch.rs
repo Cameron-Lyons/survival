@@ -274,7 +274,6 @@ fn validate_cch_inputs(
     Ok(width)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_borgan_inputs(
     stop: &[f64],
     status: &[i32],
@@ -631,7 +630,6 @@ struct BorganComputation {
     sc: Array2<f64>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn borgan_fit(
     stop: &[f64],
     status: &[i32],
@@ -872,7 +870,6 @@ pub fn cch(data: CchData, options: CchOptions) -> SurvivalResult<CchFitResult> {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn cch_unstratified(
     stop: Vec<f64>,
     status: Vec<i32>,
@@ -939,7 +936,6 @@ fn cch_unstratified(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn cch_stratified(
     stop: Vec<f64>,
     status: Vec<i32>,
@@ -995,7 +991,6 @@ fn cch_stratified(
 #[doc = " Python binding of [`cch`]."]
 #[pyfunction]
 #[pyo3(signature = (stop, status, covariates, subcohort, id, cohort_size, start=None, method="Prentice", robust=false))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cch_fit(
     py: Python<'_>,
     stop: FloatVec,
@@ -1027,7 +1022,6 @@ pub(crate) fn cch_fit(
 #[doc = " Python binding of [`cch`] for the Borgan methods."]
 #[pyfunction]
 #[pyo3(signature = (stop, status, covariates, subcohort, id, stratum, cohort_sizes, start=None, method="I.Borgan"))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cch_borgan_fit(
     py: Python<'_>,
     stop: FloatVec,
@@ -1060,7 +1054,6 @@ pub(crate) fn cch_borgan_fit(
 mod tests {
     use super::*;
 
-    #[allow(clippy::too_many_arguments)]
     fn fit(
         stop: Vec<f64>,
         status: Vec<i32>,
@@ -1090,7 +1083,6 @@ mod tests {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn fit_borgan(
         stop: Vec<f64>,
         status: Vec<i32>,

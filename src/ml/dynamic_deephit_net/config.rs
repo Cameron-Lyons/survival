@@ -87,7 +87,6 @@ impl DynamicDeepHitConfig {
         validation_fraction=0.1,
         seed=None
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         temporal_type: TemporalType,
         embedding_dim: usize,

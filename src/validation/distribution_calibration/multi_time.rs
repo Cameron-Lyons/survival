@@ -28,7 +28,6 @@ impl std::fmt::Display for MultiTimeCalibrationResult {
 #[pymethods]
 impl MultiTimeCalibrationResult {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         time_points: Vec<f64>,
         brier_scores: Vec<f64>,

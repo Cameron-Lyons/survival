@@ -179,7 +179,6 @@ pub fn rmst_comparison(
 #[doc = " `rmean_at` gives a numeric truncation time directly."]
 #[pyfunction(name = "survmean_curves")]
 #[pyo3(signature = (time, surv, n_risk, n_event, n, lower=None, upper=None, strata=None, n_id=None, start_time=0.0, rmean="common", rmean_at=None, scale=1.0))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn survmean_curves_py(
     py: Python<'_>,
     time: FloatVec,
