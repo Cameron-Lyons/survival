@@ -43,14 +43,14 @@ Documentation = "https://github.com/Cameron-Lyons/survival#python-package-layout
 Issues = "https://github.com/Cameron-Lyons/survival/issues"
 
 [project.optional-dependencies]
-plot = ["matplotlib>=3.8"]
+plot = ["matplotlib>=3.11.2"]
 dev = [
   "pre-commit==4.7.0",
   "ruff==0.17.6",
   "ty==0.0.112",
 ]
 test = [
-  "matplotlib>=3.8",
+  "matplotlib>=3.11.2",
   "pytest==9.2.0",
   "pytest-cov==7.1.0",
   "pandas==3.1.1",
