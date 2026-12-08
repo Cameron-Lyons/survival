@@ -34,7 +34,7 @@ keywords = [
   "rust",
 ]
 dependencies = [
-  "numpy>=1.20.0",
+  "numpy>=2.4.6",
 ]
 
 [project.urls]
