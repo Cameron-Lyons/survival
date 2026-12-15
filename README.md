@@ -36,10 +36,15 @@ AFT models, multi-state Cox models and their curves, multistate summaries and
 expected survival from Cox models. [R compatibility](docs/r-compatibility.md)
 lists every known difference from R, the validation coverage and the
 [limitations of R itself](docs/r-compatibility.md#reference-limitations).
+
+**Upgrading from 2.1.0?** Version 2.2.0 requires NumPy 2.4.6 or later and removes the
+experimental R bridge. Some results change to match R. The [changelog](CHANGELOG.md)
+lists them.
+
 **Upgrading from 2.0.0?** Version 2.1.0 includes breaking changes in the Python and
 Rust APIs. See the
 [migration guide](https://github.com/Cameron-Lyons/survival/blob/v2.1.0/docs/migration-2.1.md)
-for replacements and the [changelog](CHANGELOG.md) for the full release notes.
+for replacements.
 
 ## Documentation
 
