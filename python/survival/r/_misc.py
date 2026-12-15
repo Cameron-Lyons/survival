@@ -961,7 +961,7 @@ def brier(
         return BrierResult(rsquared=result.rsquared, brier=result.brier, times=result.times)
     phat = _brier_model_predictions(fit, engine, newdata, eval_times)
     result = _core.brier(dtime, dstat, eval_times, phat, **kernel)
-    # Any other detail value is checked once the scores are computed, as before.
+    # Any other detail value is checked once the scores are computed.
     _normalize_bool_option(detail, "detail")
     return BrierResult(
         rsquared=result.rsquared,

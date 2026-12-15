@@ -959,7 +959,6 @@ pub(crate) fn yates_survival_summary_py(
 #[cfg(feature = "python")]
 #[pyfunction(name = "yates")]
 #[pyo3(signature = (cmat, beta, vmat, offset=0.0, sigma2=None, estimable=None, test="global"))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn yates_py(
     py: Python<'_>,
     cmat: FloatRows,
@@ -1034,7 +1033,6 @@ fn simulate_py(
 #[cfg(feature = "python")]
 #[pyfunction(name = "yates_risk")]
 #[pyo3(signature = (xmatlist, beta, vmat, means, estimable=None, nsim=200, seed=0, test="global", term=None, normal_draws=None))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn yates_risk_py(
     py: Python<'_>,
     xmatlist: Vec<FloatRows>,
@@ -1067,7 +1065,6 @@ pub(crate) fn yates_risk_py(
 #[cfg(feature = "python")]
 #[pyfunction(name = "yates_response")]
 #[pyo3(signature = (xmatlist, beta, vmat, inverse_link, means=None, estimable=None, nsim=200, seed=0, test="global", term=None, normal_draws=None))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn yates_response_py(
     py: Python<'_>,
     xmatlist: Vec<FloatRows>,
@@ -1122,7 +1119,6 @@ pub(crate) fn yates_response_py(
 #[cfg(feature = "python")]
 #[pyfunction(name = "yates_predict")]
 #[pyo3(signature = (xmatlist, beta, vmat, predict, means=None, estimable=None, nsim=200, seed=0, test="global", term=None, normal_draws=None))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn yates_predict_py(
     py: Python<'_>,
     xmatlist: Vec<FloatRows>,
@@ -1175,7 +1171,6 @@ pub(crate) fn yates_predict_py(
 #[cfg(feature = "python")]
 #[pyfunction(name = "yates_survival")]
 #[pyo3(signature = (xmatlist, beta, vmat, means, time, cumhaz, rmean, conf_int=0.95, estimable=None, nsim=200, seed=0, test="global", term=None, normal_draws=None))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn yates_survival_py(
     py: Python<'_>,
     xmatlist: Vec<FloatRows>,

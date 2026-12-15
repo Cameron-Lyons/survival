@@ -755,9 +755,9 @@ def survreg(
 ) -> SurvregModel:
     """Fit a parametric survival regression model, like R's ``survreg``.
 
-    ``formula`` is an R formula string (``"Surv(time, status) ~ age + strata(sex)"``) or a
-    ``Surv`` response with the design given as ``x`` (the R bridge passes it as
-    ``response=``); the remaining arguments are R's (``dist`` accepts a name, a
+    ``formula`` (also accepted as ``response=``) is an R formula string
+    (``"Surv(time, status) ~ age + strata(sex)"``) or a ``Surv`` response with the design
+    given as ``x``; the remaining arguments are R's (``dist`` accepts a name, a
     ``SurvregDistribution`` or an R-style list; extra keywords are ``survreg.control``
     options).
     """

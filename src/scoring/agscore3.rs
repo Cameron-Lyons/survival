@@ -33,7 +33,6 @@ pub fn agscore3(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn agscore3_rows(
     start: &[f64],
     stop: &[f64],
@@ -68,7 +67,6 @@ pub(crate) fn agscore3_start_order(order: &[usize], start: &[f64], strata: &[i32
 
 /// [`agscore3_rows`] for rows already in its (stratum, stop, event
 /// descending, row) order, with `sort1` from [`agscore3_start_order`].
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn agscore3_rows_ordered(
     order: &[usize],
     sort1: &[usize],
@@ -103,7 +101,6 @@ pub(crate) fn agscore3_rows_ordered(
     scatter_rows(&sorted, order)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn agscore3_sorted(
     tstart: &[f64],
     tstop: &[f64],

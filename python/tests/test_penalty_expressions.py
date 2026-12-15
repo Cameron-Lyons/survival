@@ -268,7 +268,7 @@ def test_arguments_sharing_a_name_but_not_their_values_are_refused(lung):
     ):
         with pytest.raises(ValueError, match="has the same name"):
             r.coxph(f"Surv(time, status) ~ {term}", data)
-    # The same values twice, however spelled, fit as before.
+    # The same values twice, however spelled, fit.
     for term in ("ridge(log(age), log( age ), theta=1)", "ridge(age, age, theta=1)"):
         assert r.coxph(f"Surv(time, status) ~ {term}", data).n == len(lung["time"])
 

@@ -218,10 +218,9 @@ def predict_large_dataset(
     output_file: str | None = None,
     verbose: bool = False,
 ) -> NDArray[np.float64]:
-    """Predict on a large dataset using batched processing.
+    """Predict risk scores on a large dataset in batches.
 
-    This is a utility function for making predictions on datasets that may
-    not fit in memory. It processes the data in batches and optionally
+    Processes datasets that may not fit in memory in batches and optionally
     writes results to a memory-mapped file.
 
     Parameters
@@ -285,8 +284,8 @@ def survival_curves_to_disk(
 ) -> tuple[NDArray[np.float64], np.memmap]:
     """Compute survival curves and write to disk for large datasets.
 
-    This function computes survival curves in batches and stores them in
-    a memory-mapped file, allowing processing of datasets larger than RAM.
+    Computes survival curves in batches and writes them to a memory-mapped
+    file so datasets larger than RAM can be processed.
 
     Parameters
     ----------

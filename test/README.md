@@ -1,4 +1,4 @@
-# Validation Assets
+# Validation assets
 
 This directory holds the R reference fixtures used to check parity with the
 CRAN `survival` package. It is not the home of the Python test suite: Python
@@ -7,7 +7,7 @@ tests live in `python/tests/`, and Rust tests live next to the code they cover
 
 ## Contents
 
-- `r/` holds the R differential fixture harness: `r/generate_fixtures.R`
+- `r/` holds the R differential fixture suite: `r/generate_fixtures.R`
   writes `r/fixtures/*.json` from CRAN `survival`, and both test suites read
   them (`python/tests/test_r_fixtures.py`, `src/tests/r_fixtures.rs`). See
   `r/README.md` for the schema, the `KNOWN_FAILURES` burndown lists, and how
@@ -20,7 +20,7 @@ The historical `legacy-rust/` reference scripts were never compiled by
 `cargo test` and have been removed; see git history (`git log -- test/legacy-rust`)
 if you need them.
 
-## Supported Test Flows
+## Supported test flows
 
 For normal development, use the maintained test entry points:
 

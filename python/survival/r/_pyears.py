@@ -1656,7 +1656,7 @@ def _survexp_method(method: str | None, cohort: Any, conditional: Any, has_respo
 def _survexp_vectors(
     time: Any, age: Any, year: Any, sex: Any
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    """The reticulate bridge's vector call as data and ``rmap`` for ``time ~ 1``."""
+    """The direct vector call as data and ``rmap`` for ``time ~ 1``."""
 
     if time is None or age is None or year is None:
         raise ValueError("the direct survexp call requires time, age and year")
@@ -1817,7 +1817,7 @@ def survexp(
 
     ``formula`` is ``~ group``, ``time ~ group`` or ``Surv(time, status) ~ group``
     with ``rmap`` naming the rate-table variables.  The ``time``/``age``/``year``/
-    ``sex`` keywords are the reticulate bridge's vector call (``survexp.us`` with
+    ``sex`` keywords are a direct vector call (``survexp.us`` with
     ``rmap = list(age, sex, year)``).  The individual methods return one value per
     subject. ``model=True`` retains the evaluated model frame. Otherwise
     ``x=True`` retains the grouping factor (ones without groups), and ``y=True``

@@ -26,7 +26,7 @@ groups such as `kaplan_meier`, `curve_summary`, `curve_table`, `matrix_curves`,
 `expected_survival_summary_bench`, `rate_matching_bench`, `yates_sgtt_bench` and
 `tmerge_bench`, plus `turnbull_bench` and `neardate_bench`;
 `benches/concordance_benchmarks.rs` and
-`benches/survfitaj_benchmarks.rs` cover concordance and Aalen–Johansen fits.
+`benches/survfitaj_benchmarks.rs` cover concordance and Aalen-Johansen fits.
 
 ```sh
 RAYON_NUM_THREADS=1 cargo bench --bench survival_benchmarks -- kaplan_meier
@@ -100,7 +100,7 @@ diagnostic benchmarks include tied Breslow events with ordinary and extreme risk
 - Because that preparation is a roughly fixed cost per call, stock R is faster for
   cheap R-facing operations, such as returning a stored model matrix or small
   formula predictions. The native kernels are faster for heavier work, such as
-  weighted Kaplan–Meier curves with robust variance, AFT term predictions, Cox
+  weighted Kaplan-Meier curves with robust variance, AFT term predictions, Cox
   survival simulations in `yates` and rate-table expected survival.
 
 ## How the kernels scale
@@ -114,7 +114,7 @@ diagnostic benchmarks include tied Breslow events with ordinary and extreme risk
   the jump grid across workers, each accumulating the observations in input
   order. Each EM iteration still takes O(n j) work in the worst case. Preserving
   the order of the floating-point sums keeps the acceleration and stopping
-  decisions reproducible across worker counts. The Kaplan–Meier update sorts
+  decisions reproducible across worker counts. The Kaplan-Meier update sorts
   the augmented observation rows once.
   Each iteration then takes O(n + j) time for the product-limit calculation,
   accumulating tied weights in the same order as the full kernel. The final
@@ -122,21 +122,21 @@ diagnostic benchmarks include tied Breslow events with ordinary and extreme risk
   fits gather the rows for each stratum once. The
   `turnbull_bench::interleaved_strata` benchmark holds rows per stratum fixed
   as the number of strata grows.
-- Kaplan–Meier fits sort once (O(n log n)). For right-censored data with one
+- Kaplan-Meier fits sort once (O(n log n)). For right-censored data with one
   observation per cluster and no influence matrix, including the usual weighted
   curve where fractional weights select robust variance, standard errors come
   from an O(n) sweep: observations at risk share a coefficient, departed
   observations' influences evolve by product-limit factors, and suffix sums of
   squared weight shares use the total weight at risk at each event.
   Preparing and fitting multiple curves stays sequential for at most 1,000
-  observations, avoiding thread-dispatch overhead on small stratified fits.
+  observations to avoid thread-dispatch overhead on small stratified fits.
   Larger fits retain parallel curve preparation and fitting.
 - Subtracting a large case weight can erase smaller subjects still at risk.
   For widely separated weights, delayed-entry curves and clustered influence
   calculations keep integer sums for each occupied binary exponent. Removing
   a weight updates its exponent's sum exactly. Reporting a risk total visits
   only the occupied exponents.
-- Right-censored Kaplan–Meier fits with repeated clusters and no influence request
+- Right-censored Kaplan-Meier fits with repeated clusters and no influence request
   keep each cluster's influence as its weight at risk times a shared coefficient
   plus a departed part, held in running sums of squares and products that change
   only when a row leaves: O(n + t + c log n) per curve for c clusters and t times,
@@ -161,13 +161,13 @@ diagnostic benchmarks include tied Breslow events with ordinary and extreme risk
   only for counting-process data. Outside the moment sweep, each event time updates
   up to four state or hazard rows in one pass over the clusters, keeping every
   sum's order, so results are unchanged bit for bit.
-- Stratified Kaplan–Meier and Aalen–Johansen fits number every curve's clusters
+- Stratified Kaplan-Meier and Aalen-Johansen fits number every curve's clusters
   through one table cleared after each curve, then fit the curves in parallel when
   there are several curves and more than 1,000 rows. Integer ids and clusters whose
   values span fewer than 2n values are numbered through a table indexed by value,
-  others through a hash map. Kaplan–Meier fits reuse input columns when all
+  others through a hash map. Kaplan-Meier fits reuse input columns when all
   rows are retained. A single curve uses the fitted cluster codes directly.
-- `survfit.coxph(newdata)` curve columns become Kaplan–Meier engines in one native
+- `survfit.coxph(newdata)` curve columns become Kaplan-Meier engines in one native
   call that reads the time-by-curve matrices directly, with no per-element Python
   conversion. The result stores its curve matrices as arrays and builds the nested
   lists of a field only when it is read, so `survfit(coxph, newdata=)` with 1,000
@@ -189,8 +189,8 @@ diagnostic benchmarks include tied Breslow events with ordinary and extreme risk
   blocks per state. Python flattens pseudo-values in time, state and subject
   order with one conversion of the native result.
 - `survcheck` uses the subject ordering prepared for interval checks to count
-  visits to each state. It builds the event table from visit-count histograms,
-  avoiding a subject-by-state matrix.
+  visits to each state. It builds the event table from visit-count histograms
+  instead of a subject-by-state matrix.
 - Multistate summaries allocate selected output rows directly and represent
   inserted initial rows in the selection indices. Sparse requested-time summaries
   and multistate Cox row selection avoid copying the fitted time grid, counts,
@@ -223,7 +223,7 @@ diagnostic benchmarks include tied Breslow events with ordinary and extreme risk
   alongside the O(n) predictors.
   When every row enters before the earliest stop, extreme risk moments use a
   reverse additive sweep. Martingale and score diagnostics use forward hazard
-  prefixes, avoiding cancellation and repeated tree updates in case-cohort fits.
+  prefixes to avoid cancellation and repeated tree updates in case-cohort fits.
   Additive accumulation takes O(n (p + 1)) work and retained storage; sorting
   and score interval lookup retain O(n log n) work.
   Delayed-entry intervals and covariance requests retain trees for active risk
@@ -235,7 +235,7 @@ diagnostic benchmarks include tied Breslow events with ordinary and extreme risk
   effects. Each risk total separates the compensated predictor from the relative
   mass, preserving multiplicities without changing tree complexity.
   Prediction combines relative risk and baseline hazard before
-  exponentiating. Kalbfleisch–Prentice curves keep log survival increments;
+  exponentiating. Kalbfleisch-Prentice curves keep log survival increments;
   single deaths and equal-risk ties have a closed-form increment, while
   heterogeneous ties use a scalar root solve. Ordinary K-P inputs reuse the
   ordinary risk sums, with a log-sweep fallback when entry subtraction loses
@@ -252,8 +252,8 @@ diagnostic benchmarks include tied Breslow events with ordinary and extreme risk
 - Penalized fits use the same risk representation for extreme predictors.
   Sparse frailty groups integrate score and information updates only when their
   active risks change, using hazard interval queries. Efron ties accumulate block
-  moments and visit each affected group once, avoiding a loop over every group for
-  each tied death and a dense matrix of frailty indicators.
+  moments and visit each affected group once instead of looping over every group
+  for each tied death or building a dense matrix of frailty indicators.
 - Fit preparation sorts packed (stratum, time) integer keys instead of row
   indices through a comparator, and centres and scales covariates in row-major
   passes. Tied-death second moments are accumulated only at Efron death times
@@ -350,9 +350,9 @@ diagnostic benchmarks include tied Breslow events with ordinary and extreme risk
 
 ### AFT models
 
-- Formula designs are built as owned contiguous NumPy arrays, avoiding Python
-  row lists and per-element conversion at the native boundary. Retained model
-  matrices (`x=True`) still expose the existing list representation.
+- Formula designs are built as owned contiguous NumPy arrays instead of Python
+  row lists, which skips per-element conversion at the native boundary. Retained
+  model matrices (`x=True`) still expose the existing list representation.
 - Built-in families have one compiled likelihood sweep each, with the stratum
   scales and their logarithms computed once per evaluation. They allocate no
   endpoint or density buffers; callback families use workspace linear
@@ -381,7 +381,7 @@ diagnostic benchmarks include tied Breslow events with ordinary and extreme risk
 
 ### Other routines
 
-- `royston()`'s Gönen–Heller concordance sums `1 / (1 + exp(s_i - s_j))` over the
+- `royston()`'s Gönen-Heller concordance sums `1 / (1 + exp(s_i - s_j))` over the
   pairs of the sorted predictor by halving the index range. Pairs across two halves
   are counted as one each once the halves are 37 apart (the kernel rounds to one),
   summed directly when there are at most 4096 of them, and otherwise interpolated in
@@ -392,7 +392,7 @@ diagnostic benchmarks include tied Breslow events with ordinary and extreme risk
   weights are compensated, so tied predictors do not accumulate one-sided rounding.
   Work is O(n p log n) for p nodes, and the fixed splits make the result
   independent of the thread count.
-- Raw Cox and Andersen–Gill martingale residuals use logarithmic risk-set sums
+- Raw Cox and Andersen-Gill martingale residuals use logarithmic risk-set sums
   for extreme or zero risks and weights. Range sums of log-hazard increments
   preserve small contributions after large ones, including disjoint entry/exit
   intervals. This fallback costs O(n log n); ordinary inputs retain the existing
@@ -405,10 +405,10 @@ diagnostic benchmarks include tied Breslow events with ordinary and extreme risk
   array, so each death, censoring or entry updates both in one walk. Once the
   death tree is complete, its final influence sums are read once per tree node
   instead of once per row. Predictor ranks and the sweep order come from sorts
-  of packed integer keys, avoiding comparisons that load random rows. Without
+  of packed integer keys so comparisons do not load random rows. Without
   standard errors only the risk-set tree is kept.
-- Numeric NumPy concordance matrices pass through a typed native constructor,
-  avoiding a nested Python list and its per-element conversions. Contiguous,
+- Numeric NumPy concordance matrices pass through a typed native constructor
+  instead of building a nested Python list with per-element conversions. Contiguous,
   strided and Fortran-ordered arrays retain the same row and column order.
 - Redistribution-to-the-right weights group observed strata, with storage
   proportional to the rows and observed groups instead of the largest label.
@@ -475,10 +475,10 @@ diagnostic benchmarks include tied Breslow events with ordinary and extreme risk
   benchmark measures interval expansion with four updates per subject.
 - `neardate` retains and sorts reference dates only for queried subjects when
   query rows are at most one sixteenth of reference rows. Larger query sets keep
-  the single-pass reference index, avoiding extra hashing and string copies.
+  the single-pass reference index to avoid extra hashing and string copies.
   `strata` materializes and factor-codes each shared input source once per call,
   including one-shot iterators.
-- Royston's D and Gönen–Heller concordance evaluate the pairwise logistic sum in
+- Royston's D and Gönen-Heller concordance evaluate the pairwise logistic sum in
   O(n log n) via block-Taylor near-field expansions and shifted exponential-suffix
   far-field recurrences (matching the direct O(n²) sum to ~1e-13 across scales
   and ties), parallelized across blocks with Rayon.

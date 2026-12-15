@@ -73,7 +73,6 @@ impl LogSumTree {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn martingale_log(
     start: Option<&[f64]>,
     stop: &[f64],
@@ -87,7 +86,6 @@ pub(super) fn martingale_log(
     martingale_log_predictors(start, stop, status, &log_score, weights, strata, method)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn martingale_log_predictors(
     start: Option<&[f64]>,
     stop: &[f64],
@@ -104,7 +102,6 @@ pub(crate) fn martingale_log_predictors(
     martingale_log_scales(start, stop, status, &scales, weights, strata, method)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn martingale_log_scales(
     start: Option<&[f64]>,
     stop: &[f64],

@@ -419,7 +419,6 @@ impl DynamicDeepHitNetwork {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_deephit_loss(
     hazards: &[f32],
     durations: &[usize],

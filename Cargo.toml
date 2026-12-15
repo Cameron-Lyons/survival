@@ -4,7 +4,7 @@ version = "2.1.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Cameron Lyons <cameron.lyons2@gmail.com>"]
-description = "A high-performance survival analysis library written in Rust with Python bindings"
+description = "Survival analysis library written in Rust with Python bindings"
 license = "MIT"
 repository = "https://github.com/Cameron-Lyons/survival"
 keywords = [
@@ -66,7 +66,7 @@ ml = ["dep:burn"]
 extension-module = ["python", "pyo3/extension-module"]
 
 [dev-dependencies]
-serde_json = { version = "1.0.150", features = ["float_roundtrip"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 divan = "0.1.21"
 
 [build-dependencies]

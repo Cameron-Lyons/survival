@@ -36,7 +36,6 @@ struct SubjectIncrements<'a> {
 /// R's `pyears3b` walk of one subject, entering the rate table at `start` and
 /// followed for `y`, through the output `times`; `data2` and `limits` are scratch.
 /// Returns how many output times the subject reaches.
-#[allow(clippy::too_many_arguments)]
 fn walk_subject(
     conditional: bool,
     table: &PystepTable<'_>,
@@ -160,7 +159,6 @@ fn pyears3b(
 /// in parallel into their own terms, which are then added to the shared sums in
 /// parallel over output times but in subject order. Each sum is therefore the one
 /// R's sequential loop computes, bit for bit.
-#[allow(clippy::too_many_arguments)]
 fn pyears3b_in_blocks(
     conditional: bool,
     table: &PystepTable<'_>,

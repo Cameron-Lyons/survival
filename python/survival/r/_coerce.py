@@ -119,7 +119,7 @@ def _coerce_array_like(values: Any, name: str) -> list[Any]:
 
 
 class _RFactorVector(Sequence[Any]):
-    """Iterable factor values with level metadata preserved across reticulate."""
+    """Iterable factor values that carry their level metadata."""
 
     def __init__(self, values: Any, levels: Any, ordered: bool = False, contrast: Any = None):
         self._values = tuple(values)
@@ -873,9 +873,9 @@ def _match_string_arg(
 def _categories(values: Any) -> list[Any] | None:
     """The declared levels of a factor-like column, or ``None``.
 
-    A pandas ``Categorical`` (``dtype.categories``), the test suite's ``RFactor`` and the
-    reticulate bridge's ``_RFactorVector`` all expose ``categories``; R keeps the
-    level order they declare, so every level helper starts here.
+    A pandas ``Categorical`` (``dtype.categories``), the test suite's ``RFactor`` and
+    ``_RFactorVector`` all expose ``categories``; R keeps the level order they declare,
+    so every level helper starts here.
     """
 
     categories = getattr(values, "categories", None)

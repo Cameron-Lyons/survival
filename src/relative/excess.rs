@@ -1,5 +1,3 @@
-#![allow(unused_parens)]
-
 use pyo3::prelude::*;
 
 use crate::constants::exp_ci_bounds_95;
@@ -46,7 +44,6 @@ fn validate_relative_inputs(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_excess_hazard_inputs(
     time: &[f64],
     status: &[i32],
@@ -207,12 +204,12 @@ pub fn relative_survival(
         n_events_vec.push(d);
         relative_survival_se.push((rel_surv * rel_surv * var_term).sqrt());
 
-        at_risk -= (time_idx
+        at_risk -= time_idx
             - indices
                 .iter()
                 .take(time_idx)
                 .filter(|&&i| time[i] < t)
-                .count());
+                .count();
         prev_time = t;
     }
 
@@ -265,7 +262,6 @@ pub struct ExcessHazardModelResult {
     max_iter=100,
     tol=1e-6
 ))]
-#[allow(clippy::too_many_arguments)]
 pub fn excess_hazard_regression(
     time: Vec<f64>,
     status: Vec<i32>,
@@ -394,7 +390,6 @@ pub fn excess_hazard_regression(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_baseline_excess_hazard(
     time: &[f64],
     status: &[i32],

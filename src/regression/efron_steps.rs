@@ -65,7 +65,6 @@ impl EfronStepSums {
     /// [`scaled_first`] moments, `sum_j r_j^2 [1, s_j][1, s_j]'` is a positive
     /// semi-definite 2 x 2 matrix, and its Cholesky factor combines them.
     /// `None` when the factor is not finite.
-    #[allow(clippy::type_complexity)]
     pub(crate) fn mean_factor(&self) -> Option<((f64, f64), (f64, f64))> {
         let first = self.ratio_square.sqrt();
         let cross = self.share_square / first;

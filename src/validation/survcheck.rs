@@ -525,7 +525,6 @@ pub fn survcheck(input: &SurvCheckInput<'_>) -> SurvivalResult<SurvCheckResult> 
 #[cfg(feature = "python")]
 #[pyfunction(name = "survcheck")]
 #[pyo3(signature = (id, time2, status, states, time1=None, istate=None, istate_levels=None, istate0="(s0)", censor_label="censored", timefix=true))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn survcheck_py(
     id: Vec<i64>,
     time2: Vec<f64>,

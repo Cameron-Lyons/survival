@@ -110,7 +110,6 @@ pub(crate) fn agmart_rows(
 /// an event time of their stratum in `(start, stop]`) and their descending
 /// stop order without a sort; only the start order is sorted, per stratum.
 /// Both orders list just the used rows, the only ones [`agmart3`] reads.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn agmart_rows_ordered(
     order: &[usize],
     start: &[f64],
@@ -191,7 +190,6 @@ fn spans_an_event(rows: &[usize], start: &[f64], stop: &[f64], event: &[i32]) ->
     used
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn agmart3(
     nused: usize,
     tstart: &[f64],

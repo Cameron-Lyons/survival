@@ -28,7 +28,6 @@ pub struct OneCalibrationResult {
 #[pymethods]
 impl OneCalibrationResult {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         time_point: f64,
         statistic: f64,

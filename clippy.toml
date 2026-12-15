@@ -1,0 +1,5 @@
+# Survival kernels and PyO3 wrappers mirror R's long positional signatures
+# (parallel time/status/weight/strata vectors, plus fit controls). Raising the
+# threshold here is the project rule; do not sprinkle
+# `#[allow(clippy::too_many_arguments)]` on each new entry point.
+too-many-arguments-threshold = 32

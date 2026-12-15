@@ -102,8 +102,6 @@ pub(crate) struct LungData {
     pub status: Vec<i32>,
     pub sex: Vec<i32>,
     pub age: Vec<f64>,
-    #[allow(dead_code)]
-    pub ph_ecog: Vec<i32>,
 }
 
 pub(crate) fn lung_data() -> LungData {
@@ -118,7 +116,6 @@ pub(crate) fn lung_data() -> LungData {
             74.0, 68.0, 56.0, 57.0, 60.0, 74.0, 68.0, 71.0, 53.0, 61.0, 63.0, 52.0, 47.0, 60.0,
             75.0, 77.0, 64.0, 58.0, 64.0, 71.0,
         ],
-        ph_ecog: vec![1, 0, 0, 1, 0, 1, 2, 2, 1, 2, 1, 1, 0, 1, 1, 1, 1, 1, 2, 2],
     }
 }
 

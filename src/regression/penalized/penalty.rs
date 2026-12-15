@@ -261,7 +261,6 @@ impl PenaltyTerm {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn frailty(
         distribution: FrailtyFamily,
         sparse: bool,

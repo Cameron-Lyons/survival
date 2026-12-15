@@ -278,7 +278,6 @@ fn linear_predictors(data: &ElasticNetData, beta: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-#[allow(clippy::needless_range_loop)]
 fn compute_cox_gradient_hessian(data: &ElasticNetData, beta: &[f64]) -> (Vec<f64>, Vec<f64>) {
     let mut gradient = vec![0.0; data.p];
     let mut hessian_diag = vec![0.0; data.p];
@@ -752,7 +751,6 @@ pub fn elastic_net_cox_cv_typed(
     Ok((lambda_min, lambda_1se, mean_deviances, se_deviances))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn elastic_net_cox(
     x: Vec<f64>,
     n_obs: usize,
@@ -772,7 +770,6 @@ pub fn elastic_net_cox(
     elastic_net_cox_typed(&input, config)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn elastic_net_cox_path(
     x: Vec<f64>,
     n_obs: usize,
@@ -796,7 +793,6 @@ pub fn elastic_net_cox_path(
     elastic_net_cox_path_typed(&input, Some(&config))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn elastic_net_cox_cv(
     x: Vec<f64>,
     n_obs: usize,

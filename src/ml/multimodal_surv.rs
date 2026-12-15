@@ -66,7 +66,6 @@ impl MultimodalSurvConfig {
         n_epochs=100,
         seed=None
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         clinical_hidden_dims: Option<Vec<usize>>,
         imaging_hidden_dims: Option<Vec<usize>>,

@@ -74,7 +74,6 @@ fn approx_linear(x: &[f64], y: &[f64], xout: f64, rule2: bool) -> f64 {
     y0 + (y1 - y0) * (xout - x0) / (x1 - x0)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn rsurvpart1(
     rows: &[usize],
     start: Option<&[f64]>,
@@ -284,7 +283,6 @@ fn prepare_times(times: &[f64], timefix: bool) -> SurvivalResult<Vec<f64>> {
     Ok(times)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn survfitresid(
     data: &SurvfitKMData,
     options: &SurvfitKMOptions,
@@ -300,7 +298,6 @@ pub fn survfitresid(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn residuals_from_fit(
     data: &SurvfitKMData,
     options: &SurvfitKMOptions,
@@ -709,7 +706,6 @@ fn survfitresid_kernel(d: &AJResidData<'_>) -> (Array3<f64>, Option<Array3<f64>>
     (infp, infa)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn rsurvpart2_cumhaz(
     rows: &[usize],
     entry: Option<&[f64]>,
@@ -1050,7 +1046,6 @@ pub fn pseudo_aj(
 }
 
 #[cfg(feature = "python")]
-#[allow(clippy::too_many_arguments)]
 fn aj_inputs(
     time: FloatVec,
     state: IntVec,
@@ -1091,7 +1086,6 @@ fn aj_inputs(
 #[cfg(feature = "python")]
 #[pyfunction(name = "survfitresid_aj")]
 #[pyo3(signature = (time, state, states, times, start=None, weights=None, strata=None, id=None, istate=None, istate_levels=None, cluster=None, p0=None, type_="pstate", collapse=false, weighted=None, timefix=true, start_time=None))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn survfitresid_aj_py(
     py: Python<'_>,
     time: FloatVec,
@@ -1136,7 +1130,6 @@ pub(crate) fn survfitresid_aj_py(
 #[cfg(feature = "python")]
 #[pyfunction(name = "pseudo_aj")]
 #[pyo3(signature = (time, state, states, times, start=None, weights=None, strata=None, id=None, istate=None, istate_levels=None, cluster=None, p0=None, type_="pstate", timefix=true, collapse=true, start_time=None))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn pseudo_aj_py(
     py: Python<'_>,
     time: FloatVec,
@@ -1176,7 +1169,6 @@ pub(crate) fn pseudo_aj_py(
 }
 
 #[cfg(feature = "python")]
-#[allow(clippy::too_many_arguments)]
 fn km_inputs(
     time: FloatVec,
     status: IntVec,
@@ -1212,7 +1204,6 @@ fn km_inputs(
 #[cfg(feature = "python")]
 #[pyfunction(name = "survfitresid")]
 #[pyo3(signature = (time, status, times, start=None, weights=None, strata=None, id=None, type_="pstate", stype=1, ctype=1, collapse=false, weighted=None, timefix=true, start_time=None, call_stype=None))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn survfitresid_py(
     py: Python<'_>,
     time: FloatVec,
@@ -1254,7 +1245,6 @@ pub(crate) fn survfitresid_py(
 #[cfg(feature = "python")]
 #[pyfunction(name = "pseudo")]
 #[pyo3(signature = (time, status, times, start=None, weights=None, strata=None, id=None, type_="pstate", stype=1, ctype=1, timefix=true, collapse=true, start_time=None, call_stype=None))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn pseudo_py(
     py: Python<'_>,
     time: FloatVec,

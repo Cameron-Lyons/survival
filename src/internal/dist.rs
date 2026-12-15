@@ -1556,7 +1556,7 @@ pub(crate) fn pchisq(x: f64, df: f64, lower_tail: bool, log_p: bool) -> f64 {
     pgamma(x, df / 2.0, 2.0, lower_tail, log_p)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 #[inline]
 pub(crate) fn qchisq(p: f64, df: f64, lower_tail: bool, log_p: bool) -> f64 {
     qgamma(p, 0.5 * df, 2.0, lower_tail, log_p)

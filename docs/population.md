@@ -33,7 +33,7 @@ return `SurvivalResult`; Python raises `ValueError`.
 `survival.datasets.load_uspop2()` loads R's US population projections in a
 `Uspop2Data` record. Its `counts` property returns a mutable int32 NumPy snapshot
 with shape `(101, 2, 21)`, indexed by age, sex and year. `dimnames` preserves R's
-labels: ages 0–100, sexes `male`/`female`, and years 2000–2020. Age 100 includes
+labels: ages 0 to 100, sexes `male`/`female`, and years 2000 to 2020. Age 100 includes
 everyone aged 100 or older. Each load and each array snapshot owns its storage.
 
 These counts are the Census Bureau's 2008 projections, used as standardization

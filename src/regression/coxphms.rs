@@ -601,7 +601,6 @@ fn column_major(values: IntVec, nrow: usize, name: &str) -> SurvivalResult<Array
 }
 
 #[cfg(feature = "python")]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn ms_design(
     nx: usize,
     cmap: IntVec,
@@ -650,7 +649,6 @@ pub(crate) fn ms_design(
 #[allow(clippy::type_complexity)]
 #[pyfunction(name = "coxphms_fit")]
 #[pyo3(signature = (time, endpoint, istate, x, cmap, cmap_nrow, baseline, trans_from, trans_to, id, x_assign, entry=None, strata_terms=None, strata_use=None, weights=None, offset=None, cluster=None, method="breslow", init=None, iter_max=None, eps=None, toler_chol=None, nocenter=None, robust=None))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn coxphms_fit_py(
     py: Python<'_>,
     time: FloatVec,

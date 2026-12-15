@@ -120,7 +120,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Check for typos
-        uses: crate-ci/typos@v1.52.2
+        uses: crate-ci/typos@v1.53.0
         with:
           config: .typos.toml
 
@@ -136,16 +136,31 @@ jobs:
         with:
           python-version: '3.14'
 
-      - name: Install Ruff
-        run: python -m pip install ruff==0.17.5
+      - name: Install Ruff from the pyproject pin
+        run: python -m pip install "$(python3 scripts/project_requirement.py ruff)"
 
       - name: Check helper formatting
         run: >-
-          ruff format --check scripts/check_coverage.py scripts/compare_benchmarks.py scripts/create_release.py scripts/tests/
+          ruff format --check scripts/check_coverage.py scripts/compare_benchmarks.py
+          scripts/create_release.py scripts/project_requirement.py
+          scripts/check_workflow_tool_pins.py scripts/check_package_fixtures.py
+          scripts/check_unsafe_safety.py scripts/tests/
 
       - name: Lint CI helpers
         run: >-
-          ruff check scripts/check_coverage.py scripts/compare_benchmarks.py scripts/create_release.py scripts/tests/
+          ruff check scripts/check_coverage.py scripts/compare_benchmarks.py
+          scripts/create_release.py scripts/project_requirement.py
+          scripts/check_workflow_tool_pins.py scripts/check_package_fixtures.py
+          scripts/check_unsafe_safety.py scripts/tests/
+
+      - name: Reject hardcoded ruff/ty pins in workflows
+        run: python3 scripts/check_workflow_tool_pins.py
+
+      - name: Reject Rust fixtures missing from the crates.io allowlist
+        run: python3 scripts/check_package_fixtures.py
+
+      - name: Require SAFETY comments on unsafe fns and blocks
+        run: python3 scripts/check_unsafe_safety.py
 
       - name: Test CI helpers without the extension
         run: python -m unittest discover -s scripts/tests -v

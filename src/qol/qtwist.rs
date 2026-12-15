@@ -36,7 +36,6 @@ pub struct QTWISTResult {
     utility_rel=0.5,
     tau=None
 ))]
-#[allow(clippy::too_many_arguments)]
 pub fn qtwist_analysis(
     time: Vec<f64>,
     status: Vec<i32>,
@@ -125,7 +124,6 @@ pub fn qtwist_analysis(
     tau=None,
     n_bootstrap=1000
 ))]
-#[allow(clippy::too_many_arguments)]
 pub fn qtwist_comparison(
     time_treated: Vec<f64>,
     status_treated: Vec<i32>,
@@ -256,7 +254,6 @@ pub fn qtwist_comparison(
 }
 
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
 pub fn qtwist_sensitivity(
     time: Vec<f64>,
     status: Vec<i32>,

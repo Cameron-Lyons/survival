@@ -260,7 +260,6 @@ pub fn diffusion_survival_model(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_infection_hazards(
     infection_time: &[f64],
     infected: &[i32],
@@ -324,7 +323,6 @@ fn compute_infection_hazards(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_beta_derivatives(
     infection_time: &[f64],
     infected: &[i32],
@@ -395,7 +393,6 @@ fn compute_beta_derivatives(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_susceptibility_derivatives(
     infection_time: &[f64],
     infected: &[i32],

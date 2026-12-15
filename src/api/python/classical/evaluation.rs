@@ -11,7 +11,6 @@ fn covariate_view(covariates: &CovariateMatrix) -> PyResult<ArrayView2<'_, f64>>
         .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn concordance_options(
     timewt: &str,
     ymin: Option<f64>,
@@ -39,7 +38,6 @@ fn concordance_options(
 #[doc = " R's `concordancefit` for right-censored data."]
 #[pyfunction(name = "concordancefit")]
 #[pyo3(signature = (survival, x, weights=None, strata=None, cluster=None, timewt="n", ymin=None, ymax=None, influence=0, ranks=false, reverse=false, timefix=true, keepstrata=10, std_err=true))]
-#[allow(clippy::too_many_arguments)]
 fn concordancefit_py(
     py: Python<'_>,
     survival: &SurvivalData,
@@ -76,7 +74,6 @@ fn concordancefit_py(
 #[doc = " R's `concordancefit` for (start, stop] data."]
 #[pyfunction(name = "concordancefit_counting")]
 #[pyo3(signature = (counting, x, weights=None, strata=None, cluster=None, timewt="n", ymin=None, ymax=None, influence=0, ranks=false, reverse=false, timefix=true, keepstrata=10, std_err=true))]
-#[allow(clippy::too_many_arguments)]
 fn concordancefit_counting_py(
     py: Python<'_>,
     counting: &CountingProcessData,

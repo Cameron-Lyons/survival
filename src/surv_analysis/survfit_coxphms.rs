@@ -65,10 +65,10 @@ impl Default for CoxphmsCurveOptions {
     }
 }
 
-/// Cox predictions on the reporting grid prepared by Aalen–Johansen.
+/// Cox predictions on the reporting grid prepared by Aalen-Johansen.
 ///
 /// `baseline` supplies the stacked time grid, observation counts, state labels,
-/// initial distributions and stratum ranges. Its empirical Aalen–Johansen
+/// initial distributions and stratum ranges. Its empirical Aalen-Johansen
 /// probabilities are not the Cox predictions: read `pstate` and `cumhaz` here.
 /// These owned arrays have axes `(time, prediction row, state)` and
 /// `(time, prediction row, transition)` respectively; transitions follow `cmap`.
@@ -600,7 +600,6 @@ pub(crate) fn coxms_curves(
 #[doc = " `(ntime, m, nstate)` and `(ntime, m, ntrans)` arrays."]
 #[cfg(feature = "python")]
 #[allow(clippy::type_complexity)]
-#[allow(clippy::too_many_arguments)]
 #[pyfunction(name = "coxphms_curves")]
 #[pyo3(signature = (time, endpoint, istate, x, cmap, cmap_nrow, baseline, trans_from, trans_to, id, states, beta, means, newx, stype, ctype, entry=None, weights=None, offset=None, strata=None, strata_terms=None, strata_use=None, share_scale=None, newoffset=None, start_time=None, p0=None, time0=false))]
 pub(crate) fn coxphms_curves_py<'py>(

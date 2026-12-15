@@ -171,7 +171,6 @@ fn validate_aft_response(
 }
 
 impl SurvregData {
-    #[allow(clippy::too_many_arguments)]
     pub fn try_new(
         time: Vec<f64>,
         status: Vec<i32>,
@@ -279,7 +278,6 @@ impl SurvregData {
     #[cfg(feature = "python")]
     #[new]
     #[pyo3(signature = (time, status, covariates, time2=None, weights=None, offset=None, strata=None, cluster=None))]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         time: FloatVec,
@@ -532,7 +530,6 @@ impl SurvregFit {
     #[cfg(feature = "python")]
     #[pyo3(name = "predict")]
     #[pyo3(signature = (newdata=None, predict_type="response", se_fit=false, p=None, offset=None, strata=None, assign=None, terms=None))]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn predict_py(
         &self,
         py: Python<'_>,
@@ -886,7 +883,6 @@ fn all_finite<'a>(values: impl IntoIterator<Item = &'a f64>) -> bool {
     values.into_iter().all(|v| v.is_finite())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn intercept_only_fit(
     distribution: &SurvregDistribution,
     response: &FittingResponse,
@@ -1257,7 +1253,6 @@ pub(crate) fn mark_singular(fit: &mut SurvregFit) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn survreg_from_codes(
     time: Vec<f64>,
     status: Vec<f64>,
@@ -1322,7 +1317,6 @@ pub(crate) fn survreg_from_codes(
 #[cfg(feature = "python")]
 #[pyfunction(name = "survreg_fit")]
 #[pyo3(signature = (data, distribution, init=None, scale=0.0, control=None, robust=None, nstrat=None))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn survreg_fit_py(
     py: Python<'_>,
     data: &SurvregData,

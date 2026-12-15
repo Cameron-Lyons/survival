@@ -36,7 +36,6 @@ pub(crate) fn bootstrap_sample_indices(n: usize, seed: u64) -> Vec<usize> {
 
 #[pyfunction]
 #[pyo3(signature = (time, status, predicted, predicted_new, coverage_level=None, n_bootstrap=None, seed=None))]
-#[allow(clippy::too_many_arguments)]
 pub fn bootstrap_conformal_survival(
     time: Vec<f64>,
     status: Vec<i32>,

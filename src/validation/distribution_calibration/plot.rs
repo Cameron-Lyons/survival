@@ -26,7 +26,6 @@ pub struct CalibrationPlotData {
 #[pymethods]
 impl CalibrationPlotData {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         predicted: Vec<f64>,
         observed: Vec<f64>,

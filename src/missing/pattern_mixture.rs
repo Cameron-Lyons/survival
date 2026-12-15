@@ -320,7 +320,6 @@ fn compute_se(
     delta_values,
     analysis_type=SensitivityAnalysisType::DeltaAdjustment
 ))]
-#[allow(clippy::too_many_arguments)]
 pub fn sensitivity_analysis(
     time: Vec<f64>,
     status: Vec<i32>,
@@ -501,7 +500,6 @@ fn fit_weighted_cox(
 }
 
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
 pub fn tipping_point_analysis(
     time: Vec<f64>,
     status: Vec<i32>,

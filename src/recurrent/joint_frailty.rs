@@ -1,5 +1,3 @@
-#![allow(non_camel_case_types)]
-
 use pyo3::prelude::*;
 
 use crate::constants::exp_clamped;
@@ -10,6 +8,7 @@ use crate::recurrent::validation::{
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[pyclass(module = "survival._survival", from_py_object)]
+#[allow(non_camel_case_types)]
 pub enum FrailtyDistribution {
     Gamma,
     LogNormal,
@@ -85,7 +84,6 @@ pub struct JointFrailtyResult {
     max_iter=500,
     tol=1e-5
 ))]
-#[allow(clippy::too_many_arguments)]
 pub fn joint_frailty_model(
     subject_id: Vec<usize>,
     rec_start: Vec<f64>,

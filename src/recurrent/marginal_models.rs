@@ -70,7 +70,6 @@ pub struct MarginalModelResult {
     max_iter=100,
     tol=1e-6
 ))]
-#[allow(clippy::too_many_arguments)]
 pub fn marginal_recurrent_model(
     subject_id: Vec<usize>,
     start_time: Vec<f64>,
@@ -108,7 +107,6 @@ pub fn marginal_recurrent_model(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn marginal_recurrent_model_impl(
     subject_id: &[usize],
     start_time: Option<&[f64]>,
@@ -301,7 +299,6 @@ fn compute_naive_se(
     (se, info)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_robust_se(
     subject_id: &[usize],
     time: &[f64],

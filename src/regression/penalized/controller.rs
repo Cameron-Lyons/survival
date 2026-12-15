@@ -248,7 +248,6 @@ mod python {
         #[doc = " Gamma correction accepts integer counts up to ten million per group."]
         #[new]
         #[pyo3(signature = (method, *, theta=None, eps=1e-5, init=None, target_df=None, thetas=None, dfs=None, guess=None, lower=0.0, upper=None, caic=false, gamma_correction=false))]
-        #[allow(clippy::too_many_arguments)]
         fn py_new(
             method: &str,
             theta: Option<f64>,
@@ -340,7 +339,6 @@ mod python {
 
         #[doc = " Advance one fit iteration; inputs are copied before releasing the GIL."]
         #[pyo3(name = "step", signature = (old, iter, *, plik=0.0, loglik=0.0, neff=0.0, df=0.0, trh=0.0, events_by_group=None, coef=None))]
-        #[allow(clippy::too_many_arguments)]
         fn py_step(
             &self,
             py: Python<'_>,

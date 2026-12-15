@@ -76,7 +76,6 @@ fn compute_weight_diagnostics(weights: &[f64], n_trimmed: usize) -> WeightDiagno
 
 #[pyfunction]
 #[pyo3(signature = (time, status, predicted, importance_weights, predicted_new, coverage_level=None, use_ipcw=None, weight_trim=None))]
-#[allow(clippy::too_many_arguments)]
 pub fn covariate_shift_conformal_survival(
     time: Vec<f64>,
     status: Vec<i32>,

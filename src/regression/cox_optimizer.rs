@@ -636,7 +636,6 @@ fn lower_sums_finite(risk_set: &RiskSetSums, tied: &RiskSetSums, nvar: usize) ->
         && lower(&tied.cmat)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_exact_event_moments(
     covar: &Array2<f64>,
     weights: &Array1<f64>,
@@ -664,7 +663,6 @@ fn apply_exact_event_moments(
     contribution
 }
 
-#[allow(clippy::too_many_arguments)]
 fn add_exact_event_contribution(
     covar: &Array2<f64>,
     weights: &Array1<f64>,

@@ -42,7 +42,6 @@ impl RecurrentSurvConfig {
         n_epochs=100,
         seed=None
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         hidden_size: usize,
         num_layers: usize,
@@ -377,7 +376,6 @@ impl LongitudinalSurvConfig {
         n_epochs=100,
         seed=None
     ))]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         hidden_size: usize,
         num_layers: usize,

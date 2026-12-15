@@ -19,7 +19,6 @@ pub struct CoverageSelectionResult {
 
 #[pyfunction]
 #[pyo3(signature = (time, status, predicted, n_folds=None, coverage_candidates=None, seed=None))]
-#[allow(clippy::too_many_arguments)]
 pub fn conformal_coverage_cv(
     time: Vec<f64>,
     status: Vec<i32>,

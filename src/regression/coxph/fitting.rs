@@ -490,7 +490,6 @@ fn fit_concordance(
     linear_predictor_concordance(time, entry, status, x, weights, strata, cluster, &options)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn linear_predictor_concordance(
     time: &[f64],
     entry: Option<&[f64]>,

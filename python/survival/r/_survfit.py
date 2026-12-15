@@ -2187,7 +2187,7 @@ def quantile_surv(
 ) -> QuantileSurvfitResult:
     """R's ``quantile.Surv``: fit the response, then invert its survival curve.
 
-    The fitted curve uses Kaplan–Meier for right/counting responses and
+    The fitted curve uses Kaplan-Meier for right/counting responses and
     Turnbull for left/interval censoring. Confidence bounds default to on.
     Missing rows require ``na_rm=True``; multiple-endpoint responses are refused.
     The result has one curve row, as for :func:`quantile_survfit`.
@@ -2283,7 +2283,7 @@ def aggregate_survfit(
 
     ``x`` has a ``surv`` matrix (times x newdata rows) or a ``pstate`` array (times x rows x
     states); the rows are summarised within the groups of ``by`` (a vector, a list of vectors
-    or a name -> vector mapping) with ``FUN``: ``"mean"``, ``"median"``,
+    or a mapping of names to vectors) with ``FUN``: ``"mean"``, ``"median"``,
     ``"min"``, ``"max"``, ``"sum"``, or a callable returning one numeric value.
     The default (``None``) follows R's omitted ``FUN``, using row means for ungrouped
     survival curves. Callables receive a fresh one-dimensional NumPy array for each group,

@@ -48,7 +48,6 @@ impl fmt::Display for FineGrayResult {
 #[pymethods]
 impl FineGrayResult {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         coefficients: Vec<f64>,
         std_errors: Vec<f64>,
@@ -152,7 +151,6 @@ impl fmt::Display for CompetingRisksCIF {
 #[pymethods]
 impl CompetingRisksCIF {
     #[new]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         times: Vec<f64>,
         cif: Vec<f64>,
@@ -357,7 +355,6 @@ pub(crate) fn finegray_regression_core(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_log_likelihood(
     event_indices: &[usize],
     beta: &[f64],
@@ -414,7 +411,6 @@ fn compute_log_likelihood(
     ll
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_gradient_hessian(
     event_indices: &[usize],
     beta: &[f64],

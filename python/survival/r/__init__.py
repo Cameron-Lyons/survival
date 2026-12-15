@@ -5,8 +5,8 @@
 they can be named in annotations and ``isinstance`` checks.  The engine classes a few
 functions return (``nsk``'s ``SplineBasisResult``, ``survfit_confint``'s ``ConfidenceBands``,
 ``survreg_control``'s ``SurvregControl``) live in the domain modules (``survival.core``,
-``surv_analysis``, ``regression``).  The typed surface is the inline annotations of the
-implementation modules (the package ships ``py.typed``).
+``surv_analysis``, ``regression``).  The typed API is defined by the inline
+annotations of the implementation modules (the package ships ``py.typed``).
 """
 
 from __future__ import annotations

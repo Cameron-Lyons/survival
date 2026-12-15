@@ -4,7 +4,7 @@
 [![PyPI version](https://img.shields.io/pypi/v/survival.svg)](https://pypi.org/project/survival/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-A high-performance survival analysis library written in Rust, with a Python API powered by [PyO3](https://github.com/PyO3/pyo3) and [maturin](https://github.com/PyO3/maturin).
+A survival analysis library written in Rust with Python bindings built with [PyO3](https://github.com/PyO3/pyo3) and [maturin](https://github.com/PyO3/maturin).
 
 ## Features
 
@@ -47,7 +47,7 @@ for replacements and the [changelog](CHANGELOG.md) for the full release notes.
   strata, subsets, missing data, survival responses and model matrices
 - [Predictions and residuals](docs/prediction.md): prediction types, missing
   values, term selections, row labels and grouped outputs
-- [Low-level fitting](docs/low-level-api.md): bare Cox, Kaplan–Meier, AFT and
+- [Low-level fitting](docs/low-level-api.md): bare Cox, Kaplan-Meier, AFT and
   penalized AFT fitters, penalty searches, AFT distributions and direct Cox curves
 - [Survival curves](docs/curves.md): summaries, quantiles, confidence bands,
   selection, aggregation, transition matrices, residuals and log-rank tests
@@ -65,13 +65,13 @@ for replacements and the [changelog](CHANGELOG.md) for the full release notes.
 
 ## Installation
 
-### From PyPI (Recommended)
+### From PyPI (recommended)
 
 ```sh
 pip install survival
 ```
 
-### From Source
+### From source
 
 #### Prerequisites
 
@@ -84,7 +84,7 @@ Install maturin:
 pip install maturin
 ```
 
-#### Build and Install
+#### Build and install
 
 Build the Python wheel:
 ```sh
@@ -92,7 +92,7 @@ maturin build --release
 ```
 
 The default source build keeps optional ML bindings out of the extension. To
-build the full Python surface locally, include the ML feature explicitly:
+build the full Python API locally, include the ML feature explicitly:
 
 ```sh
 maturin build --release --features extension-module,ml
@@ -134,7 +134,7 @@ For a complete Kaplan-Meier and Cox example, run
 See [the example](examples/rust_package_layout.rs) and
 [repository layout](docs/repo-layout.md) for the shared Rust/Python boundaries.
 
-## Python Package Layout
+## Python package layout
 
 Array-level work uses the native kernels in `survival.kernels` (or the domain
 modules that group them):
@@ -159,10 +159,10 @@ including strided arrays, pandas/polars columns, and Python sequences. Status
 values must be binary; integral floating-point arrays are accepted with checked
 conversion. The numerical fit runs in Rust with the Python GIL released.
 
-Weighted log-rank tests reuse the test's time ordering for their KM weights,
-avoiding a separate survival-curve fit. Multistate point estimates omit unused
-influence workspaces when `se_fit=False`. See [performance](docs/performance.md)
-for the algorithms.
+Weighted log-rank tests reuse the test's time ordering for their KM weights
+instead of fitting a separate survival curve. Multistate point estimates omit
+unused influence workspaces when `se_fit=False`. See
+[performance](docs/performance.md) for the algorithms.
 
 Time-dependent `r.tmerge` updates also accept shared one-shot iterator inputs,
 including categorical events, and use only referenced update columns. See
@@ -185,9 +185,9 @@ See [performance](docs/performance.md#survival-curves) for the algorithm and its
 scope.
 
 Cox survival predictions and R-style Brier scores evaluate only the requested
-times, avoiding full survival-curve matrices for every subject. The Rust and
-Python `CoxPHFit.predict_survival_at` method exposes the same calculation;
-NumPy inputs and results avoid list conversions. See
+times rather than building full survival-curve matrices for every subject. The
+Rust and Python `CoxPHFit.predict_survival_at` method exposes the same
+calculation; NumPy inputs and results avoid list conversions. See
 [Cox predictions at requested times](docs/prediction.md#cox-predictions-at-requested-times)
 for the API.
 
@@ -240,16 +240,16 @@ hazard_times, cumulative_hazard = basehaz(cox_model)
 aft_model = survreg("Surv(time, status) ~ group + age", data=data)
 ```
 
-Formula support is intentionally conservative: `+` terms, `.` expansion,
-`-` exclusions, backtick-quoted column names, categorical treatment coding,
-`factor(...)` / `as.factor(...)`, `strata(...)`, interaction terms with `:`,
-`*` or `%in%`, and numeric `offset(...)` terms are supported, along with
-numeric transforms `log(...)`, `sqrt(...)`, and `exp(...)`, plus
-`I(...)`/`identity(...)` arithmetic and comparisons, `cut(...)`, `tcut(...)`,
-common R functions such as `pmin`, `ifelse`, `relevel`, `interaction`,
-`round` and `factor(levels =, labels =)`, and the bases `ns`, `bs`, `poly` and
-`nsk`; expressions are parsed by a restricted R grammar and never evaluated as
-code.
+Formula support covers `+` terms, `.` expansion, `-` exclusions,
+backtick-quoted column names, categorical treatment coding, `factor(...)` and
+`as.factor(...)`, `strata(...)`, interaction terms with `:`, `*`, or `%in%`,
+and numeric `offset(...)` terms. It also supports numeric transforms
+`log(...)`, `sqrt(...)`, and `exp(...)`, `I(...)` and `identity(...)`
+arithmetic and comparisons, `cut(...)`, `tcut(...)`, common R functions such as
+`pmin`, `ifelse`, `relevel`, `interaction`, `round`, and
+`factor(levels =, labels =)`, and the spline and polynomial bases `ns`, `bs`,
+`poly`, and `nsk`. Expressions are parsed by a restricted R grammar and never
+evaluated as code.
 Formula calls also accept `subset=` as a boolean mask or zero-based row indices
 and R's `na_action`: `"na.omit"` (the default, as in R), `"na.exclude"`
 (residuals and predictions padded with NaN at the removed rows), `"na.fail"`
@@ -266,7 +266,7 @@ They support right-censored `Surv(time, event)` data and counting-process
 `Surv(start, stop, event)` data with delayed-entry risk sets. Direct and
 formula `Surv(...)` calls also accept R-style named aliases including `time=`,
 `time1=`, `start=`, `time2=`, `stop=`, `event=`, and `status=`.
-Factor-valued event responses produce multi-state Aalen--Johansen curves.
+Factor-valued event responses produce multi-state Aalen-Johansen curves.
 These curves support subject histories through `id=`, observed initial states
 through `istate=`, event-type conversion through `etype=`, user-supplied
 initial distributions through `p0=`, and entry counts through `entry=True`.
@@ -352,11 +352,11 @@ models through the exact stratified Cox likelihood; `method="approximate"`
 maps to Breslow handling as it does in R.
 `cch("Surv(time, status) ~ exposure + group", data=..., subcoh="sampled",
 id="subject", cohort_size=...)` fits case-cohort models with the native
-Prentice, Self-Prentice, or Lin--Ying estimators. Sampling-stratified designs
+Prentice, Self-Prentice, or Lin-Ying estimators. Sampling-stratified designs
 also support I.Borgan and II.Borgan with per-stratum population sizes.
 Right-censored and counting-process responses share the Cox optimizer, formula
 expansion supports numeric, factor, and interaction terms, and `robust=True`
-selects Lin--Ying's robust variance. The risk-set, residual, and phase-two
+selects Lin-Ying's robust variance. The risk-set, residual, and phase-two
 covariance sweeps stay in Rust; Python performs only formula preparation and
 result labeling.
 `coxph_control(...)` and `survreg_control(...)` return named control objects
@@ -498,7 +498,7 @@ Algorithm bindings are not re-exported from the package root: import them from
 The R-style names and the domain modules are resolved lazily instead of being
 copied into the package namespace at import time.
 
-`survival.__all__` and `dir(survival)` expose the curated package surface:
+`survival.__all__` and `dir(survival)` expose the curated package API:
 domain modules, R-style entry points, and scikit-learn helpers. In lean source
 builds, symbols that require the Rust `ml` feature are omitted from their domain
 module until the extension is built with `--features extension-module,ml`.
@@ -542,7 +542,7 @@ fitting both validate the data; empty prediction batches remain supported.
 
 ## Usage
 
-### Aalen's Additive Regression Model
+### Aalen's additive regression model
 
 ```python
 import survival
@@ -628,7 +628,7 @@ controls optional `stratum_labels` and `stratum_counts` fields; counts contain
 the five exclusive pair categories: concordant, discordant, tied predictors,
 tied outcomes, and ties in both. Concordance and covariance pool across strata.
 
-### Person-Years Calculation
+### Person-years calculation
 
 The high-level API accepts a `tcut` result directly for time-changing groups:
 
@@ -674,7 +674,7 @@ Use `model_frame`, `model_formula`, and `model_term_names` to inspect them;
 see [model components](docs/population.md#model-components-and-summaries)
 for the retained representations and missing-row behavior.
 
-### Kaplan-Meier Survival Curves
+### Kaplan-Meier survival curves
 
 ```python
 from survival import kernels, surv_analysis
@@ -704,7 +704,7 @@ quantiles = kernels.quantile_survfit(result, probs=[0.25, 0.5, 0.75])
 print(at_times.surv, table.median, quantiles.quantile)
 ```
 
-### Fine-Gray Competing Risks Model
+### Fine-Gray competing risks model
 
 ```python
 from survival import finegray
@@ -757,7 +757,7 @@ print(f"End times: {result.end}")
 print(f"Weights: {result.wt}")
 ```
 
-### Parametric Survival Regression (Accelerated Failure Time Models)
+### Parametric survival regression (accelerated failure time models)
 
 ```python
 from survival import kernels, regression
@@ -812,7 +812,7 @@ Automatic initialization reports an error for an unusable response scale,
 constant nonbinary covariate that cannot be rescaled, or interval probability
 that rounds to zero. Complete explicit starts remain available for these cases.
 
-### Cox Proportional Hazards Model
+### Cox proportional hazards model
 
 ```python
 from survival import kernels
@@ -849,7 +849,7 @@ zph = kernels.cox_zph(fit)
 print([(test.chisq, test.p) for test in zph.table], zph.global_test.p)
 ```
 
-### Cox Martingale Residuals
+### Cox martingale residuals
 
 ```python
 from survival import datasets, r
@@ -862,7 +862,7 @@ martingale_residuals = r.residuals(fit, type="martingale")
 print(martingale_residuals[:5])
 ```
 
-### Survival Difference Tests (Log-Rank Test)
+### Survival difference tests (log-rank test)
 
 ```python
 from survival import kernels
@@ -889,7 +889,7 @@ print(f"p-value: {result.pvalue}")
 print(f"Variance matrix: {result.var}")
 ```
 
-### Publication Bias Tests
+### Publication bias tests
 
 `survival.validation.publication_bias_tests(effects, std_errors)` returns Egger
 intercept, standard error, statistic, and two-sided Student-t probability, along
@@ -904,7 +904,7 @@ zero residual variance, a nonzero intercept has an infinite statistic and zero
 probability. A zero intercept and zero standard error produce `NaN` for the
 statistic and probability.
 
-### Built-in Datasets
+### Built-in datasets
 
 The library includes all 50 data frames shipped by R's `survival`, plus the
 `cancer` and `leukemia` aliases, its three rate tables and the `uspop2` population
@@ -929,12 +929,13 @@ Data frames are returned as column-oriented dictionaries that map each column na
 in R's column order, to a list of values, so they can be passed straight to the
 formula functions or to `pandas.DataFrame`/`polars.DataFrame`.
 
-**Available datasets** (every data frame shipped by R's `survival` 3.8, with R's
-exact values, column names and storage modes: R `double` -> `float`, `integer`
--> `int`, factor -> `survival.r.Factor` (a `list` of labels whose `levels` keep
-R's order, so models use R's reference levels), character/Date -> `str` (ISO
-dates), logical -> `bool`, `NA` -> `None`):
+Every data frame shipped by R's `survival` 3.8 is available with R's exact
+values, column names, and storage modes. R `double` values map to `float`,
+`integer` to `int`, `character` and `Date` to `str` (ISO dates), `logical` to
+`bool`, and `NA` to `None`. Factors load as `survival.r.Factor`, a `list` of
+labels whose `levels` keep R's order so models use R's reference levels.
 
+Available datasets:
 `aml` (alias `leukemia`), `bladder`, `bladder1`, `bladder2`, `braking`,
 `capacitor`, `cgd`, `cgd0`, `colon`, `cracks`, `diabetic`, `flchain`, `gbsg`,
 `genfan`, `heart`, `hoel`, `ifluid`, `imotor`, `jasa`, `jasa1`, `kidney`,
@@ -942,7 +943,7 @@ dates), logical -> `bool`, `NA` -> `None`):
 `myeloma`, `nafld1`, `nafld2`, `nafld3`, `nwtco`, `ovarian`, `pbc`, `pbcseq`,
 `rats`, `rats2`, `retinopathy`, `rhDNase` (`load_rhdnase`), `rotterdam`,
 `solder`, `stanford2`, `tobin`, `transplant`, `turbine`, `udca`, `udca1`,
-`udca2`, `valveSeat` (`load_valveseat`), `veteran` — each as
+`udca2`, `valveSeat` (`load_valveseat`), and `veteran`. Each loads as
 `datasets.load_<name>()`.
 
 The US, US-by-race and Minnesota population rate tables (`survexp.us`,
@@ -951,7 +952,7 @@ The US, US-by-race and Minnesota population rate tables (`survexp.us`,
 
 `datasets.load_uspop2()` returns a `Uspop2Data` with an int32 `counts` array of
 shape `(101, 2, 21)` and `dimnames` in age, sex and year order. The ages are
-0–100 (100 includes older ages), sexes are male/female, and years are 2000–2020.
+0 to 100 (100 includes older ages), sexes are male/female, and years are 2000 to 2020.
 These are the Census Bureau's 2008 population projections. Each load owns its
 data; each `counts` access returns an independent mutable NumPy snapshot.
 Rust callers use `survival::population::uspop2()` for the typed array and labels.
@@ -1035,7 +1036,7 @@ supporting R-style wrapping and explicit display limits. See
 
 ## Survival curve plots
 
-Install `survival[plot]` to render Kaplan–Meier, Cox and multistate curves:
+Install `survival[plot]` to render Kaplan-Meier, Cox and multistate curves:
 
 ```python
 from survival import datasets, plotting, r
@@ -1076,10 +1077,10 @@ the full input. Direct calls require at least one sample; batched predictions ca
 return empty outputs. Cox, AFT, and tree models support arrays with zero feature
 columns; DeepSurv requires at least one feature.
 
-## API Reference
+## API reference
 
-The public Python surface is broad and evolves quickly. For the most accurate,
-version-matched signatures, use the checked-in type stubs:
+The public Python API is broad and changes across releases. For accurate,
+version-matched signatures, use the checked-in type stubs.
 
 `import survival` exposes the domain modules, the R-style entry points and the
 scikit-learn estimators; every core kernel is in `survival.kernels`
@@ -1088,7 +1089,7 @@ modules group the kernels that are not named like an R function, and nothing
 else is re-exported from the package root.
 
 - [`python/survival/__init__.pyi`](python/survival/__init__.pyi): package-level
-  typed surface, including the new domain modules.
+  type stub, including the domain modules.
 - [`python/survival/_survival.pyi`](python/survival/_survival.pyi): core
   PyO3 bindings exposed by `survival._survival`, generated by
   `python3 scripts/generate_stubs.py` from the built extension (checked in CI).
@@ -1226,7 +1227,7 @@ Primary dependencies are defined in [`Cargo.toml`](Cargo.toml) and
 ## Compatibility
 
 - Python 3.11+ and Rust 1.95+ are required.
-- macOS users: Ensure you are using the correct Python version and have Homebrew-installed Python if using Apple Silicon.
+- On Apple Silicon macOS, use Homebrew-installed Python with a supported Python version.
 
 Where R's own results are wrong (for example the martingale residuals of
 stratified penalized Cox fits, or the offsets of `predict.coxph`'s expected
@@ -1235,4 +1236,4 @@ counts), the port returns the intended values; every such case is listed in
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This project uses the MIT License. See [LICENSE](LICENSE) for details.

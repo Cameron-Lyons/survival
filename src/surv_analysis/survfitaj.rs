@@ -47,7 +47,6 @@ pub struct SurvfitAJData {
 }
 
 impl SurvfitAJData {
-    #[allow(clippy::too_many_arguments)]
     pub fn try_new(
         start: Option<Vec<f64>>,
         time: Vec<f64>,
@@ -202,16 +201,17 @@ impl SurvfitAJInfluence {
     #[doc = " The `clusters x times x states` array as a read-only NumPy array."]
     #[getter(values)]
     fn values_array<'py>(this: &Bound<'py, Self>) -> Bound<'py, numpy::PyArray3<f64>> {
+        // SAFETY: `values` is a field of this Bound pyclass.
         unsafe { readonly_view(&this.get().values, this.as_any()) }
     }
 
     #[doc = " The `clusters x states` matrix as a read-only NumPy array."]
     #[getter(i0)]
     fn i0_array<'py>(this: &Bound<'py, Self>) -> Option<Bound<'py, numpy::PyArray2<f64>>> {
-        this.get()
-            .i0
-            .as_ref()
-            .map(|i0| unsafe { readonly_view(i0, this.as_any()) })
+        this.get().i0.as_ref().map(|i0| {
+            // SAFETY: `i0` is a field of this Bound pyclass.
+            unsafe { readonly_view(i0, this.as_any()) }
+        })
     }
 }
 
@@ -1533,7 +1533,6 @@ pub fn survfitaj(
 #[cfg(feature = "python")]
 #[pyfunction(name = "survfitaj")]
 #[pyo3(signature = (time, state, states, start=None, weights=None, strata=None, id=None, istate=None, istate_levels=None, cluster=None, se_fit=true, conf_int=0.95, conf_type="log", influence=false, start_time=None, p0=None, entry=false, time0=false, timefix=true))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn survfitaj_py(
     py: Python<'_>,
     time: FloatVec,

@@ -23,14 +23,14 @@ Every `print_*` function returns an object instead of writing to stdout:
   summary. Printing reuses existing fits and summaries and never refits a model.
 - Options are explicit arguments; no global R print options or locale settings are
   read. R call expressions are not stored by Python fits and are omitted. `width`
-  (default 80, 10–10,000) wraps column blocks while repeating row labels, and
+  (default 80, 10 to 10,000) wraps column blocks while repeating row labels, and
   `digits`, where accepted, ranges from 1 to 22.
 
 ## Survival curves
 
 `r.print_survfit(fit, rmean=..., digits=..., scale=..., width=...)` returns R's
 compact table of sample sizes, events, medians and confidence limits for
-Kaplan–Meier, Turnbull and Cox curves, including grouped, weighted,
+Kaplan-Meier, Turnbull and Cox curves, including grouped, weighted,
 delayed-entry and conditional fits.
 
 ```python
@@ -216,7 +216,7 @@ logrank = r.print_survdiff(r.survdiff("Surv(time, status) ~ sex", lung))
 `print_clogit`, `print_cox_zph`, `print_concordance` and `print_survdiff` accept
 `digits`; the first two also accept `signif_stars=False`.
 
-- Case-cohort output covers all five estimators and robust Lin–Ying fits;
+- Case-cohort output covers all five estimators and robust Lin-Ying fits;
   `tables["sizes"]` keeps named strata, and summaries keep overflowing hazard
   ratios as infinity. As in R, the summary printer ignores `digits`, and the text
   keeps R's literal `x$method,` heading and single-coefficient row labels (`[1,]`
@@ -331,8 +331,8 @@ result = plotting.plot_survfit(
 result.axes.figure.savefig("survival.svg")
 ```
 
-`plot_survfit`, `lines_survfit` and `points_survfit` accept Kaplan–Meier,
-Turnbull, Cox, Aalen–Johansen, transition-matrix, multi-state Cox and
+`plot_survfit`, `lines_survfit` and `points_survfit` accept Kaplan-Meier,
+Turnbull, Cox, Aalen-Johansen, transition-matrix, multi-state Cox and
 expected-survival curves. The result holds `axes`, estimate `lines`,
 `confidence` artists, censor `marks` and numerical `data`.
 `plotting.survfit_plot_data` needs only NumPy and returns times, estimates,

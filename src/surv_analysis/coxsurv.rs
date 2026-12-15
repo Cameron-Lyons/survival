@@ -270,7 +270,6 @@ pub fn coxsurv_fit(
 #[cfg(feature = "python")]
 #[pyfunction(name = "coxsurv_fit")]
 #[pyo3(signature = (y, x, weights, risk, strata, nstrata, x2, risk2, stype=2, ctype=1, varmat=None, y2=None, strata2=None, id2=None, keep_details=false))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn coxsurv_fit_py(
     py: Python<'_>,
     y: FloatMatrix,
@@ -319,56 +318,67 @@ pub(crate) fn coxsurv_fit_py(
 impl CoxSurvRawResult {
     #[getter(time)]
     fn time_view<'py>(this: Bound<'py, Self>) -> Bound<'py, numpy::PyArray1<f64>> {
+        // SAFETY: `time` is a field of this Bound pyclass.
         unsafe { crate::internal::numpy_utils::readonly_view(&this.get().time, this.as_any()) }
     }
     #[getter(n_risk)]
     fn n_risk_view<'py>(this: Bound<'py, Self>) -> Bound<'py, numpy::PyArray1<f64>> {
+        // SAFETY: `n_risk` is a field of this Bound pyclass.
         unsafe { crate::internal::numpy_utils::readonly_view(&this.get().n_risk, this.as_any()) }
     }
     #[getter(n_event)]
     fn n_event_view<'py>(this: Bound<'py, Self>) -> Bound<'py, numpy::PyArray1<f64>> {
+        // SAFETY: `n_event` is a field of this Bound pyclass.
         unsafe { crate::internal::numpy_utils::readonly_view(&this.get().n_event, this.as_any()) }
     }
     #[getter(n_censor)]
     fn n_censor_view<'py>(this: Bound<'py, Self>) -> Bound<'py, numpy::PyArray1<f64>> {
+        // SAFETY: `n_censor` is a field of this Bound pyclass.
         unsafe { crate::internal::numpy_utils::readonly_view(&this.get().n_censor, this.as_any()) }
     }
     #[getter(surv)]
     fn surv_view<'py>(this: Bound<'py, Self>) -> Bound<'py, numpy::PyArray2<f64>> {
+        // SAFETY: `surv` is a field of this Bound pyclass.
         unsafe { crate::internal::numpy_utils::readonly_view(&this.get().surv, this.as_any()) }
     }
     #[getter(cumhaz)]
     fn cumhaz_view<'py>(this: Bound<'py, Self>) -> Bound<'py, numpy::PyArray2<f64>> {
+        // SAFETY: `cumhaz` is a field of this Bound pyclass.
         unsafe { crate::internal::numpy_utils::readonly_view(&this.get().cumhaz, this.as_any()) }
     }
     #[getter(std_err)]
     fn std_err_view<'py>(this: Bound<'py, Self>) -> Option<Bound<'py, numpy::PyArray2<f64>>> {
-        this.get().std_err.as_ref().map(|values| unsafe {
-            crate::internal::numpy_utils::readonly_view(values, this.as_any())
+        this.get().std_err.as_ref().map(|values| {
+            // SAFETY: `std_err` is a field of this Bound pyclass.
+            unsafe { crate::internal::numpy_utils::readonly_view(values, this.as_any()) }
         })
     }
     #[getter(hazard)]
     fn hazard_view<'py>(this: Bound<'py, Self>) -> Option<Bound<'py, numpy::PyArray1<f64>>> {
-        this.get().details.as_ref().map(|values| unsafe {
-            crate::internal::numpy_utils::readonly_view(&values.hazard, this.as_any())
+        this.get().details.as_ref().map(|values| {
+            // SAFETY: `details.hazard` is owned by this Bound pyclass.
+            unsafe { crate::internal::numpy_utils::readonly_view(&values.hazard, this.as_any()) }
         })
     }
     #[getter(varhaz)]
     fn varhaz_view<'py>(this: Bound<'py, Self>) -> Option<Bound<'py, numpy::PyArray1<f64>>> {
-        this.get().details.as_ref().map(|values| unsafe {
-            crate::internal::numpy_utils::readonly_view(&values.varhaz, this.as_any())
+        this.get().details.as_ref().map(|values| {
+            // SAFETY: `details.varhaz` is owned by this Bound pyclass.
+            unsafe { crate::internal::numpy_utils::readonly_view(&values.varhaz, this.as_any()) }
         })
     }
     #[getter(ndeath)]
     fn ndeath_view<'py>(this: Bound<'py, Self>) -> Option<Bound<'py, numpy::PyArray1<f64>>> {
-        this.get().details.as_ref().map(|values| unsafe {
-            crate::internal::numpy_utils::readonly_view(&values.ndeath, this.as_any())
+        this.get().details.as_ref().map(|values| {
+            // SAFETY: `details.ndeath` is owned by this Bound pyclass.
+            unsafe { crate::internal::numpy_utils::readonly_view(&values.ndeath, this.as_any()) }
         })
     }
     #[getter(xbar)]
     fn xbar_view<'py>(this: Bound<'py, Self>) -> Option<Bound<'py, numpy::PyArray2<f64>>> {
-        this.get().details.as_ref().map(|values| unsafe {
-            crate::internal::numpy_utils::readonly_view(&values.xbar, this.as_any())
+        this.get().details.as_ref().map(|values| {
+            // SAFETY: `details.xbar` is owned by this Bound pyclass.
+            unsafe { crate::internal::numpy_utils::readonly_view(&values.xbar, this.as_any()) }
         })
     }
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<crate::internal::pickle::Reduced<'py>> {

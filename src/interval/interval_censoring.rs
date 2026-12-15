@@ -81,7 +81,6 @@ pub struct IntervalCensoredResult {
 /// right, 2 for left and 3 for interval. The baseline time scale is the
 /// exponentiated intercept. Coefficients and standard errors contain only the
 /// supplied covariates. Aliased slopes have a NaN coefficient and zero variance.
-#[allow(clippy::too_many_arguments)]
 pub fn interval_censored_regression(
     mut left: Vec<f64>,
     right: Vec<f64>,
@@ -199,7 +198,7 @@ pub fn interval_censored_regression(
 /// Supply covariates as a flat row-major array. Censor codes 0 and 1 mean
 /// exact and right-censored at left, 2 means left-censored at right, and 3
 /// means interval-censored between left and right. survival_prob is evaluated
-/// at that endpoint for codes 0–2 and at the interval midpoint for code 3.
+/// at that endpoint for codes 0 to 2 and at the interval midpoint for code 3.
 ///
 /// scale is exp(intercept). shape is the standard deviation of log time for
 /// lognormal, the Weibull or log-logistic shape for those families, and one
@@ -209,7 +208,6 @@ pub fn interval_censored_regression(
 #[pyo3(signature = (
     left, right, censor_type, x, n_obs, n_vars, distribution, max_iter=500, tol=1e-6
 ))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn interval_censored_regression_py(
     py: Python<'_>,
     left: Vec<f64>,
@@ -353,7 +351,7 @@ fn turnbull_jump_points(
     (jtimes, mintime)
 }
 
-/// Weighted Kaplan–Meier step on the fixed Turnbull jump grid. Every event
+/// Weighted Kaplan-Meier step on the fixed Turnbull jump grid. Every event
 /// (observed or imputed) lies on a jump. Rows between jumps are right censors.
 fn product_limit_at_jumps(
     order: &[usize],
@@ -733,7 +731,6 @@ fn stacked_fit(
 #[cfg(feature = "python")]
 #[pyfunction(name = "turnbull")]
 #[pyo3(signature = (time1, time2, status, weights=None, group=None, conf_level=0.95, conf_type="log", timefix=true, se_fit=true, robust=None))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn turnbull_py(
     py: Python<'_>,
     time1: Vec<f64>,

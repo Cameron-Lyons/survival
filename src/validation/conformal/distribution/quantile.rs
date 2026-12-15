@@ -50,7 +50,6 @@ fn estimate_conditional_quantile(
 
 #[pyfunction]
 #[pyo3(signature = (time, status, predicted, predicted_new, coverage_level=None, bandwidth=None))]
-#[allow(clippy::too_many_arguments)]
 pub fn cqr_conformal_survival(
     time: Vec<f64>,
     status: Vec<i32>,
