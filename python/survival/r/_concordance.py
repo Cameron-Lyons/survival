@@ -378,7 +378,10 @@ def _orderable_response(data: Any, lhs: str) -> tuple[Any, str]:
         )
     # The response was evaluated before subset/omission, as in R. Reuse it so
     # expression warnings and stateful inputs are not evaluated a second time.
-    prepared.response_cache = (_formula_response_spec(f"Surv({response}) ~ 1"), Surv(values))
+    prepared.response_cache = (
+        _formula_response_spec(f"Surv({response}) ~ 1", prepared),
+        Surv(values),
+    )
     return prepared, response
 
 

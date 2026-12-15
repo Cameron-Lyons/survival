@@ -620,7 +620,7 @@ def _model_frame(
         data,
         _fit_formula_design(
             data,
-            _formula_response_spec(formula),
+            _formula_response_spec(formula, data),
             terms,
             n,
             full_data=full_data,

@@ -67,7 +67,7 @@ def _formula_inputs(
     if subset is not None:
         data, _aligned = _subset_formula_inputs(formula, data, subset, terms)
     data, _aligned, removed = _apply_formula_na_action(formula, data, na_action, terms)
-    y = _surv_from_spec(data, _formula_response_spec(formula))
+    y = _surv_from_spec(data, _formula_response_spec(formula, data))
     n = len(y)
     columns: dict[str, Any] = {}
     for model_term in terms.model_terms:

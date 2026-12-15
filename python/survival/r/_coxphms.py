@@ -53,6 +53,7 @@ from ._coxph import (
 from ._data_prep import aeqSurv
 from ._fit import _excluded_rows, _ModelFrame, _newdata_columns, _pad_rows, _tt_terms
 from ._formula import (
+    _bind_pi,
     _column_source,
     _covariate_factors,
     _formula_model_term_degree,
@@ -360,13 +361,14 @@ def _term_key(term: _FormulaModelTerm) -> Any:
     return term
 
 
-def _model_terms(rhs: str) -> list[_FormulaModelTerm]:
-    """The terms parsecovar2 matches: a ``cluster()`` term is the cluster argument and
-    an ``offset()`` the offset, neither one a transition's term."""
+def _model_terms(rhs: str, data: Any) -> list[_FormulaModelTerm]:
+    """The terms parsecovar2 matches, spelled as the model frame of *data* spells them: a
+    ``cluster()`` term is the cluster argument and an ``offset()`` the offset, neither one
+    a transition's term."""
 
     return [
         term
-        for term in _split_terms(rhs).model_terms
+        for term in _split_terms(_bind_pi(rhs, data)).model_terms
         if not isinstance(term, _ModelOffsetTerm | _ModelClusterTerm)
     ]
 
@@ -438,6 +440,7 @@ def _parsecovar2(
     allterm: list[Any],
     states: list[str],
     transitions: NamedMatrix,
+    data: Any,
 ) -> _TransitionMap:
     """parsecovar2: which terms (and which baseline hazard) each observed transition
     has, from the default formula's terms and each covariate line."""
@@ -460,16 +463,17 @@ def _parsecovar2(
     shape = (nterm + 1, nstate, nstate)
     dmap = np.arange(1, math.prod(shape) + 1, dtype=np.int64).reshape(shape, order="F")
     tmap = np.zeros(shape, dtype=np.int64)
-    rows = [0, *(1 + t for t in _termmatch(_model_terms(dformula_rhs), allterm))]
+    rows = [0, *(1 + t for t in _termmatch(_model_terms(dformula_rhs, data), allterm))]
     tmap[rows] = dmap[rows]
     dformula_terms = rows[1:]
     for line in () if formulas is None else formulas.lines:
         pairs = _line_pairs(line, statedata)
         s1 = np.array([pair[0] - 1 for pair in pairs])
         s2 = np.array([pair[1] - 1 for pair in pairs])
-        rindex = [1 + t for t in _termmatch(_model_terms(line.rhs), allterm)]
+        rindex = [1 + t for t in _termmatch(_model_terms(line.rhs, data), allterm)]
         joiner = " " if line.rhs.lstrip().startswith("-") else " + "
-        kept = {1 + t for t in _termmatch(_model_terms(dformula_rhs + joiner + line.rhs), allterm)}
+        combined = _model_terms(dformula_rhs + joiner + line.rhs, data)
+        kept = {1 + t for t in _termmatch(combined, allterm)}
         for row in (row for row in dformula_terms if row not in kept):
             tmap[row, s1, s2] = 0
         if _split_terms("-1 + " + line.rhs).intercept:
@@ -799,7 +803,7 @@ def fit_multistate(
     }
     strata_positions = list(strata_columns)
     dformula_rhs = frame.formula.partition("~")[2] if formulas is None else formulas.dformula_rhs
-    tmap = _parsecovar2(formulas, dformula_rhs, allterm, states, check.transitions)
+    tmap = _parsecovar2(formulas, dformula_rhs, allterm, states, check.transitions, frame.data)
     transitions = check.transitions
 
     x = np.asarray(frame.x, dtype=np.float64).reshape(n0, frame.nvar)[kept]

@@ -327,6 +327,17 @@ def test_rmap_expressions_are_evaluated_in_the_data():
     rmap = {"age": "year - birth", "sex": "sex", "year": "year"}
     expected = r.survexp("~ 1", _cohort(), ratetable=us, rmap=rmap, times=[0, 182.5, 365])
     assert expected.surv == approx([1.0, 0.98650888042295504, 0.97325652219744718])
+    for data, age in (
+        (
+            {**_cohort(), "scaled": [value * 365.25 / math.pi for value in _cohort()["ageyr"]]},
+            "scaled * pi",
+        ),
+        ({**_cohort(), "pi": [365.25] * 4}, "ageyr * pi"),
+    ):
+        again = r.survexp(
+            "~ 1", data, ratetable=us, rmap={**rmap, "age": age}, times=[0, 182.5, 365]
+        )
+        assert again.surv == approx([1.0, 0.98650866680065386, 0.97325663181952982])
     individual = r.survexp(
         "time ~ 1",
         _cohort(),

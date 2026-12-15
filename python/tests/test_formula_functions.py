@@ -7,6 +7,7 @@ Coefficient names are R's deparsed term labels, whatever the spacing of the form
 import math
 import warnings
 
+import pandas as pd
 import pytest
 
 from .helpers import setup_survival_import
@@ -346,6 +347,143 @@ def test_trigonometric_terms_fit_like_computed_columns(lung):
     assert r.predict(fit, newdata=new, type="lp") == pytest.approx(
         r.predict(computed, newdata=new_columns, type="lp"), rel=1e-9
     )
+
+
+@pytest.mark.parametrize(
+    ("rhs", "name", "value"),
+    [
+        ("sin(2*pi*age/12)", "sin(2 * pi * age/12)", lambda age: math.sin(2 * math.pi * age / 12)),
+        ("I(pi*age)", "I(pi * age)", lambda age: math.pi * age),
+        ("I(age^2/pi)", "I(age^2/pi)", lambda age: age**2 / math.pi),
+        ("log(age, pi)", "log(age, pi)", lambda age: math.log(age) / math.log(math.pi)),
+        ("pmin(age, 20*pi)", "pmin(age, 20 * pi)", lambda age: min(age, 20 * math.pi)),
+    ],
+)
+def test_pi_is_the_constant_without_a_pi_column(lung, rhs, name, value):
+    fit = r.coxph(f"Surv(time, status) ~ {rhs}", lung)
+    computed = r.coxph("Surv(time, status) ~ v", {**lung, "v": [value(a) for a in lung["age"]]})
+    assert list(fit.coefficient_names) == [name]
+    assert list(r.coef(fit)) == pytest.approx(list(r.coef(computed)), rel=1e-7)
+    new = {"age": [50.0, 70.0]}
+    expected = r.predict(computed, newdata={"v": [value(a) for a in new["age"]]}, type="lp")
+    assert r.predict(fit, newdata=new, type="lp") == pytest.approx(expected, rel=1e-7)
+    # The fit decides what pi is, not the new data.
+    new["pi"] = [1.0, 2.0]
+    assert r.predict(fit, newdata=new, type="lp") == pytest.approx(expected, rel=1e-7)
+
+
+def test_pi_in_cut_points_knots_strata_and_offsets(lung):
+    def coefficients(rhs):
+        return list(r.coef(r.coxph(f"Surv(time, status) ~ {rhs}", lung)))
+
+    value = repr(math.pi)
+    for rhs in (
+        "cut(age, c(0, 20*pi, 100))",
+        "ns(age, knots = 20*pi)",
+        "strata(age > 20*pi) + age",
+        "offset(age/pi) + sex",
+        "ridge(age/pi, sex, theta = 1)",
+    ):
+        assert coefficients(rhs) == pytest.approx(coefficients(rhs.replace("pi", value)), rel=1e-9)
+    strata = r.survfit("Surv(time, status) ~ strata(age > 20*pi)", lung).strata
+    assert list(strata) == [
+        f"strata(age > 20*pi)=age > 20*pi={level}" for level in ("FALSE", "TRUE")
+    ]
+
+
+def test_a_pi_column_takes_precedence_over_the_constant(lung):
+    values = [float(i % 7) for i in range(len(lung["age"]))]
+    with_pi, with_other = {**lung, "pi": values}, {**lung, "other": values}
+    for rhs in (
+        "pi + age",
+        "I(pi*age)",
+        "log(pi + 1)",
+        "factor(pi)",
+        "cut(pi + 1, 3)",
+        "ns(pi + 1, df = 2)",
+        "strata(pi > 3) + age",
+        "ifelse(pi > 3, 1, 0)",
+        "age:pi",
+        "I(`pi`*2)",
+    ):
+        fit = r.coxph(f"Surv(time, status) ~ {rhs}", with_pi)
+        expected = r.coxph(f"Surv(time, status) ~ {rhs.replace('pi', 'other')}", with_other)
+        assert list(r.coef(fit)) == pytest.approx(list(r.coef(expected)), rel=1e-9, nan_ok=True)
+        assert list(fit.coefficient_names) == [
+            name.replace("`other`", "pi").replace("other", "pi")
+            for name in expected.coefficient_names
+        ]
+    missing = {**with_pi, "pi": [None, *values[1:]]}
+    assert r.coxph("Surv(time, status) ~ I(pi*age)", missing).n == len(values) - 1
+
+
+def test_pi_in_multistate_terms(lung):
+    n = len(lung["age"])
+    states = ["censor", "a", "b"]
+    state = [states[i % 3] if s == 2 else "censor" for i, s in enumerate(lung["status"])]
+    data = {
+        **lung,
+        "state": pd.Categorical(state, categories=states),
+        "id": list(range(n)),
+    }
+    pi_values = [float(i % 7) for i in range(n)]
+    for rhs, columns, computed in (
+        ("I(pi*age)", {}, [math.pi * age for age in lung["age"]]),
+        ("I(pi*2)", {"pi": pi_values}, [2 * value for value in pi_values]),
+    ):
+        fit = r.coxph(f"Surv(time, state) ~ {rhs}", {**data, **columns}, id="id")
+        expected = r.coxph("Surv(time, state) ~ v", {**data, "v": computed}, id="id")
+        assert list(r.coef(fit)) == pytest.approx(list(r.coef(expected)), rel=1e-7)
+
+
+def test_pi_alone_is_a_column(lung):
+    for formula_text in (
+        "Surv(time, status) ~ pi",
+        "Surv(time, status) ~ age + pi",
+        "Surv(time, status) ~ log(pi)",
+        "Surv(pi, status) ~ age",
+    ):
+        with pytest.raises(KeyError, match="column 'pi' not found in data"):
+            r.coxph(formula_text, lung)
+
+
+@pytest.mark.parametrize("pi_column", [False, True])
+def test_pi_in_the_response(lung, pi_column):
+    n = len(lung["time"])
+    column = [1.0 + i % 7 for i in range(n)]
+    values = column if pi_column else [math.pi] * n
+    data = {**lung, "pi": column} if pi_column else lung
+    computed = {
+        **lung,
+        "scaled": [time / value for time, value in zip(lung["time"], values, strict=True)],
+        "old": [age > 20 * value for age, value in zip(lung["age"], values, strict=True)],
+    }
+
+    def same(fit, response, expected, rhs="age"):
+        assert fit(f"{response} ~ {rhs}", data) == pytest.approx(
+            fit(f"{expected} ~ {rhs}", computed), rel=1e-9
+        )
+
+    def coefficients(function, **options):
+        return lambda text, frame: list(r.coef(function(text, frame, **options)))
+
+    for response, expected in (
+        ("Surv(time/pi, status)", "Surv(scaled, status)"),
+        ("Surv(event = status, time = I(time/pi))", "Surv(scaled, status)"),
+        ("survival::Surv(time, age > 20*pi)", "Surv(time, old)"),
+    ):
+        same(coefficients(r.coxph), response, expected, "sex")
+        same(coefficients(r.coxph, subset=list(range(100))), response, expected, "sex")
+    response, expected = "Surv(time/pi, status)", "Surv(scaled, status)"
+    same(coefficients(r.survreg), response, expected)
+    same(lambda text, frame: list(r.survfit(text, frame).surv), response, expected, "sex")
+    same(lambda text, frame: r.survdiff(text, frame).chisq, response, expected, "sex")
+    same(lambda text, frame: r.concordance(text, frame).concordance, response, expected)
+    same(lambda text, frame: r.concordance(text, frame).concordance, "time/pi", "scaled")
+    same(lambda text, frame: list(r.pyears(text, frame).pyears), "time/pi", "scaled", "factor(sex)")
+    same(coefficients(r.clogit), "(age > 20*pi)", "old", "wt.loss + strata(sex)")
+    frame = formula.model_frame("Surv(time/pi, status) ~ age", data)
+    assert frame.spec.name == "Surv(time/pi, status)"
 
 
 def test_factor_levels_labels_and_interaction_order():

@@ -74,6 +74,7 @@ from ._types import (
     NaAction,
     StrataFactor,
     _CachedFormulaTerms,
+    _call_label,
     _CategoricalDesignTerm,
     _CovariateSpec,
     _CovariateTerm,
@@ -141,6 +142,7 @@ def _formula_name(name: str) -> tuple[str, bool]:
 def _column_expression(name: str) -> str:
     """Spell a data-column symbol for the restricted expression parser."""
     if name.replace(".", "_").isidentifier() and name not in {
+        "pi",
         "TRUE",
         "FALSE",
         "NA",
@@ -544,6 +546,7 @@ def _response_arg_values(data: Any, part: str, inferred_length: int | None = Non
         prefix = f"{wrapper}("
         if part.startswith(prefix) and part.endswith(")"):
             return _response_arg_values(data, part[len(prefix) : -1], inferred_length)
+    part = _bind_pi(part, data)
     if part.startswith(("factor(", "as.factor(")) and part.endswith(")"):
         term = _parse_covariate_atom(part)
         factor_n = (
@@ -637,18 +640,52 @@ def _without_survival_namespace(formula: Any) -> Any:
         return type(formula)(_without_survival_namespace(item) for item in formula)
     if not isinstance(formula, str) or "::" not in formula:
         return formula
+    return _sub_unquoted(_SURVIVAL_NAMESPACE_CALL, r"\1", formula)
+
+
+def _sub_unquoted(pattern: re.Pattern[str], replacement: str, text: str) -> str:
+    """``pattern.sub(replacement, text)`` outside strings and backquoted names."""
+
     pieces = []
     last = 0
-    for quoted in _QUOTED.finditer(formula):
-        pieces.append(_SURVIVAL_NAMESPACE_CALL.sub(r"\1", formula[last : quoted.start()]))
+    for quoted in _QUOTED.finditer(text):
+        pieces.append(pattern.sub(replacement, text[last : quoted.start()]))
         pieces.append(quoted.group())
         last = quoted.end()
-    pieces.append(_SURVIVAL_NAMESPACE_CALL.sub(r"\1", formula[last:]))
+    pieces.append(pattern.sub(replacement, text[last:]))
     return "".join(pieces)
 
 
+# The name pi: not part of a longer name, a call, a namespace or an argument's name.
+_PI_NAME = re.compile(r"(?<![\w.])(?<!::)pi(?![\w.])(?!\s*(?:\(|::|=(?!=)))")
+
+
+def _quote_pi(text: str) -> str:
+    """*text* with the name ``pi`` backquoted, which makes it a column."""
+
+    return _sub_unquoted(_PI_NAME, "`pi`", text) if "pi" in text else text
+
+
+def _bind_pi(text: str, data: Any) -> str:
+    """*text* as R's model frame reads ``pi``: a column when *data* has one of that name,
+    otherwise the constant. Expressions are parsed without the data, as the constant, so
+    the column is backquoted."""
+
+    if "pi" not in text:
+        return text
+    names = _data_column_names(data)
+    return _quote_pi(text) if names is None or "pi" in names else text
+
+
+def _formula_response_spec(formula: str, data: Any = None) -> _SurvResponseSpec:
+    """The ``Surv(...)`` or ``Surv2(...)`` response of *formula*. Without *data* the name
+    ``pi`` is read as a column (see :func:`_bind_pi`)."""
+
+    return _parse_formula_response(_bind_pi(formula, data))
+
+
 @lru_cache(maxsize=512)
-def _formula_response_spec(formula: str) -> _SurvResponseSpec:
+def _parse_formula_response(formula: str) -> _SurvResponseSpec:
     lhs, sep, _rhs = formula.partition("~")
     if not sep:
         raise ValueError("formula must contain '~'")
@@ -747,7 +784,8 @@ def _data_response_spec(formula: str, data: Any) -> _SurvResponseSpec | None:
     every other left-hand side.
     """
 
-    spec = _response_spec(formula)
+    formula = _bind_pi(formula, data)
+    spec = _parse_response(formula)
     name = _stored_response_name(formula)
     if name is None or data is None:
         return spec
@@ -806,15 +844,19 @@ def _timeline_response_spec(inner: str) -> _SurvResponseSpec:
     )
 
 
-@lru_cache(maxsize=512)
-def _response_spec(formula: str) -> _SurvResponseSpec | None:
+def _response_spec(formula: str, data: Any = None) -> _SurvResponseSpec | None:
     """The left-hand side of any survival formula.
 
-    ``Surv(...)`` and ``Surv2(...)`` responses go through :func:`_formula_response_spec`; an empty
-    left-hand side (``~ sex``) gives ``None`` and a plain expression (``time ~ 1``,
+    ``Surv(...)`` and ``Surv2(...)`` responses are those of :func:`_formula_response_spec`; an
+    empty left-hand side (``~ sex``) gives ``None`` and a plain expression (``time ~ 1``,
     ``stop / 365.25 ~ surgery``) a numeric response spec with ``surv=False``.
     """
 
+    return _parse_response(_bind_pi(formula, data))
+
+
+@lru_cache(maxsize=512)
+def _parse_response(formula: str) -> _SurvResponseSpec | None:
     lhs, sep, _rhs = formula.partition("~")
     if not sep:
         raise ValueError("formula must contain '~'")
@@ -822,7 +864,7 @@ def _response_spec(formula: str) -> _SurvResponseSpec | None:
     if not lhs:
         return None
     if lhs.startswith(_SURV_CALLS) and lhs.endswith(")"):
-        return _formula_response_spec(formula)
+        return _parse_formula_response(formula)
     return _SurvResponseSpec(
         arguments=(lhs,),
         columns=tuple(_response_arg_columns(lhs)),
@@ -929,7 +971,7 @@ def _data_row_count(
 
     if isinstance(data, _FormulaRows):
         return data.nrow
-    spec = None if formula is None else _response_spec(formula)
+    spec = None if formula is None else _response_spec(formula, data)
     names = (
         spec.columns
         if spec is not None and spec.columns
@@ -956,7 +998,7 @@ def _formula_input_row_count(
 ) -> int:
     """Evaluated variables/extras supply rows before a variable-free frame's count."""
 
-    spec = _response_spec(formula)
+    spec = _response_spec(formula, data)
     if (spec is not None and spec.columns) or _formula_columns(formula, data, terms):
         return _data_row_count(data, formula, terms)
     for name, values in row_aligned.items():
@@ -1109,8 +1151,8 @@ def _expression_values(data: Any, expression: str, n: int) -> _ExpressionVector:
 def _literal_vector(expression: str) -> list[Any]:
     """The R vector *expression* writes with literals only.
 
-    Constants (numbers, strings, ``TRUE``/``FALSE``/``T``/``F``, ``Inf``; ``NULL`` is
-    empty), ``c(...)``, ``from:to``, ``seq(...)``, ``seq_len(n)`` and ``+ - * / ^`` of
+    Constants (numbers, strings, ``TRUE``/``FALSE``/``T``/``F``, ``Inf``, ``pi``; ``NULL``
+    is empty), ``c(...)``, ``from:to``, ``seq(...)``, ``seq_len(n)`` and ``+ - * / ^`` of
     those, the shorter operand recycled as R does.  Computed numbers are doubles.
     """
 
@@ -1120,6 +1162,8 @@ def _literal_vector(expression: str) -> list[Any]:
         return [literal]
     if text in {"T", "F"}:
         return [text == "T"]
+    if text == "pi":
+        return [math.pi]
     if text == "NULL":
         return []
     for operators in ({"+", "-"}, {"*", "/"}):
@@ -1367,17 +1411,17 @@ def _formula_rhs_terms(formula: str, data: Any, *, special_cluster: bool = True)
     """The terms of *formula*'s right-hand side, a ``.`` standing for the other columns
     of *data*."""
 
-    spec = _response_spec(formula)
+    spec = _response_spec(formula, data)
     _lhs, _sep, rhs = formula.partition("~")
     return _split_terms(
-        rhs,
+        _bind_pi(rhs, data),
         _dot_terms(data, [] if spec is None else list(spec.columns)),
         special_cluster=special_cluster,
     )
 
 
 def _formula_columns(formula: str, data: Any, terms: _FormulaTerms | None = None) -> list[str]:
-    spec = _response_spec(formula)
+    spec = _response_spec(formula, data)
     if terms is None:
         terms = _formula_rhs_terms(formula, data)
     columns = (
@@ -1542,7 +1586,7 @@ def _subset_formula_inputs(
     if terms is None:
         terms = _formula_rhs_terms(formula, data)
     n = _formula_input_row_count(data, formula, row_aligned, terms)
-    data = _with_response_cache(data, _response_spec(formula), n)
+    data = _with_response_cache(data, _response_spec(formula, data), n)
     data = _with_strata_cache(data, _strata_specs(terms), n)
     data = _with_evaluated_variables(data, _frame_variables(terms), n)
     indices = _subset_indices(subset, n)
@@ -1690,7 +1734,7 @@ def _apply_formula_na_action(
     if terms is None:
         terms = _formula_rhs_terms(formula, data)
     n = _formula_input_row_count(data, formula, row_aligned, terms)
-    response_spec = _response_spec(formula)
+    response_spec = _response_spec(formula, data)
     data = _with_response_cache(data, response_spec, n)
     data = _with_strata_cache(data, _strata_specs(terms), n)
     data = _with_evaluated_variables(data, _frame_variables(terms), n)
@@ -2359,9 +2403,9 @@ def _parse_formula(formula: str, data: Any) -> tuple[Surv, _FormulaTerms]:
     if not sep:
         raise ValueError("formula must contain '~'")
 
-    response_spec = _formula_response_spec(formula)
+    response_spec = _formula_response_spec(formula, data)
     surv = _surv_from_spec(data, response_spec)
-    terms = _split_terms(rhs, _dot_terms(data, response_spec.columns))
+    terms = _split_terms(_bind_pi(rhs, data), _dot_terms(data, response_spec.columns))
     return surv, terms
 
 
@@ -2458,7 +2502,8 @@ def _term_raw_values(data: Any, term: _CovariateTerm, n: int) -> list[Any]:
     if term.arithmetic is not None:
         return _expression_values(data, term.arithmetic, n)
     if term.categorical_wrapper is not None:
-        return _expression_values(data, _covariate_term_name(term), n)
+        column = _column_expression(term.column)
+        return _expression_values(data, f"{term.categorical_wrapper}({column})", n)
     values = _expression_source(_column_source(data, term.column), term.column)
     if len(values) != n:
         raise ValueError("formula columns must have the same length as the Surv response")
@@ -3007,16 +3052,16 @@ def _covariate_term_name(term: _CovariateTerm, *, frame: bool = False) -> str:
     if term.special is not None:
         return f"{term.special}({_covariate_term_name(replace(term, special=None), frame=frame)})"
     if term.call is not None:
-        return term.call
+        return _call_label(term.call)
     if term.transform is not None:
         argument = (
             _expression_label(term.arithmetic, keep_integer=frame)
             if term.arithmetic is not None
-            else _column_expression(term.column)
+            else _call_label(_column_expression(term.column))
         )
         return f"{term.transform}({argument})"
     if term.categorical_wrapper is not None:
-        return f"{term.categorical_wrapper}({_column_expression(term.column)})"
+        return f"{term.categorical_wrapper}({_call_label(_column_expression(term.column))})"
     return (
         _expression_label(term.column, keep_integer=frame)
         if term.arithmetic is not None
@@ -3380,7 +3425,7 @@ def _numeric_response(data: Any, spec: _SurvResponseSpec, n: int) -> list[float]
             return matrix
         return _floats_or_nan(values)
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"formula response {spec.arguments[0]!r} must be numeric") from exc
+        raise ValueError(f"formula response {spec.name!r} must be numeric") from exc
 
 
 def model_frame(
@@ -3461,7 +3506,7 @@ def model_frame(
     elif spec is not None:
         y = _numeric_response(data, spec, n)
         n = len(y)
-    terms = _split_terms(rhs, _dot_terms(data, list(spec.columns) if spec else []))
+    terms = _split_terms(_bind_pi(rhs, data), _dot_terms(data, list(spec.columns) if spec else []))
 
     aligned: dict[str, Any] = {}
     for name, values in arguments.items():
@@ -3562,7 +3607,7 @@ def _parse_strata(call: str) -> _StrataSpec:
         raise ValueError("strata() requires at least one column")
     label = f"strata({', '.join(_formula_response_parts(call[7:-1]))})"
     return _StrataSpec(
-        call=label,
+        call=_call_label(label),
         arguments=tuple(arguments),
         columns=tuple(
             dict.fromkeys(c for _name, term in arguments for c in _covariate_term_columns(term))
