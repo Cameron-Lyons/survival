@@ -1,7 +1,8 @@
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
-use crate::internal::statistical::{chi2_cdf, ln_gamma};
+use crate::internal::dist::pbeta;
+use crate::internal::statistical::{chi2_cdf, student_t_cdf};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[pyclass(module = "survival._survival", from_py_object)]
@@ -201,91 +202,7 @@ fn t_distribution_cdf(t: f64, df: f64) -> f64 {
     if df <= 0.0 {
         return 0.5;
     }
-
-    let x = df / (df + t * t);
-    let a = df / 2.0;
-    let b = 0.5;
-
-    let beta_cdf = incomplete_beta(a, b, x);
-
-    if t >= 0.0 {
-        1.0 - 0.5 * beta_cdf
-    } else {
-        0.5 * beta_cdf
-    }
-}
-
-fn incomplete_beta(a: f64, b: f64, x: f64) -> f64 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    if x >= 1.0 {
-        return 1.0;
-    }
-
-    let bt = if x == 0.0 || x == 1.0 {
-        0.0
-    } else {
-        (ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b) + a * x.ln() + b * (1.0 - x).ln()).exp()
-    };
-
-    let symmetry_transform = x < (a + 1.0) / (a + b + 2.0);
-
-    if symmetry_transform {
-        bt * beta_cf(a, b, x) / a
-    } else {
-        1.0 - bt * beta_cf(b, a, 1.0 - x) / b
-    }
-}
-
-fn beta_cf(a: f64, b: f64, x: f64) -> f64 {
-    let qab = a + b;
-    let qap = a + 1.0;
-    let qam = a - 1.0;
-
-    let mut c = 1.0;
-    let mut d = 1.0 - qab * x / qap;
-    if d.abs() < 1e-30 {
-        d = 1e-30;
-    }
-    d = 1.0 / d;
-    let mut h = d;
-
-    for m in 1..=100 {
-        let m = m as f64;
-        let m2 = 2.0 * m;
-
-        let aa = m * (b - m) * x / ((qam + m2) * (a + m2));
-        d = 1.0 + aa * d;
-        if d.abs() < 1e-30 {
-            d = 1e-30;
-        }
-        c = 1.0 + aa / c;
-        if c.abs() < 1e-30 {
-            c = 1e-30;
-        }
-        d = 1.0 / d;
-        h *= d * c;
-
-        let aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2));
-        d = 1.0 + aa * d;
-        if d.abs() < 1e-30 {
-            d = 1e-30;
-        }
-        c = 1.0 + aa / c;
-        if c.abs() < 1e-30 {
-            c = 1e-30;
-        }
-        d = 1.0 / d;
-        let del = d * c;
-        h *= del;
-
-        if (del - 1.0).abs() < 1e-10 {
-            break;
-        }
-    }
-
-    h
+    student_t_cdf(t, df)
 }
 
 fn compute_variance_test(
@@ -407,7 +324,13 @@ fn f_distribution_cdf(f: f64, df1: f64, df2: f64) -> f64 {
         return 0.0;
     }
     let x = df2 / (df2 + df1 * f);
-    incomplete_beta(df2 / 2.0, df1 / 2.0, x)
+    if x <= 0.0 {
+        0.0
+    } else if x >= 1.0 {
+        1.0
+    } else {
+        pbeta(x, df2 / 2.0, df1 / 2.0, true, false)
+    }
 }
 
 #[pyfunction]

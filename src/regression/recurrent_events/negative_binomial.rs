@@ -229,7 +229,7 @@ pub fn negative_binomial_frailty(
                 let y = subject_events[idx] as f64;
                 let r = 1.0 / theta;
 
-                let mut ll = lgamma(y + r) - lgamma(r) - lgamma(y + 1.0);
+                let mut ll = ln_gamma(y + r) - ln_gamma(r) - ln_gamma(y + 1.0);
                 ll += r * (r / (r + mu)).ln() + y * (mu / (r + mu)).ln();
                 ll
             })
@@ -346,10 +346,6 @@ pub fn negative_binomial_frailty(
         converged,
         frailty_estimates,
     })
-}
-
-fn lgamma(x: f64) -> f64 {
-    ln_gamma(x)
 }
 
 #[derive(Debug, Clone)]

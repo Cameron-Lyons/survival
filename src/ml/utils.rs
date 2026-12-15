@@ -86,6 +86,22 @@ pub(crate) fn shuffled_epoch_indices(train_indices: &[usize], rng: &mut Rng) -> 
     epoch_indices
 }
 
+pub(crate) fn gelu<const D: usize>(x: Tensor<D>) -> Tensor<D> {
+    let sqrt_2 = (2.0_f32).sqrt();
+    let cdf = (x.clone() / sqrt_2).erf().add_scalar(1.0) * 0.5;
+    x * cdf
+}
+
+pub(crate) fn layer_norm(x: Tensor<2>, gamma: Tensor<1>, beta: Tensor<1>, eps: f32) -> Tensor<2> {
+    let [_batch, hidden] = x.dims();
+    let mean = x.clone().mean_dim(1);
+    let var = x.clone().var(1);
+    let x_norm = (x - mean) / (var + eps).sqrt();
+    let gamma_expanded: Tensor<2> = gamma.reshape([1, hidden]);
+    let beta_expanded: Tensor<2> = beta.reshape([1, hidden]);
+    x_norm * gamma_expanded + beta_expanded
+}
+
 #[inline]
 pub(crate) fn gelu_cpu(x: f64) -> f64 {
     x * crate::internal::statistical::normal_cdf(x)
@@ -173,6 +189,43 @@ pub(crate) fn compute_duration_bins(times: &[f64], num_durations: usize) -> (Vec
         .collect();
 
     (duration_bins, cuts)
+}
+
+pub(crate) fn compute_baseline_hazard(
+    time: &[f64],
+    status: &[i32],
+    risk_scores: &[f64],
+    unique_times: &[f64],
+) -> Vec<f64> {
+    let n = time.len();
+
+    let mut indices: Vec<usize> = (0..n).collect();
+    indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
+
+    let exp_risks: Vec<f64> = risk_scores
+        .iter()
+        .map(|&r| r.clamp(-700.0, 700.0).exp())
+        .collect();
+
+    let mut risk_sum = exp_risks.iter().sum::<f64>();
+    let mut baseline_hazard = Vec::with_capacity(unique_times.len());
+    let mut cum_haz = 0.0;
+
+    let mut time_idx = 0;
+
+    for &ut in unique_times {
+        while time_idx < n && time[indices[time_idx]] <= ut {
+            let idx = indices[time_idx];
+            if status[idx] == 1 && risk_sum > 0.0 {
+                cum_haz += 1.0 / risk_sum;
+            }
+            risk_sum -= exp_risks[idx];
+            time_idx += 1;
+        }
+        baseline_hazard.push(cum_haz);
+    }
+
+    baseline_hazard
 }
 
 #[cfg(test)]

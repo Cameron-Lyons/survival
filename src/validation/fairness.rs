@@ -1,6 +1,6 @@
 use crate::constants::same_time;
 use crate::internal::statistical::concordance_index_with_horizon;
-use crate::internal::validation::{validate_binary_i32, validate_finite, validate_non_negative};
+use crate::internal::validation::{validate_risk_survival_inputs, value_error};
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
@@ -38,24 +38,6 @@ impl FairnessMetrics {
 
 fn compute_c_index(risk: &[f64], time: &[f64], event: &[i32]) -> f64 {
     concordance_index_with_horizon(risk, time, event, None)
-}
-
-fn value_error(message: impl Into<String>) -> PyErr {
-    PyErr::new::<pyo3::exceptions::PyValueError, _>(message.into())
-}
-
-fn validate_survival_inputs(risk_scores: &[f64], time: &[f64], event: &[i32]) -> PyResult<()> {
-    if risk_scores.is_empty() || time.len() != risk_scores.len() || event.len() != risk_scores.len()
-    {
-        return Err(value_error(
-            "risk_scores, time, and event must have the same non-zero length",
-        ));
-    }
-    validate_finite(risk_scores, "risk_scores")?;
-    validate_finite(time, "time")?;
-    validate_non_negative(time, "time")?;
-    validate_binary_i32(event, "event")?;
-    Ok(())
 }
 
 fn validate_threshold_time(threshold_time: Option<f64>) -> PyResult<()> {
@@ -120,7 +102,7 @@ pub fn compute_fairness_metrics(
     threshold_time: Option<f64>,
 ) -> PyResult<FairnessMetrics> {
     let n = risk_scores.len();
-    validate_survival_inputs(&risk_scores, &time, &event)?;
+    validate_risk_survival_inputs(&risk_scores, &time, &event)?;
     if protected_attribute.len() != n {
         return Err(value_error(
             "risk_scores, time, event, and protected_attribute must have the same non-zero length",
@@ -291,7 +273,7 @@ pub fn assess_model_robustness(
     n_perturbations: usize,
     seed: Option<u64>,
 ) -> PyResult<RobustnessResult> {
-    validate_survival_inputs(&risk_scores, &time, &event)?;
+    validate_risk_survival_inputs(&risk_scores, &time, &event)?;
     if n_perturbations == 0 {
         return Err(value_error("n_perturbations must be positive"));
     }
@@ -395,7 +377,7 @@ pub fn subgroup_analysis(
     subgroup_labels: Vec<String>,
 ) -> PyResult<SubgroupAnalysisResult> {
     let n = risk_scores.len();
-    validate_survival_inputs(&risk_scores, &time, &event)?;
+    validate_risk_survival_inputs(&risk_scores, &time, &event)?;
     validate_subgroup_labels(&subgroup_labels, n)?;
 
     let unique_subgroups: Vec<String> = {

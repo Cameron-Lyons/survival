@@ -1,9 +1,3 @@
-use burn::{
-    module::Module,
-    nn::{Dropout, DropoutConfig, Linear, LinearConfig},
-    prelude::*,
-    tensor::activation::relu,
-};
 use pyo3::prelude::*;
 #[cfg(feature = "python")]
 use rayon::prelude::*;
@@ -68,144 +62,6 @@ impl CoxTimeConfig {
             seed,
         })
     }
-}
-
-#[derive(Module, Debug)]
-struct TimeEmbedding {
-    linear1: Linear,
-    linear2: Linear,
-}
-
-impl TimeEmbedding {
-    fn new(device: &Device, embedding_dim: usize) -> Self {
-        Self {
-            linear1: LinearConfig::new(1, embedding_dim).init(device),
-            linear2: LinearConfig::new(embedding_dim, embedding_dim).init(device),
-        }
-    }
-
-    fn _forward(&self, t: Tensor<2>) -> Tensor<2> {
-        let x = self.linear1.forward(t);
-        let x = relu(x);
-        self.linear2.forward(x)
-    }
-}
-
-#[derive(Module, Debug)]
-struct CoxTimeNetwork {
-    time_embedding: TimeEmbedding,
-    feature_layers: Vec<Linear>,
-    combined_layers: Vec<Linear>,
-    output_layer: Linear,
-    dropout: Dropout,
-}
-
-impl CoxTimeNetwork {
-    fn new(
-        device: &Device,
-        n_features: usize,
-        hidden_dims: &[usize],
-        time_embedding_dim: usize,
-        dropout_rate: f64,
-    ) -> Self {
-        let mut feature_layers = Vec::new();
-        let mut in_dim = n_features;
-
-        for &out_dim in hidden_dims.iter().take(hidden_dims.len() / 2 + 1) {
-            feature_layers.push(LinearConfig::new(in_dim, out_dim).init(device));
-            in_dim = out_dim;
-        }
-
-        let feature_out_dim = in_dim;
-        let combined_in_dim = feature_out_dim + time_embedding_dim;
-
-        let mut combined_layers = Vec::new();
-        in_dim = combined_in_dim;
-
-        for &out_dim in hidden_dims.iter().skip(hidden_dims.len() / 2 + 1) {
-            combined_layers.push(LinearConfig::new(in_dim, out_dim).init(device));
-            in_dim = out_dim;
-        }
-
-        if combined_layers.is_empty() {
-            combined_layers.push(LinearConfig::new(combined_in_dim, 32).init(device));
-            in_dim = 32;
-        }
-
-        Self {
-            time_embedding: TimeEmbedding::new(device, time_embedding_dim),
-            feature_layers,
-            combined_layers,
-            output_layer: LinearConfig::new(in_dim, 1).init(device),
-            dropout: DropoutConfig::new(dropout_rate).init(),
-        }
-    }
-
-    fn _forward(&self, x: Tensor<2>, t: Tensor<2>, training: bool) -> Tensor<2> {
-        let mut features = x;
-        for layer in &self.feature_layers {
-            features = layer.forward(features);
-            features = relu(features);
-            if training {
-                features = self.dropout.forward(features);
-            }
-        }
-
-        let time_emb = self.time_embedding._forward(t);
-
-        let combined = Tensor::cat(vec![features, time_emb], 1);
-
-        let mut out = combined;
-        for layer in &self.combined_layers {
-            out = layer.forward(out);
-            out = relu(out);
-            if training {
-                out = self.dropout.forward(out);
-            }
-        }
-
-        self.output_layer.forward(out)
-    }
-}
-
-fn _compute_cox_time_loss(log_hazard: Tensor<2>, event: &[i32], time_order: &[usize]) -> Tensor<1> {
-    let device = log_hazard.device();
-
-    let log_hazard_data: Vec<f32> = log_hazard
-        .clone()
-        .into_data()
-        .try_into_vec()
-        .unwrap_or_default();
-
-    let mut loss = 0.0f32;
-    let mut n_events = 0;
-
-    for (rank, &idx) in time_order.iter().enumerate() {
-        if event[idx] == 1 {
-            let log_h_i = log_hazard_data.get(idx).copied().unwrap_or(0.0);
-
-            let mut log_sum_exp = f32::NEG_INFINITY;
-            for &j in time_order.iter().skip(rank) {
-                let log_h_j = log_hazard_data.get(j).copied().unwrap_or(0.0);
-                if log_sum_exp == f32::NEG_INFINITY {
-                    log_sum_exp = log_h_j;
-                } else {
-                    let max_val = log_sum_exp.max(log_h_j);
-                    log_sum_exp =
-                        max_val + ((log_sum_exp - max_val).exp() + (log_h_j - max_val).exp()).ln();
-                }
-            }
-
-            loss -= log_h_i - log_sum_exp;
-            n_events += 1;
-        }
-    }
-
-    if n_events > 0 {
-        loss /= n_events as f32;
-    }
-
-    Tensor::from_data(burn::tensor::TensorData::new(vec![loss], [1]), &device)
 }
 
 #[cfg_attr(not(feature = "python"), allow(dead_code))]
@@ -290,10 +146,6 @@ impl CoxTimeModel {
     }
 }
 
-fn extract_weights(_model: &CoxTimeNetwork, n_features: usize) -> Vec<f32> {
-    vec![0.1f32; n_features]
-}
-
 #[pyfunction]
 #[pyo3(signature = (
     covariates,
@@ -320,20 +172,7 @@ pub fn fit_cox_time(
     }
 
     let n_features = covariates[0].len();
-    let device = super::utils::training_device();
-
-    let model: CoxTimeNetwork = CoxTimeNetwork::new(
-        &device,
-        n_features,
-        &config.hidden_dims,
-        config.time_embedding_dim,
-        config.dropout_rate,
-    );
-
-    let mut time_order: Vec<usize> = (0..n).collect();
-    time_order.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
-
-    let weights = extract_weights(&model, n_features);
+    let weights = vec![0.1f32; n_features];
 
     Ok(CoxTimeModel {
         weights,

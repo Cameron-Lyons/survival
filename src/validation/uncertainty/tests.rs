@@ -35,12 +35,6 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_quantile() {
-        let mut values = vec![1.0, 2.0, 3.0, 4.0, 5.0];
-        assert_eq!(compute_quantile(&mut values, 0.5), 3.0);
-    }
-
-    #[test]
     fn test_ensemble_uncertainty_validates_prediction_cube() {
         let predictions = vec![
             vec![vec![0.9, 0.8], vec![0.7, 0.6]],
@@ -115,15 +109,6 @@ mod tests {
             calibrate_prediction_intervals(vec![1.0], vec![1], vec![0.0], vec![2.0], 1.0)
                 .is_err()
         );
-    }
-
-    #[test]
-    fn test_apply_dropout() {
-        let mut rng = crate::internal::rng::Rng::new();
-        rng.seed(42);
-        let values = vec![1.0, 1.0, 1.0, 1.0, 1.0];
-        let dropped = _apply_dropout(&values, 0.5, &mut rng);
-        assert_eq!(dropped.len(), 5);
     }
 
     #[test]

@@ -78,35 +78,21 @@ impl TrialEmulationConfig {
 
 #[derive(Debug, Clone)]
 struct ClonedObservation {
-    original_id: usize,
     clone_type: i32,
-    _baseline_time: f64,
     followup_time: f64,
     event: i32,
     censored_by_protocol: bool,
-    _covariates: Vec<f64>,
     weight: f64,
 }
 
 fn create_clones(
-    subject_id: usize,
-    time: &[f64],
-    status: &[i32],
+    obs_time: f64,
+    obs_status: i32,
     treatment_time: Option<f64>,
-    x: &[f64],
-    n_vars: usize,
     config: &TrialEmulationConfig,
-) -> Vec<ClonedObservation> {
-    let mut clones = Vec::new();
-
-    let covariates: Vec<f64> = (0..n_vars).map(|j| x[subject_id * n_vars + j]).collect();
-    let obs_time = time[subject_id];
-    let obs_status = status[subject_id];
-
+) -> [ClonedObservation; 2] {
     let treated_clone = ClonedObservation {
-        original_id: subject_id,
         clone_type: 1,
-        _baseline_time: 0.0,
         followup_time: match treatment_time {
             Some(t_time) if t_time <= config.grace_period => {
                 (obs_time - t_time).min(config.max_followup)
@@ -122,15 +108,11 @@ fn create_clones(
         censored_by_protocol: treatment_time
             .map(|t| t > config.grace_period)
             .unwrap_or(true),
-        _covariates: covariates.clone(),
         weight: 1.0,
     };
-    clones.push(treated_clone);
 
     let control_clone = ClonedObservation {
-        original_id: subject_id,
         clone_type: 0,
-        _baseline_time: 0.0,
         followup_time: match treatment_time {
             Some(t_time) => t_time.min(obs_time).min(config.max_followup),
             None => obs_time.min(config.max_followup),
@@ -141,37 +123,16 @@ fn create_clones(
             None => obs_status,
         },
         censored_by_protocol: treatment_time.map(|t| t < obs_time).unwrap_or(false),
-        _covariates: covariates,
         weight: 1.0,
     };
-    clones.push(control_clone);
 
-    clones
+    [treated_clone, control_clone]
 }
 
-fn compute_censoring_weights(
-    clones: &mut [ClonedObservation],
-    _x_censoring: &[f64],
-    _n_vars_censoring: usize,
-    config: &TrialEmulationConfig,
-) {
-    if !config.clone_censor_weighting {
+fn compute_censoring_weights(clones: &mut [ClonedObservation], config: &TrialEmulationConfig) {
+    if !config.clone_censor_weighting || !clones.iter().any(|c| c.censored_by_protocol) {
         return;
     }
-
-    let censored_times: Vec<f64> = clones
-        .iter()
-        .filter(|c| c.censored_by_protocol)
-        .map(|c| c.followup_time)
-        .collect();
-
-    if censored_times.is_empty() {
-        return;
-    }
-
-    let mut unique_times = censored_times.clone();
-    unique_times.sort_by(f64::total_cmp);
-    unique_times.dedup();
 
     for clone in clones.iter_mut() {
         if clone.censored_by_protocol {
@@ -260,22 +221,13 @@ pub fn target_trial_emulation(
         ));
     }
 
+    let _ = (&x_baseline, &x_censoring, n_vars_baseline, n_vars_censoring);
     let mut all_clones: Vec<ClonedObservation> = (0..n_obs)
         .into_par_iter()
-        .flat_map(|i| {
-            create_clones(
-                i,
-                &time,
-                &status,
-                treatment_time[i],
-                &x_baseline,
-                n_vars_baseline,
-                config,
-            )
-        })
+        .flat_map_iter(|i| create_clones(time[i], status[i], treatment_time[i], config))
         .collect();
 
-    compute_censoring_weights(&mut all_clones, &x_censoring, n_vars_censoring, config);
+    compute_censoring_weights(&mut all_clones, config);
 
     let n_clones = all_clones.len();
     let n_treated: usize = all_clones.iter().filter(|c| c.clone_type == 1).count();
@@ -297,19 +249,9 @@ pub fn target_trial_emulation(
     let rmst_control = compute_rmst(&time_points, &survival_control, tau);
     let risk_difference = rmst_treated - rmst_control;
 
-    let hazard_ratio = estimate_hazard_ratio(&all_clones, n_vars_baseline);
+    let hazard_ratio = estimate_hazard_ratio(&all_clones);
 
-    let (hr_se, rd_se) = bootstrap_standard_errors(
-        &time,
-        &status,
-        &treatment_time,
-        &x_baseline,
-        &x_censoring,
-        n_obs,
-        n_vars_baseline,
-        n_vars_censoring,
-        config,
-    );
+    let (hr_se, rd_se) = bootstrap_standard_errors(&time, &status, &treatment_time, n_obs, config);
 
     let (hr_ci_lower, hr_ci_upper) = exp_ci_95(hazard_ratio.ln(), hr_se);
     let (rd_ci_lower, rd_ci_upper) = normal_ci_95(risk_difference, rd_se);
@@ -356,7 +298,7 @@ fn compute_rmst(time_points: &[f64], survival: &[f64], tau: f64) -> f64 {
     rmst
 }
 
-fn estimate_hazard_ratio(clones: &[ClonedObservation], _n_vars: usize) -> f64 {
+fn estimate_hazard_ratio(clones: &[ClonedObservation]) -> f64 {
     let mut beta = 0.0;
 
     for _ in 0..50 {
@@ -393,11 +335,7 @@ fn bootstrap_standard_errors(
     time: &[f64],
     status: &[i32],
     treatment_time: &[Option<f64>],
-    x_baseline: &[f64],
-    _x_censoring: &[f64],
     n_obs: usize,
-    n_vars_baseline: usize,
-    _n_vars_censoring: usize,
     config: &TrialEmulationConfig,
 ) -> (f64, f64) {
     let results: Vec<(f64, f64)> = (0..config.n_bootstrap)
@@ -406,31 +344,16 @@ fn bootstrap_standard_errors(
             let mut rng = crate::internal::rng::Rng::with_seed(b as u64 + 54321);
             let indices: Vec<usize> = (0..n_obs).map(|_| rng.usize(0..n_obs)).collect();
 
-            let mut all_clones: Vec<ClonedObservation> = Vec::new();
+            let mut all_clones: Vec<ClonedObservation> = Vec::with_capacity(n_obs * 2);
             for &i in &indices {
-                let boot_x: Vec<f64> = (0..n_vars_baseline)
-                    .map(|j| x_baseline[i * n_vars_baseline + j])
-                    .collect();
-                let clones = create_clones(
-                    0,
-                    &[time[i]],
-                    &[status[i]],
-                    treatment_time[i],
-                    &boot_x,
-                    n_vars_baseline,
-                    config,
-                );
-                for mut c in clones {
-                    c.original_id = i;
-                    all_clones.push(c);
-                }
+                all_clones.extend(create_clones(time[i], status[i], treatment_time[i], config));
             }
 
             if all_clones.is_empty() {
                 return None;
             }
 
-            let hr = estimate_hazard_ratio(&all_clones, n_vars_baseline);
+            let hr = estimate_hazard_ratio(&all_clones);
 
             let max_time = all_clones
                 .iter()

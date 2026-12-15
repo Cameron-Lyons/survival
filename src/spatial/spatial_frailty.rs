@@ -338,11 +338,7 @@ fn compute_distance_precision(
         cov
     };
 
-    invert_matrix(&covariance, n)
-}
-
-fn invert_matrix(a: &[f64], n: usize) -> Vec<f64> {
-    invert_flat_square_matrix_with_fallback(a, n)
+    invert_flat_square_matrix_with_fallback(&covariance, n)
 }
 
 fn em_step(

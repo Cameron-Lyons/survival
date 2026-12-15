@@ -1,12 +1,9 @@
 use crate::internal::statistical::lcg64_next;
+use crate::internal::validation::value_error;
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
 const DEFAULT_DP_DELTA: f64 = 1e-5;
-
-fn value_error(message: impl Into<String>) -> PyErr {
-    PyErr::new::<pyo3::exceptions::PyValueError, _>(message.into())
-}
 
 fn normalize_aggregation_strategy(strategy: &str) -> PyResult<&'static str> {
     match strategy

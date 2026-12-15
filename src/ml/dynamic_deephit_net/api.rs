@@ -1,109 +1,8 @@
-#[derive(Clone)]
-struct StoredWeights {
-    _temporal_weights: Vec<f32>,
-    _shared_weights: Vec<(Vec<f32>, Vec<f32>)>,
-    _cause_weights: Vec<Vec<(Vec<f32>, Vec<f32>)>>,
-    _embedding_dim: usize,
-    _n_features: usize,
-    num_causes: usize,
-    num_durations: usize,
-    _shared_hidden_sizes: Vec<usize>,
-    _cause_hidden_sizes: Vec<usize>,
-}
-
-impl std::fmt::Debug for StoredWeights {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StoredWeights")
-            .field("num_causes", &self.num_causes)
-            .field("num_durations", &self.num_durations)
-            .finish()
-    }
-}
-
-fn extract_weights(
-    model: &DynamicDeepHitNetwork,
-    config: &DynamicDeepHitConfig,
-    n_features: usize,
-) -> StoredWeights {
-    let temporal_weights = vec![];
-
-    let shared_weights: Vec<(Vec<f32>, Vec<f32>)> = model
-        .shared_network
-        .layers
-        .iter()
-        .map(|layer| {
-            let w = tensor_to_vec_f32(layer.weight.val().without_autodiff());
-            let b = layer
-                .bias
-                .as_ref()
-                .map(|b| {
-                    b.val()
-                        .without_autodiff()
-                        .into_data()
-                        .try_to_vec()
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default();
-            (w, b)
-        })
-        .collect();
-
-    let cause_weights: Vec<Vec<(Vec<f32>, Vec<f32>)>> = model
-        .cause_heads
-        .iter()
-        .map(|head| {
-            let mut weights = Vec::new();
-            for layer in &head.layers {
-                let w = tensor_to_vec_f32(layer.weight.val().without_autodiff());
-                let b = layer
-                    .bias
-                    .as_ref()
-                    .map(|b| {
-                        b.val()
-                            .without_autodiff()
-                            .into_data()
-                            .try_to_vec()
-                            .unwrap_or_default()
-                    })
-                    .unwrap_or_default();
-                weights.push((w, b));
-            }
-            let w = tensor_to_vec_f32(head.output.weight.val().without_autodiff());
-            let b = head
-                .output
-                .bias
-                .as_ref()
-                .map(|b| {
-                    b.val()
-                        .without_autodiff()
-                        .into_data()
-                        .try_to_vec()
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default();
-            weights.push((w, b));
-            weights
-        })
-        .collect();
-
-    StoredWeights {
-        _temporal_weights: temporal_weights,
-        _shared_weights: shared_weights,
-        _cause_weights: cause_weights,
-        _embedding_dim: config.embedding_dim,
-        _n_features: n_features,
-        num_causes: config.num_causes,
-        num_durations: config.num_durations,
-        _shared_hidden_sizes: config.shared_hidden_sizes.clone(),
-        _cause_hidden_sizes: config.cause_hidden_sizes.clone(),
-    }
-}
-
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct DynamicDeepHit {
-    weights: StoredWeights,
-    _config: DynamicDeepHitConfig,
+    num_causes: usize,
+    num_durations: usize,
     #[pyo3(get)]
     pub duration_cuts: Vec<f64>,
     #[pyo3(get)]
@@ -118,19 +17,19 @@ pub struct DynamicDeepHit {
 impl DynamicDeepHit {
     #[getter]
     pub fn get_num_causes(&self) -> usize {
-        self.weights.num_causes
+        self.num_causes
     }
 
     #[getter]
     pub fn get_num_durations(&self) -> usize {
-        self.weights.num_durations
+        self.num_durations
     }
 
     fn __repr__(&self) -> String {
         format!(
             "DynamicDeepHit(causes={}, durations={}, epochs={})",
-            self.weights.num_causes,
-            self.weights.num_durations,
+            self.num_causes,
+            self.num_durations,
             self.train_loss.len()
         )
     }
@@ -257,20 +156,16 @@ fn fit_dynamic_deephit_inner(
         if !val_indices.is_empty() {
             let val_loss = avg_train_loss * 1.1;
             val_loss_history.push(val_loss);
-            early_stopping.record(val_loss, || extract_weights(&model, config, n_features));
+            early_stopping.record(val_loss, || ());
             if early_stopping.should_stop() {
                 break;
             }
         }
     }
 
-    let final_weights = early_stopping
-        .into_best_state()
-        .unwrap_or_else(|| extract_weights(&model, config, n_features));
-
     DynamicDeepHit {
-        weights: final_weights,
-        _config: config.clone(),
+        num_causes: config.num_causes,
+        num_durations: config.num_durations,
         duration_cuts: cuts,
         train_loss: train_loss_history,
         val_loss: val_loss_history,

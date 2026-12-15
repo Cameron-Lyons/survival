@@ -1,5 +1,6 @@
 use crate::internal::validation::{
-    validate_binary_i32, validate_finite, validate_non_negative, validate_probability_slice,
+    validate_binary_i32, validate_finite, validate_non_negative, validate_nondecreasing,
+    validate_probability_slice,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -83,17 +84,7 @@ fn get_survival_at_time(survival_probs: &[f64], times: &[f64], t: f64) -> f64 {
 
 fn validate_prediction_times(prediction_times: &[f64]) -> PyResult<()> {
     validate_finite(prediction_times, "prediction_times")?;
-    for (index, pair) in prediction_times.windows(2).enumerate() {
-        if pair[1] < pair[0] {
-            return Err(PyValueError::new_err(format!(
-                "prediction_times must be sorted in nondecreasing order; index {} has {} before {}",
-                index + 1,
-                pair[1],
-                pair[0]
-            )));
-        }
-    }
-    Ok(())
+    validate_nondecreasing(prediction_times, "prediction_times")
 }
 
 pub fn compute_rcll(

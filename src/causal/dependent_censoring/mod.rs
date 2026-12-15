@@ -1,6 +1,6 @@
 use pyo3::prelude::*;
 
-use crate::internal::statistical::normal_cdf;
+use crate::internal::statistical::{normal_cdf, normal_pdf};
 
 include!("copula.rs");
 include!("bounds.rs");

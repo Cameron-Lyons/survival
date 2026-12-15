@@ -1,3 +1,4 @@
+use crate::internal::statistical::soft_threshold;
 use pyo3::prelude::*;
 use rayon::prelude::*;
 

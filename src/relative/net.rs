@@ -1,11 +1,9 @@
 use pyo3::prelude::*;
 
 use crate::constants::clamped_normal_ci_bounds_95;
-use crate::internal::validation::{validate_binary_i32, validate_finite, validate_non_negative};
-
-fn value_error(message: impl Into<String>) -> PyErr {
-    PyErr::new::<pyo3::exceptions::PyValueError, _>(message.into())
-}
+use crate::internal::validation::{
+    validate_binary_i32, validate_finite, validate_non_negative, value_error,
+};
 
 fn validate_expected_survival(values: &[f64]) -> PyResult<()> {
     for (idx, &value) in values.iter().enumerate() {

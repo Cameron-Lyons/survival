@@ -92,80 +92,6 @@ impl CounterfactualSurvivalResult {
     }
 }
 
-#[cfg(test)]
-fn _compute_wasserstein_distance(repr_treated: &[Vec<f64>], repr_control: &[Vec<f64>]) -> f64 {
-    if repr_treated.is_empty() || repr_control.is_empty() {
-        return 0.0;
-    }
-
-    let dim = repr_treated[0].len();
-    let mut total_dist = 0.0;
-
-    for d in 0..dim {
-        let mut treated_vals: Vec<f64> = repr_treated.iter().map(|r| r[d]).collect();
-        let mut control_vals: Vec<f64> = repr_control.iter().map(|r| r[d]).collect();
-
-        treated_vals.sort_by(f64::total_cmp);
-        control_vals.sort_by(f64::total_cmp);
-
-        let n_t = treated_vals.len();
-        let n_c = control_vals.len();
-        let n_max = n_t.max(n_c);
-
-        for i in 0..n_max {
-            let t_idx = (i * n_t / n_max).min(n_t - 1);
-            let c_idx = (i * n_c / n_max).min(n_c - 1);
-            total_dist += (treated_vals[t_idx] - control_vals[c_idx]).abs();
-        }
-    }
-
-    total_dist / dim as f64
-}
-
-fn compute_mmd(repr_treated: &[Vec<f64>], repr_control: &[Vec<f64>], gamma: f64) -> f64 {
-    if repr_treated.is_empty() || repr_control.is_empty() {
-        return 0.0;
-    }
-
-    let rbf_kernel = |x: &[f64], y: &[f64]| -> f64 {
-        let sq_dist: f64 = x.iter().zip(y.iter()).map(|(a, b)| (a - b).powi(2)).sum();
-        (-gamma * sq_dist).exp()
-    };
-
-    let n_t = repr_treated.len() as f64;
-    let n_c = repr_control.len() as f64;
-
-    let mut k_tt = 0.0;
-    for i in 0..repr_treated.len() {
-        for j in 0..repr_treated.len() {
-            if i != j {
-                k_tt += rbf_kernel(&repr_treated[i], &repr_treated[j]);
-            }
-        }
-    }
-    k_tt /= n_t * (n_t - 1.0).max(1.0);
-
-    let mut k_cc = 0.0;
-    for i in 0..repr_control.len() {
-        for j in 0..repr_control.len() {
-            if i != j {
-                k_cc += rbf_kernel(&repr_control[i], &repr_control[j]);
-            }
-        }
-    }
-    k_cc /= n_c * (n_c - 1.0).max(1.0);
-
-    let mut k_tc = 0.0;
-    for t in repr_treated {
-        for c in repr_control {
-            k_tc += rbf_kernel(t, c);
-        }
-    }
-    k_tc /= n_t * n_c;
-
-    (k_tt + k_cc - 2.0 * k_tc).max(0.0).sqrt()
-}
-
 fn learn_balanced_representation(
     covariates: &[Vec<f64>],
     treatment: &[i32],
@@ -300,24 +226,6 @@ pub fn estimate_counterfactual_survival(
     } else {
         representations[0].len()
     };
-
-    let treated_repr: Vec<Vec<f64>> = representations
-        .iter()
-        .zip(treatment.iter())
-        .filter(|(_, t)| **t == 1)
-        .map(|(r, _)| r.clone())
-        .collect();
-
-    let control_repr: Vec<Vec<f64>> = representations
-        .iter()
-        .zip(treatment.iter())
-        .filter(|(_, t)| **t == 0)
-        .map(|(r, _)| r.clone())
-        .collect();
-
-    if dim > 0 {
-        compute_mmd(&treated_repr, &control_repr, 1.0 / dim as f64);
-    }
 
     let coefficients_treated: Vec<f64> = (0..dim)
         .map(|i| 0.1 * (i as f64 + 1.0) / dim as f64)
@@ -540,22 +448,6 @@ mod tests {
             CounterfactualSurvivalConfig::new(64, None, 1.0, 0.001, 100, 64, 0.1, None).unwrap();
         assert_eq!(config.representation_dim, 64);
         assert_eq!(config.hidden_dims, vec![128, 64]);
-    }
-
-    #[test]
-    fn test_wasserstein_distance() {
-        let treated = vec![vec![1.0, 2.0], vec![1.5, 2.5]];
-        let control = vec![vec![0.0, 1.0], vec![0.5, 1.5]];
-        let dist = _compute_wasserstein_distance(&treated, &control);
-        assert!(dist > 0.0);
-    }
-
-    #[test]
-    fn test_mmd() {
-        let treated = vec![vec![1.0, 2.0], vec![1.5, 2.5], vec![1.2, 2.2]];
-        let control = vec![vec![0.0, 1.0], vec![0.5, 1.5], vec![0.2, 1.2]];
-        let mmd = compute_mmd(&treated, &control, 1.0);
-        assert!(mmd >= 0.0);
     }
 
     #[test]

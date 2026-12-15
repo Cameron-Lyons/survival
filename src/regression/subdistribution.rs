@@ -8,10 +8,7 @@ use crate::constants::{
 };
 use crate::internal::matrix::invert_matrix;
 use crate::internal::statistical::{compute_censoring_km, km_step_prob_at, normal_sf};
-
-fn value_error(message: impl Into<String>) -> PyErr {
-    pyo3::exceptions::PyValueError::new_err(message.into())
-}
+use crate::internal::validation::value_error;
 
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", str, get_all, from_py_object)]

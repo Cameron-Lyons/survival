@@ -1,3 +1,4 @@
+use crate::internal::matrix::matrix_multiply;
 use pyo3::prelude::*;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -634,21 +635,6 @@ fn matrix_exponential(q: &[Vec<f64>], t: f64) -> Vec<Vec<f64>> {
             .sum();
         if norm < 1e-16 {
             break;
-        }
-    }
-
-    result
-}
-
-fn matrix_multiply(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let n = a.len();
-    let mut result = vec![vec![0.0; n]; n];
-
-    for i in 0..n {
-        for j in 0..n {
-            for k in 0..n {
-                result[i][j] += a[i][k] * b[k][j];
-            }
         }
     }
 

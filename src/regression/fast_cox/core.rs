@@ -1,13 +1,3 @@
-fn soft_threshold(x: f64, lambda: f64) -> f64 {
-    if x > lambda {
-        x - lambda
-    } else if x < -lambda {
-        x + lambda
-    } else {
-        0.0
-    }
-}
-
 struct FastCoxData<'a> {
     x: &'a [f64],
     n: usize,

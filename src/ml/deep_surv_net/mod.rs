@@ -16,7 +16,8 @@ use super::input_validation::{
     validate_deep_training_values, validate_prediction_input, validate_training_shape,
 };
 use super::utils::{
-    EarlyStopping, shuffled_epoch_indices, tensor_to_vec_f32, train_validation_split_indices,
+    EarlyStopping, compute_baseline_hazard, shuffled_epoch_indices, tensor_to_vec_f32,
+    train_validation_split_indices,
 };
 
 include!("common.rs");

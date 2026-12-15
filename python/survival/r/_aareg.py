@@ -136,15 +136,6 @@ def aareg(
     )
 
 
-def _cumsum(values: list[float]) -> list[float]:
-    out: list[float] = []
-    total = 0.0
-    for value in values:
-        total += value
-        out.append(total)
-    return out
-
-
 def _summary_influence_covariance(
     fit: AaregModel, times: list[float], weights: list[list[float]]
 ) -> list[list[float]]:

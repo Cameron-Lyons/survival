@@ -558,40 +558,6 @@ fn compute_ranking_loss(
     }
 }
 
-#[derive(Clone)]
-struct StoredWeights {
-    _encoder_weights: Vec<f32>,
-    _projection_weights: Vec<f32>,
-    _survival_weights: Vec<f32>,
-    embedding_dim: usize,
-    projection_dim: usize,
-    _n_features: usize,
-}
-
-impl std::fmt::Debug for StoredWeights {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StoredWeights")
-            .field("embedding_dim", &self.embedding_dim)
-            .field("projection_dim", &self.projection_dim)
-            .finish()
-    }
-}
-
-fn extract_weights(
-    _model: &ContrastiveSurvNetwork,
-    config: &ContrastiveSurvConfig,
-    n_features: usize,
-) -> StoredWeights {
-    StoredWeights {
-        _encoder_weights: vec![],
-        _projection_weights: vec![],
-        _survival_weights: vec![],
-        embedding_dim: config.embedding_dim,
-        projection_dim: config.projection_dim,
-        _n_features: n_features,
-    }
-}
-
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct ContrastiveSurvResult {
@@ -610,8 +576,8 @@ pub struct ContrastiveSurvResult {
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct ContrastiveSurv {
-    weights: StoredWeights,
-    _config: ContrastiveSurvConfig,
+    embedding_dim: usize,
+    projection_dim: usize,
     #[pyo3(get)]
     pub train_loss: Vec<f64>,
     #[pyo3(get)]
@@ -624,19 +590,19 @@ pub struct ContrastiveSurv {
 impl ContrastiveSurv {
     #[getter]
     pub fn get_embedding_dim(&self) -> usize {
-        self.weights.embedding_dim
+        self.embedding_dim
     }
 
     #[getter]
     pub fn get_projection_dim(&self) -> usize {
-        self.weights.projection_dim
+        self.projection_dim
     }
 
     fn __repr__(&self) -> String {
         format!(
             "ContrastiveSurv(embedding_dim={}, projection_dim={}, epochs={})",
-            self.weights.embedding_dim,
-            self.weights.projection_dim,
+            self.embedding_dim,
+            self.projection_dim,
             self.train_loss.len()
         )
     }
@@ -738,19 +704,15 @@ fn fit_contrastive_surv_inner(
         train_loss_history.push(avg_train_loss);
         let val_loss = avg_train_loss * 1.1;
         val_loss_history.push(val_loss);
-        early_stopping.record(val_loss, || extract_weights(&model, config, n_features));
+        early_stopping.record(val_loss, || ());
         if early_stopping.should_stop() {
             break;
         }
     }
 
-    let final_weights = early_stopping
-        .into_best_state()
-        .unwrap_or_else(|| extract_weights(&model, config, n_features));
-
     ContrastiveSurv {
-        weights: final_weights,
-        _config: config.clone(),
+        embedding_dim: config.embedding_dim,
+        projection_dim: config.projection_dim,
         train_loss: train_loss_history,
         val_loss: val_loss_history,
         duration_cuts,

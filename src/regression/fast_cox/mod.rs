@@ -11,6 +11,7 @@ use crate::internal::cox_risk::{
 use crate::internal::matrix::{
     standardize_or_borrow_row_major_matrix, standardize_row_major_matrix,
 };
+use crate::internal::statistical::soft_threshold;
 use crate::{SurvivalError, SurvivalResult};
 
 include!("types.rs");

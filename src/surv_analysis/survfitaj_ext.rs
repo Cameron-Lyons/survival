@@ -4,6 +4,7 @@ use rayon::prelude::*;
 #[cfg(any(test, feature = "python"))]
 use crate::constants::TIME_EPSILON;
 use crate::constants::{Z_SCORE_90, Z_SCORE_95, Z_SCORE_99, clamped_normal_ci_bounds, same_time};
+use crate::internal::matrix::matrix_multiply;
 use crate::internal::validation::{validate_finite, validate_no_nan, validate_non_negative};
 use pyo3::exceptions::PyValueError;
 
@@ -256,21 +257,6 @@ fn compute_transition_matrix(
     }
 
     (matrix, n_at_risk, transitions)
-}
-
-fn matrix_multiply(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let n = a.len();
-    let mut result = vec![vec![0.0; n]; n];
-
-    for i in 0..n {
-        for j in 0..n {
-            for k in 0..n {
-                result[i][j] += a[i][k] * b[k][j];
-            }
-        }
-    }
-
-    result
 }
 
 fn identity_matrix(n: usize) -> Vec<Vec<f64>> {

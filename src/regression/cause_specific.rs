@@ -1,5 +1,5 @@
 use crate::constants::{exp_ci_bounds_95, same_time};
-use crate::internal::matrix::invert_matrix;
+use crate::internal::matrix::{invert_matrix, solve_linear_system};
 use crate::internal::validation::{
     validate_finite, validate_no_nan, validate_non_empty, validate_non_negative,
 };
@@ -355,49 +355,6 @@ fn compute_cause_specific_gradient_hessian(
     (gradient, hessian, loglik)
 }
 
-fn solve_linear_system(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
-    let n = b.len();
-    let mut aug: Vec<Vec<f64>> = a.to_vec();
-    let mut rhs = b.to_vec();
-
-    for i in 0..n {
-        let mut max_row = i;
-        for k in (i + 1)..n {
-            if aug[k][i].abs() > aug[max_row][i].abs() {
-                max_row = k;
-            }
-        }
-        aug.swap(i, max_row);
-        rhs.swap(i, max_row);
-
-        if aug[i][i].abs() < 1e-12 {
-            return None;
-        }
-
-        let (pivot_rows, lower_rows) = aug.split_at_mut(i + 1);
-        let pivot_tail = &pivot_rows[i][i..n];
-        for k in (i + 1)..n {
-            let lower_row = &mut lower_rows[k - i - 1];
-            let factor = lower_row[i] / pivot_rows[i][i];
-            rhs[k] -= factor * rhs[i];
-            for (aug_kj, &aug_ij) in lower_row[i..n].iter_mut().zip(pivot_tail) {
-                *aug_kj -= factor * aug_ij;
-            }
-        }
-    }
-
-    let mut x = vec![0.0; n];
-    for i in (0..n).rev() {
-        x[i] = rhs[i];
-        for j in (i + 1)..n {
-            x[i] -= aug[i][j] * x[j];
-        }
-        x[i] /= aug[i][i];
-    }
-
-    Some(x)
-}
-
 fn compute_baseline_hazard(
     n: usize,
     time: &[f64],
@@ -707,15 +664,6 @@ mod tests {
         assert!(
             CauseSpecificCoxConfig::new(1, CensoringType::Censored, 100, 1e-9, "invalid").is_err()
         );
-    }
-
-    #[test]
-    fn test_solve_linear_system_pivots_without_singular_matrix() {
-        let solution = solve_linear_system(&[vec![0.0, 2.0], vec![1.0, 1.0]], &[4.0, 3.0]).unwrap();
-
-        assert!((solution[0] - 1.0).abs() < 1e-12);
-        assert!((solution[1] - 2.0).abs() < 1e-12);
-        assert!(solve_linear_system(&[vec![0.0, 0.0], vec![0.0, 1.0]], &[1.0, 2.0]).is_none());
     }
 
     #[test]

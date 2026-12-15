@@ -80,105 +80,6 @@ impl RecurrentSurvConfig {
     }
 }
 
-fn _sigmoid(x: f64) -> f64 {
-    1.0 / (1.0 + (-x).exp())
-}
-
-fn _tanh_activation(x: f64) -> f64 {
-    x.tanh()
-}
-
-struct _LSTMCell {
-    w_ii: Vec<Vec<f64>>,
-    w_if: Vec<Vec<f64>>,
-    w_ig: Vec<Vec<f64>>,
-    w_io: Vec<Vec<f64>>,
-    w_hi: Vec<Vec<f64>>,
-    w_hf: Vec<Vec<f64>>,
-    w_hg: Vec<Vec<f64>>,
-    w_ho: Vec<Vec<f64>>,
-    b_i: Vec<f64>,
-    b_f: Vec<f64>,
-    b_g: Vec<f64>,
-    b_o: Vec<f64>,
-}
-
-impl _LSTMCell {
-    fn _new(input_size: usize, hidden_size: usize, rng: &mut crate::internal::rng::Rng) -> Self {
-        Self {
-            w_ii: (0..hidden_size)
-                .map(|_| (0..input_size).map(|_| rng.f64() * 0.1 - 0.05).collect())
-                .collect(),
-            w_if: (0..hidden_size)
-                .map(|_| (0..input_size).map(|_| rng.f64() * 0.1 - 0.05).collect())
-                .collect(),
-            w_ig: (0..hidden_size)
-                .map(|_| (0..input_size).map(|_| rng.f64() * 0.1 - 0.05).collect())
-                .collect(),
-            w_io: (0..hidden_size)
-                .map(|_| (0..input_size).map(|_| rng.f64() * 0.1 - 0.05).collect())
-                .collect(),
-            w_hi: (0..hidden_size)
-                .map(|_| (0..hidden_size).map(|_| rng.f64() * 0.1 - 0.05).collect())
-                .collect(),
-            w_hf: (0..hidden_size)
-                .map(|_| (0..hidden_size).map(|_| rng.f64() * 0.1 - 0.05).collect())
-                .collect(),
-            w_hg: (0..hidden_size)
-                .map(|_| (0..hidden_size).map(|_| rng.f64() * 0.1 - 0.05).collect())
-                .collect(),
-            w_ho: (0..hidden_size)
-                .map(|_| (0..hidden_size).map(|_| rng.f64() * 0.1 - 0.05).collect())
-                .collect(),
-            b_i: (0..hidden_size).map(|_| rng.f64() * 0.1 - 0.05).collect(),
-            b_f: (0..hidden_size).map(|_| 1.0).collect(),
-            b_g: (0..hidden_size).map(|_| rng.f64() * 0.1 - 0.05).collect(),
-            b_o: (0..hidden_size).map(|_| rng.f64() * 0.1 - 0.05).collect(),
-        }
-    }
-
-    fn _forward(&self, x: &[f64], h: &[f64], c: &[f64]) -> (Vec<f64>, Vec<f64>) {
-        let hidden_size = h.len();
-
-        let compute_gate = |w_x: &[Vec<f64>], w_h: &[Vec<f64>], b: &[f64]| -> Vec<f64> {
-            (0..hidden_size)
-                .map(|i| {
-                    let x_term: f64 = x.iter().zip(w_x[i].iter()).map(|(&xi, &wi)| xi * wi).sum();
-                    let h_term: f64 = h.iter().zip(w_h[i].iter()).map(|(&hi, &wi)| hi * wi).sum();
-                    x_term + h_term + b[i]
-                })
-                .collect()
-        };
-
-        let i_gate: Vec<f64> = compute_gate(&self.w_ii, &self.w_hi, &self.b_i)
-            .iter()
-            .map(|&x| _sigmoid(x))
-            .collect();
-        let f_gate: Vec<f64> = compute_gate(&self.w_if, &self.w_hf, &self.b_f)
-            .iter()
-            .map(|&x| _sigmoid(x))
-            .collect();
-        let g_gate: Vec<f64> = compute_gate(&self.w_ig, &self.w_hg, &self.b_g)
-            .iter()
-            .map(|&x| _tanh_activation(x))
-            .collect();
-        let o_gate: Vec<f64> = compute_gate(&self.w_io, &self.w_ho, &self.b_o)
-            .iter()
-            .map(|&x| _sigmoid(x))
-            .collect();
-
-        let c_new: Vec<f64> = (0..hidden_size)
-            .map(|i| f_gate[i] * c[i] + i_gate[i] * g_gate[i])
-            .collect();
-
-        let h_new: Vec<f64> = (0..hidden_size)
-            .map(|i| o_gate[i] * _tanh_activation(c_new[i]))
-            .collect();
-
-        (h_new, c_new)
-    }
-}
-
 #[cfg_attr(not(feature = "python"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
@@ -503,12 +404,5 @@ mod tests {
             None,
         );
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_sigmoid() {
-        assert!((_sigmoid(0.0) - 0.5).abs() < 1e-6);
-        assert!(_sigmoid(10.0) > 0.99);
-        assert!(_sigmoid(-10.0) < 0.01);
     }
 }

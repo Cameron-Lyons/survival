@@ -1,29 +1,15 @@
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::constants::{
     DEFAULT_CONFIDENCE_LEVEL, Z_SCORE_95, normal_ci, normal_ci_bounds, z_score_for_confidence,
 };
 use crate::internal::statistical::{normal_sf, student_t_cdf};
-use crate::internal::validation::{validate_confidence_level, validate_positive_finite_slice};
+use crate::internal::validation::{
+    validate_confidence_level, validate_finite, validate_positive_finite_slice, value_error,
+};
 
 const REML_MAX_ITERATIONS: usize = 100;
 const REML_TOLERANCE: f64 = 1e-8;
-
-fn value_error(message: impl Into<String>) -> PyErr {
-    PyValueError::new_err(message.into())
-}
-
-fn validate_finite_slice(values: &[f64], field: &str) -> PyResult<()> {
-    for (idx, &value) in values.iter().enumerate() {
-        if !value.is_finite() {
-            return Err(value_error(format!(
-                "{field} contains non-finite value {value} at index {idx}"
-            )));
-        }
-    }
-    Ok(())
-}
 
 fn validate_method(method: &str) -> PyResult<()> {
     match method {
@@ -51,7 +37,7 @@ fn validate_meta_inputs(effects: &[f64], std_errors: &[f64], min_studies: usize)
             "Need at least {min_studies} studies with matching effect sizes and standard errors",
         )));
     }
-    validate_finite_slice(effects, "effects")?;
+    validate_finite(effects, "effects")?;
     validate_positive_finite_slice(std_errors, "std_errors")
 }
 

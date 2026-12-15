@@ -203,10 +203,6 @@ fn probit(p: f64) -> f64 {
     ))
 }
 
-fn normal_pdf(x: f64) -> f64 {
-    (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
-}
-
 fn bivariate_normal_cdf(x: f64, y: f64, rho: f64) -> f64 {
     if rho.abs() < crate::constants::DIVISION_FLOOR {
         return normal_cdf(x) * normal_cdf(y);
