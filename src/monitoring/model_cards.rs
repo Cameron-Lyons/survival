@@ -125,6 +125,7 @@ impl ModelCard {
         )
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn to_markdown(&self) -> String {
         let mut md = String::new();
 
@@ -211,6 +212,7 @@ impl ModelCard {
         md
     }
 
+    #[cfg(feature = "python")]
     fn to_json(&self) -> String {
         format!(
             r#"{{"model_name":"{}","model_type":"{}","version":"{}","c_index":{:.4},"n_samples":{}}}"#,

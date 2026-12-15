@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::core::strata_order::validate_intervals;
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatVec, IntVec};
 use crate::internal::validation::{validate_binary_i32, validate_finite, validate_length};
 use pyo3::prelude::*;
@@ -355,6 +356,7 @@ fn expand(input: &SurvObrienInput<'_>, transform: bool) -> SurvivalResult<SurvOb
 #[doc = " Python entry point. `continuous` is a list of columns; `transform=False`"]
 #[doc = " skips ranking for custom transforms. Input conversion occurs once and the"]
 #[doc = " expansion runs without the GIL."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "survobrien")]
 #[pyo3(signature = (time, status, continuous, start=None, strata=None, transform=true))]
 pub(crate) fn survobrien_py(

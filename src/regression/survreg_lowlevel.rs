@@ -63,6 +63,7 @@ impl SurvregFitResult {
 }
 
 #[doc = " Bare AFT fit, preserving the response scale and dropping training data."]
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (data, distribution, init=None, scale=0.0, control=None, nstrat=None))]
 pub(crate) fn survreg_fit_raw(

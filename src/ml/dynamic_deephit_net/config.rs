@@ -10,6 +10,7 @@ pub enum TemporalType {
     LSTMAttention,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl TemporalType {
     #[new]

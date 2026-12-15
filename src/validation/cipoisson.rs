@@ -95,6 +95,7 @@ pub fn cipoisson(
 #[doc = " Python entry point: `cipoisson(k, time=None, p=None, method=\"exact\")`;"]
 #[doc = " `time` defaults to 1 and `p` to 0.95, and `k`, `time`, `p` recycle like"]
 #[doc = " R vectors."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "cipoisson")]
 #[pyo3(signature = (k, time=None, p=None, method="exact"))]
 pub(crate) fn cipoisson_py(

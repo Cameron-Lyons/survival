@@ -90,10 +90,6 @@ its response (`y=True`). Multi-state Cox fits are refused.
   singleton clusters. Joint models still need their observations in matching
   order.
 
-The R bridge's `concordance` method uses the same preparation and keeps R model
-names, count labels and cluster ordering. Rank tables contain event rows without
-R's model-frame row labels, and new-data stratum counts keep the fitted labels.
-
 ## External linear models and GLMs
 
 `r.concordance` accepts external fits through the `YatesFitAdapter` adapter, which does
@@ -128,10 +124,3 @@ concordance never applies the inverse link. New-data calls rebuild the design wi
 the fitted levels, drop incomplete response, design and offset rows together and
 use no training weights. Plain numeric responses keep near ties; a `Surv` response
 or model `newdata` uses `timefix`.
-
-The R bridge's `concordance` has an `lm` method that also accepts `glm` objects;
-R evaluates the model frame and predictions, including arbitrary transforms and
-contrasts, and the common implementation computes the result, with stored or
-reconstructed frames, offsets, weights, new data, clusters and several fits. The R
-`concordancefit` wrapper accepts numeric and orderable-factor responses and
-forwards `std.err=FALSE`.

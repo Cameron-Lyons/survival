@@ -172,11 +172,7 @@ R's zero origin even when fitting starts later.
 
 The native `quantile_survfit` and `quantile_survfit_curves` bindings take owned
 numeric arrays, copy stacked time, survival, band and probability vectors in bulk
-and release the GIL. In the R bridge, an unstratified single curve gives a vector,
-a stratum dimension or several prediction columns give a matrix, and strata with
-several prediction columns give a stratum-by-curve-by-probability array; each
-prediction column is inverted within each stratum. When bands exist, `conf.int` is
-evaluated with R's conditional rules; when they are absent, it is not evaluated.
+and release the GIL.
 
 ## Confidence bands
 
@@ -215,24 +211,20 @@ summaries skip restricted-mean and quantile calculations, which are absent from
 the returned table. Empty selections retain the table's columns, and multi-state
 frames include only the uncertainty components available on the fitted curve.
 If a prediction-column name conflicts with a curve field, Python appends `_`
-to every prediction-column name. The R bridge preserves R's duplicate column
-names, retaining both the curve labels and predictor values.
+to every prediction-column name.
 
 Ordinary Cox curves expose `curves.subset(strata=..., data=..., drop=...)`.
 Python positions are zero-based; stratum labels and prediction-row names can also
-select their margins. The R bridge accepts `curves[strata, data, drop=FALSE]`.
-Reordering, repeated selections and empty margins keep counts, curve arrays,
-confidence components and prediction metadata; repeated stratum display names
-remain usable in summaries, quantiles and later selections. `drop=True` removes
-singleton margins with R's rules, including keeping a matrix when the selected
-stratum has one time row. A single R subscript on an object with both margins
-selects cells in column-major order and concatenates them. Single curves without
-an explicit margin follow R's raw subscript rules; no-op selectors keep
-`start.time` and actual selections remove it.
+select their margins. Reordering, repeated selections and empty margins keep
+counts, curve arrays, confidence components and prediction metadata; repeated
+stratum display names remain usable in summaries, quantiles and later selections.
+`drop=True` removes singleton margins with R's rules, including keeping a matrix
+when the selected stratum has one time row. No-op selectors keep `start.time` and
+actual selections remove it.
 
-Multi-state Cox curves expose `curves.subset(strata=..., data=..., states=...)`;
-the R wrapper uses its bracket syntax. Select by zero-based indices, stratum
-labels or state names; omitted dimensions keep all values. Selected curves keep
+Multi-state Cox curves expose `curves.subset(strata=..., data=..., states=...)`.
+Select by zero-based indices, stratum labels or state names; omitted dimensions
+keep all values. Selected curves keep
 their count engine, so `summary_survfit`, `survfit0`, `as_data_frame`, reports and
 aggregation stay available. Original state names stay in `oldstate`;
 probabilities are not renormalized. Arrays and mutable count rows are
@@ -290,10 +282,7 @@ Rust callers use `aggregate_survfit_with(surv, pstate, by, callback)` with a
 closure taking `&[f64]` and returning `SurvivalResult<f64>`; Python's native
 `aggregate_survfit(..., fun=callback)` accepts the same callbacks. Built-in names
 release the GIL; Python callbacks keep it. The multi-state binding accepts an
-owned three-dimensional float array or nested lists. The R bridge accepts a
-function or function name, passes callback indices as R integers and keeps the
-original R group table, including factor order and unused declared levels, in
-`newdata`.
+owned three-dimensional float array or nested lists.
 
 ## Curves from transition matrices
 

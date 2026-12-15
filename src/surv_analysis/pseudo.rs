@@ -11,6 +11,7 @@ use super::survfitkm::{
 };
 use crate::data_prep::aeq_counting;
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatVec, IntVec};
 use crate::internal::sorting::sorted_indices_by;
 use crate::internal::step::find_interval;
@@ -1044,6 +1045,7 @@ pub fn pseudo_aj(
     Ok(residuals)
 }
 
+#[cfg(feature = "python")]
 fn aj_inputs(
     time: FloatVec,
     state: IntVec,
@@ -1081,6 +1083,7 @@ fn aj_inputs(
 }
 
 #[doc = " Python binding of [`survfitresid_aj`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "survfitresid_aj")]
 #[pyo3(signature = (time, state, states, times, start=None, weights=None, strata=None, id=None, istate=None, istate_levels=None, cluster=None, p0=None, type_="pstate", collapse=false, weighted=None, timefix=true, start_time=None))]
 pub(crate) fn survfitresid_aj_py(
@@ -1124,6 +1127,7 @@ pub(crate) fn survfitresid_aj_py(
 }
 
 #[doc = " Python binding of [`pseudo_aj`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "pseudo_aj")]
 #[pyo3(signature = (time, state, states, times, start=None, weights=None, strata=None, id=None, istate=None, istate_levels=None, cluster=None, p0=None, type_="pstate", timefix=true, collapse=true, start_time=None))]
 pub(crate) fn pseudo_aj_py(
@@ -1164,6 +1168,7 @@ pub(crate) fn pseudo_aj_py(
     Ok(py.detach(|| pseudo_aj(&data, &options, &times, residual_type, collapse))?)
 }
 
+#[cfg(feature = "python")]
 fn km_inputs(
     time: FloatVec,
     status: IntVec,
@@ -1196,6 +1201,7 @@ fn km_inputs(
 }
 
 #[doc = " Python binding of [`survfitresid`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "survfitresid")]
 #[pyo3(signature = (time, status, times, start=None, weights=None, strata=None, id=None, type_="pstate", stype=1, ctype=1, collapse=false, weighted=None, timefix=true, start_time=None, call_stype=None))]
 pub(crate) fn survfitresid_py(
@@ -1236,6 +1242,7 @@ pub(crate) fn survfitresid_py(
 }
 
 #[doc = " Python binding of [`pseudo`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "pseudo")]
 #[pyo3(signature = (time, status, times, start=None, weights=None, strata=None, id=None, type_="pstate", stype=1, ctype=1, timefix=true, collapse=true, start_time=None, call_stype=None))]
 pub(crate) fn pseudo_py(

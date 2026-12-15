@@ -79,6 +79,7 @@ impl ComponentwiseBoostingResult {
         )
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn predict_risk(&self, covariates: Vec<Vec<f64>>) -> Vec<f64> {
         covariates
             .par_iter()

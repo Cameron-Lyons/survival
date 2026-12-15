@@ -127,6 +127,7 @@ pub fn tcut(
 }
 
 #[doc = " Python entry point of [`tcut`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "tcut")]
 #[pyo3(signature = (x, breaks, labels=None, scale=1.0))]
 pub(crate) fn tcut_py(

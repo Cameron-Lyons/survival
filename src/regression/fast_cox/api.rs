@@ -336,6 +336,7 @@ fn fast_cox_slices(
     })
 }
 
+#[cfg(any(test, feature = "python"))]
 pub(crate) fn fast_cox_array_view(
     x: ArrayView2<'_, f64>,
     time: ArrayView1<'_, f64>,

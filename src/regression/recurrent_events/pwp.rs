@@ -8,6 +8,7 @@ pub enum PWPTimescale {
     Total,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl PWPTimescale {
     #[new]

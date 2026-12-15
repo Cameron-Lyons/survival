@@ -11,6 +11,7 @@ pub enum CopulaType {
     Independent,
 }
 
+#[cfg(any(test, feature = "python"))]
 #[pymethods]
 impl CopulaType {
     #[new]

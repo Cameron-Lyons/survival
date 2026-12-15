@@ -11,6 +11,7 @@ pub enum TimeVaryingTestType {
     BreakpointTest,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl TimeVaryingTestType {
     #[new]
@@ -137,6 +138,7 @@ impl TimeVaryingAnalysis {
         )
     }
 
+    #[cfg(feature = "python")]
     fn get_feature_result(&self, feature_idx: usize) -> Option<TimeVaryingTestResult> {
         self.results
             .iter()

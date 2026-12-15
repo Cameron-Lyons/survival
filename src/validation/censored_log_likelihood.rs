@@ -26,6 +26,7 @@ impl fmt::Display for RCLLResult {
     }
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl RCLLResult {
     #[new]

@@ -1,8 +1,11 @@
-use crate::internal::statistical::{normal_cdf, probit};
+use crate::internal::statistical::normal_cdf;
+#[cfg(any(test, feature = "python"))]
+use crate::internal::statistical::probit;
 use pyo3::prelude::*;
 
 const PROBIT_LIMIT: f64 = 8.125890664701906;
 
+#[cfg(any(test, feature = "python"))]
 fn bounded_unit_interval(input: f64, edge: f64) -> f64 {
     if input.is_nan() {
         return f64::NAN;
@@ -13,9 +16,11 @@ fn bounded_unit_interval(input: f64, edge: f64) -> f64 {
 #[doc = " The bounded links of `blogit.R` for one `edge` (R default 0.05)."]
 #[pyclass(module = "survival._survival")]
 pub struct LinkFunctionParams {
+    #[cfg_attr(not(any(test, feature = "python")), allow(dead_code))]
     edge: f64,
 }
 
+#[cfg(any(test, feature = "python"))]
 impl LinkFunctionParams {
     fn transform_many(
         &self,
@@ -37,36 +42,44 @@ impl LinkFunctionParams {
     }
 
     #[doc = " `blogit(edge)$linkfun`: `log(x / (1 - x))` of the bounded value."]
+    #[cfg(any(test, feature = "python"))]
     fn blogit(&self, input: f64) -> f64 {
         let adjusted_input = bounded_unit_interval(input, self.edge);
         (adjusted_input / (1.0 - adjusted_input)).ln()
     }
+    #[cfg(any(test, feature = "python"))]
     fn blogit_many(&self, input: Vec<Option<f64>>) -> Vec<f64> {
         self.transform_many(input, Self::blogit)
     }
     #[doc = " `bprobit(edge)$linkfun`: `qnorm` of the bounded value."]
+    #[cfg(any(test, feature = "python"))]
     fn bprobit(&self, input: f64) -> f64 {
         let adjusted_input = bounded_unit_interval(input, self.edge);
         probit(adjusted_input)
     }
+    #[cfg(any(test, feature = "python"))]
     fn bprobit_many(&self, input: Vec<Option<f64>>) -> Vec<f64> {
         self.transform_many(input, Self::bprobit)
     }
     #[doc = " `bcloglog(edge)$linkfun`: `log(-log(1 - x))` of the bounded value."]
+    #[cfg(any(test, feature = "python"))]
     fn bcloglog(&self, input: f64) -> f64 {
         let adjusted_input = bounded_unit_interval(input, self.edge);
         (-(1.0 - adjusted_input).ln()).ln()
     }
+    #[cfg(any(test, feature = "python"))]
     fn bcloglog_many(&self, input: Vec<Option<f64>>) -> Vec<f64> {
         self.transform_many(input, Self::bcloglog)
     }
     #[doc = " `blog(edge)$linkfun`: `log(pmax(edge, mu))`."]
+    #[cfg(any(test, feature = "python"))]
     fn blog(&self, input: f64) -> f64 {
         if input.is_nan() {
             return f64::NAN;
         }
         input.max(self.edge).ln()
     }
+    #[cfg(any(test, feature = "python"))]
     fn blog_many(&self, input: Vec<Option<f64>>) -> Vec<f64> {
         self.transform_many(input, Self::blog)
     }
@@ -99,15 +112,19 @@ impl LinkFunctionParams {
         }
         eta.exp().max(f64::EPSILON)
     }
+    #[cfg(feature = "python")]
     fn blogit_inverse_many(&self, input: Vec<Option<f64>>) -> Vec<f64> {
         self.transform_many(input, Self::blogit_inverse)
     }
+    #[cfg(feature = "python")]
     fn bprobit_inverse_many(&self, input: Vec<Option<f64>>) -> Vec<f64> {
         self.transform_many(input, Self::bprobit_inverse)
     }
+    #[cfg(feature = "python")]
     fn bcloglog_inverse_many(&self, input: Vec<Option<f64>>) -> Vec<f64> {
         self.transform_many(input, Self::bcloglog_inverse)
     }
+    #[cfg(feature = "python")]
     fn blog_inverse_many(&self, input: Vec<Option<f64>>) -> Vec<f64> {
         self.transform_many(input, Self::blog_inverse)
     }

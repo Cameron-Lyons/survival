@@ -1,3 +1,4 @@
+#[cfg(any(test, feature = "python"))]
 use ndarray::{ArrayView1, ArrayView2};
 use pyo3::prelude::*;
 use rayon::prelude::*;

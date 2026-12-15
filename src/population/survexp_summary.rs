@@ -1,5 +1,6 @@
 use super::SurvExpResult;
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
 pub fn summary_survexp(
@@ -89,6 +90,7 @@ pub fn summary_survexp(
 }
 
 #[doc = " Python entry point with row-major `time x curve` matrices."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "summary_survexp")]
 #[pyo3(signature = (time, surv, n_risk, times=None, scale=1.0, method=String::new()))]
 pub(crate) fn summary_survexp_py(

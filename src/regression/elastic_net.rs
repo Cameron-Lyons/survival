@@ -16,6 +16,7 @@ pub enum PenaltyType {
     ElasticNet,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl PenaltyType {
     #[new]

@@ -1,4 +1,6 @@
-use crate::internal::statistical::{normal_cdf, normal_sf, probit};
+#[cfg(any(test, feature = "python"))]
+use crate::internal::statistical::probit;
+use crate::internal::statistical::{normal_cdf, normal_sf};
 use pyo3::prelude::*;
 use rayon::prelude::*;
 

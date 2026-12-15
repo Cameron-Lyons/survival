@@ -27,6 +27,7 @@ impl std::fmt::Display for BrierCalibrationResult {
     }
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl BrierCalibrationResult {
     #[new]

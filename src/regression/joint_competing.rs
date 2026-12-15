@@ -1,6 +1,7 @@
 use crate::constants::same_time;
 use crate::internal::matrix::invert_matrix;
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use rayon::prelude::*;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -11,6 +12,7 @@ pub enum CorrelationType {
     CopulaBased,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl CorrelationType {
     #[new]
@@ -146,6 +148,7 @@ impl JointCompetingRisksResult {
         )
     }
 
+    #[cfg(feature = "python")]
     fn predict_cif(&self, x: Vec<f64>, n_obs: usize, cause_idx: usize) -> PyResult<Vec<Vec<f64>>> {
         if cause_idx >= self.cause_specific_results.len() {
             return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
@@ -218,6 +221,7 @@ impl JointCompetingRisksResult {
         Ok(cif)
     }
 
+    #[cfg(feature = "python")]
     fn predict_overall_survival(&self, x: Vec<f64>, n_obs: usize) -> Vec<Vec<f64>> {
         let n_times = self.cause_specific_results[0].baseline_hazard_times.len();
         let n_vars = self.cause_specific_results[0].coefficients.len();

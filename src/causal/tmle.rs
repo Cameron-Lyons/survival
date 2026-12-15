@@ -190,6 +190,7 @@ impl TMLEResult {
         )
     }
 
+    #[cfg(feature = "python")]
     fn is_significant(&self, alpha: f64) -> bool {
         self.pvalue < alpha
     }

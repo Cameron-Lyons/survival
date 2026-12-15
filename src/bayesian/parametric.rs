@@ -20,6 +20,7 @@ pub enum BayesianDistribution {
     Exponential,
 }
 
+#[cfg(any(test, feature = "python"))]
 #[pymethods]
 impl BayesianDistribution {
     #[new]

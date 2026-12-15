@@ -1,4 +1,5 @@
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use rayon::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -88,6 +89,7 @@ fn assign_time_bin(t: f64, bins: &[f64]) -> usize {
     bins.len().saturating_sub(2)
 }
 
+#[cfg(any(test, feature = "python"))]
 fn softmax(logits: &[f64]) -> Vec<f64> {
     let max_logit = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let exp_logits: Vec<f64> = logits.iter().map(|&x| (x - max_logit).exp()).collect();
@@ -95,6 +97,7 @@ fn softmax(logits: &[f64]) -> Vec<f64> {
     exp_logits.iter().map(|&x| x / sum_exp).collect()
 }
 
+#[cfg(any(test, feature = "python"))]
 fn cumsum_from_end(probs: &[f64]) -> Vec<f64> {
     let mut result = vec![0.0; probs.len()];
     let mut cumsum = 0.0;
@@ -105,6 +108,7 @@ fn cumsum_from_end(probs: &[f64]) -> Vec<f64> {
     result
 }
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct NeuralMTLRModel {
@@ -117,6 +121,7 @@ pub struct NeuralMTLRModel {
 
 #[pymethods]
 impl NeuralMTLRModel {
+    #[cfg(feature = "python")]
     fn predict_survival(&self, covariates: Vec<Vec<f64>>) -> PyResult<Vec<Vec<f64>>> {
         if covariates.is_empty() {
             return Ok(Vec::new());
@@ -143,6 +148,7 @@ impl NeuralMTLRModel {
         Ok(survival)
     }
 
+    #[cfg(feature = "python")]
     fn predict_density(&self, covariates: Vec<Vec<f64>>) -> PyResult<Vec<Vec<f64>>> {
         if covariates.is_empty() {
             return Ok(Vec::new());
@@ -168,6 +174,7 @@ impl NeuralMTLRModel {
         Ok(densities)
     }
 
+    #[cfg(feature = "python")]
     fn predict_hazard(&self, covariates: Vec<Vec<f64>>) -> PyResult<Vec<Vec<f64>>> {
         let survival = self.predict_survival(covariates.clone())?;
         let density = self.predict_density(covariates)?;
@@ -186,6 +193,7 @@ impl NeuralMTLRModel {
         Ok(hazards)
     }
 
+    #[cfg(feature = "python")]
     fn get_time_bins(&self) -> Vec<f64> {
         self.time_bins.clone()
     }

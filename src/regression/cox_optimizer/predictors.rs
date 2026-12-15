@@ -193,4 +193,50 @@ mod tests {
             f64::NEG_INFINITY
         );
     }
+
+    #[test]
+    fn precision_limit_is_two_to_the_26th_and_exclusive() {
+        assert_eq!(PREDICTOR_PRECISION_LIMIT, 2.0_f64.powi(26));
+        assert!(!predictor_bound_needs_anchor(PREDICTOR_PRECISION_LIMIT));
+        assert!(predictor_bound_needs_anchor(
+            PREDICTOR_PRECISION_LIMIT.next_up()
+        ));
+        let half = 2.0_f64.powi(25);
+        assert!(!bounds_need_anchor(&[half], &[-2.0]));
+        assert!(bounds_need_anchor(&[half], &[(-2.0_f64).next_down()]));
+        let row = array![[0.5, PREDICTOR_PRECISION_LIMIT]];
+        assert!(!covariate_anchor_needed(row.view(), &[3.0, 1.0]));
+        assert!(covariate_anchor_needed(row.view(), &[3.0, -1.5]));
+    }
+
+    fn counting_fit(covar: [f64; 6], offset: Option<f64>, scaled: bool) -> super::super::CoxFit {
+        let mut builder = super::super::CoxFitBuilder::new(
+            array![2., 3., 4., 5., 6., 7.],
+            array![1, 0, 1, 1, 0, 1],
+            ndarray::Array2::from_shape_vec((6, 1), covar.to_vec()).unwrap(),
+        )
+        .entry_times(array![0., 1., 0., 2., 1., 3.])
+        .doscale(vec![scaled]);
+        if let Some(offset) = offset {
+            builder = builder.offset(ndarray::Array1::from_elem(6, offset));
+        }
+        let fit = builder.build().unwrap();
+        assert!(matches!(fit.fitter, super::super::Fitter::Agfit4 { .. }));
+        fit
+    }
+
+    #[test]
+    fn ordinary_counting_process_fits_keep_unanchored_predictors_even_when_risks_overflow() {
+        let ordinary = counting_fit([0.4, -1.2, 2.5, 0.0, 1.1, -0.7], None, true);
+        for beta in [0.0, 1.5, -20.0] {
+            assert!(!ordinary.data.needs_paired_predictors(&[beta]));
+        }
+        assert!(1000.0_f64.exp().is_infinite());
+        let overflowing = counting_fit([1000., -1000., 500., 0., 250., -750.], None, false);
+        assert!(!overflowing.data.needs_paired_predictors(&[1.0]));
+        let imprecise = counting_fit([1e8, 0., 1., 2., 3., 4.], None, false);
+        assert!(imprecise.data.needs_paired_predictors(&[1.0]));
+        let offset = counting_fit([0.4, -1.2, 2.5, 0.0, 1.1, -0.7], Some(1e8), true);
+        assert!(offset.data.needs_paired_predictors(&[0.0]));
+    }
 }

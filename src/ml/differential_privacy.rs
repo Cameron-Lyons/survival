@@ -187,6 +187,7 @@ impl DPCoxResult {
         )
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn predict_risk(&self, covariates: Vec<Vec<f64>>) -> Vec<f64> {
         covariates
             .par_iter()
@@ -399,6 +400,7 @@ impl DPHistogramResult {
         )
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn normalized(&self) -> Vec<f64> {
         let total: f64 = self.counts.iter().sum();
         if total > 0.0 {

@@ -22,6 +22,7 @@ pub struct CalibrationPlotData {
     pub emax: f64,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl CalibrationPlotData {
     #[new]

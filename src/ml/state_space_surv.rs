@@ -1,4 +1,5 @@
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use rayon::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -73,10 +74,12 @@ impl MambaSurvConfig {
     }
 }
 
+#[cfg(any(test, feature = "python"))]
 fn silu(x: f64) -> f64 {
     x / (1.0 + (-x).exp())
 }
 
+#[cfg(any(test, feature = "python"))]
 fn selective_scan(
     x: &[f64],
     delta: &[f64],
@@ -107,6 +110,7 @@ fn selective_scan(
     outputs
 }
 
+#[cfg(any(test, feature = "python"))]
 fn conv1d(input: &[f64], kernel: &[f64], padding: usize) -> Vec<f64> {
     let input_len = input.len();
     let kernel_len = kernel.len();
@@ -126,6 +130,7 @@ fn conv1d(input: &[f64], kernel: &[f64], padding: usize) -> Vec<f64> {
         .collect()
 }
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct MambaSurvModel {
@@ -145,6 +150,7 @@ pub struct MambaSurvModel {
 
 #[pymethods]
 impl MambaSurvModel {
+    #[cfg(feature = "python")]
     fn predict_survival(&self, sequences: Vec<Vec<Vec<f64>>>) -> PyResult<Vec<Vec<f64>>> {
         if sequences.is_empty() {
             return Ok(Vec::new());
@@ -263,6 +269,7 @@ impl MambaSurvModel {
         Ok(survival)
     }
 
+    #[cfg(feature = "python")]
     fn get_hidden_states(&self, sequence: Vec<Vec<f64>>) -> PyResult<Vec<Vec<f64>>> {
         let hidden_states: Vec<Vec<f64>> = sequence
             .iter()
@@ -281,6 +288,7 @@ impl MambaSurvModel {
         Ok(hidden_states)
     }
 
+    #[cfg(feature = "python")]
     fn get_time_bins(&self) -> Vec<f64> {
         self.time_bins.clone()
     }

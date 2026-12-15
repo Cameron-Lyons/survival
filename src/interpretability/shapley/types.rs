@@ -10,6 +10,7 @@ pub enum AggregationMethod {
     TimeWeighted,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl AggregationMethod {
     #[new]
@@ -125,6 +126,7 @@ impl SurvShapResult {
         )
     }
 
+    #[cfg(feature = "python")]
     fn get_sample_shap(&self, sample_idx: usize) -> PyResult<Vec<Vec<f64>>> {
         if sample_idx >= self.shap_values.len() {
             return Err(PyErr::new::<pyo3::exceptions::PyIndexError, _>(
@@ -134,6 +136,7 @@ impl SurvShapResult {
         Ok(self.shap_values[sample_idx].clone())
     }
 
+    #[cfg(feature = "python")]
     fn get_feature_shap(&self, feature_idx: usize) -> PyResult<Vec<Vec<f64>>> {
         let n_samples = self.shap_values.len();
         if n_samples == 0 {
@@ -153,6 +156,7 @@ impl SurvShapResult {
         Ok(result)
     }
 
+    #[cfg(feature = "python")]
     fn get_shap_at_time(&self, time_idx: usize) -> PyResult<Vec<Vec<f64>>> {
         let n_samples = self.shap_values.len();
         if n_samples == 0 {
@@ -173,6 +177,7 @@ impl SurvShapResult {
         Ok(result)
     }
 
+    #[cfg(any(test, feature = "python"))]
     #[pyo3(signature = (method=AggregationMethod::Mean, top_k=None))]
     fn feature_ranking(
         &self,
@@ -281,6 +286,7 @@ impl SurvShapResult {
         Ok(ranking)
     }
 
+    #[cfg(feature = "python")]
     fn mean_absolute_shap(&self) -> Vec<f64> {
         let n_samples = self.shap_values.len();
         if n_samples == 0 {
@@ -302,6 +308,7 @@ impl SurvShapResult {
             .collect()
     }
 
+    #[cfg(feature = "python")]
     fn check_additivity(&self, predictions: Vec<f64>, tolerance: f64) -> PyResult<Vec<bool>> {
         let n_samples = self.shap_values.len();
         let n_times = self.time_points.len();
@@ -426,6 +433,7 @@ impl PermutationImportanceResult {
         )
     }
 
+    #[cfg(feature = "python")]
     fn feature_ranking(&self, top_k: Option<usize>) -> Vec<FeatureImportance> {
         let mut ranking: Vec<FeatureImportance> = self
             .importance
@@ -474,6 +482,7 @@ impl ShapInteractionResult {
         )
     }
 
+    #[cfg(feature = "python")]
     fn get_interaction(&self, feature_i: usize, feature_j: usize) -> PyResult<Vec<f64>> {
         let n_features = self.interaction_values.len();
         if feature_i >= n_features || feature_j >= n_features {
@@ -483,6 +492,7 @@ impl ShapInteractionResult {
         }
         Ok(self.interaction_values[feature_i][feature_j].clone())
     }
+    #[cfg(any(test, feature = "python"))]
     fn top_interactions(&self, top_k: usize) -> Vec<(usize, usize, f64)> {
         let n_features = self.interaction_values.len();
         let mut interactions: Vec<(usize, usize, f64)> = Vec::new();

@@ -138,6 +138,7 @@ pub fn statefig(
 #[doc = " column, left to right), `column = True` turns it into the one-column"]
 #[doc = " matrix form (boxes per row, top to bottom), and `coordinates` gives the"]
 #[doc = " centres directly."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "statefig")]
 #[pyo3(signature = (connect, states, layout=None, column=false, coordinates=None))]
 pub(crate) fn statefig_py(

@@ -1,4 +1,5 @@
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use rayon::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -74,6 +75,7 @@ impl GraphSurvConfig {
     }
 }
 
+#[cfg(any(test, feature = "python"))]
 fn message_passing(
     node_features: &[Vec<f64>],
     adjacency: &[Vec<f64>],
@@ -121,6 +123,7 @@ fn message_passing(
     output
 }
 
+#[cfg(feature = "python")]
 fn graph_attention(
     node_features: &[Vec<f64>],
     adjacency: &[Vec<f64>],
@@ -210,6 +213,7 @@ fn graph_attention(
     output
 }
 
+#[cfg(any(test, feature = "python"))]
 fn global_pooling(node_features: &[Vec<f64>], method: &str) -> Vec<f64> {
     if node_features.is_empty() {
         return Vec::new();
@@ -236,6 +240,7 @@ fn global_pooling(node_features: &[Vec<f64>], method: &str) -> Vec<f64> {
     }
 }
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct GraphSurvModel {
@@ -253,6 +258,7 @@ pub struct GraphSurvModel {
 
 #[pymethods]
 impl GraphSurvModel {
+    #[cfg(feature = "python")]
     fn predict_survival(
         &self,
         node_features: Vec<Vec<Vec<f64>>>,
@@ -322,6 +328,7 @@ impl GraphSurvModel {
         Ok(survival)
     }
 
+    #[cfg(feature = "python")]
     fn get_node_embeddings(
         &self,
         node_features: Vec<Vec<f64>>,
@@ -352,6 +359,7 @@ impl GraphSurvModel {
         Ok(hidden)
     }
 
+    #[cfg(feature = "python")]
     fn get_time_bins(&self) -> Vec<f64> {
         self.time_bins.clone()
     }

@@ -1,7 +1,9 @@
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
-use crate::internal::statistical::{chi2_cdf, two_sided_normal_quantile};
+use crate::internal::statistical::chi2_cdf;
+#[cfg(any(test, feature = "python"))]
+use crate::internal::statistical::two_sided_normal_quantile;
 use crate::internal::validation::validate_finite;
 
 type LikelihoodRatioTest = (String, String, f64, f64, f64);
@@ -17,6 +19,7 @@ fn validate_finite_scalar(value: f64, field: &'static str) -> PyResult<()> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "python"))]
 fn validate_alpha_quantile(alpha: f64) -> PyResult<f64> {
     two_sided_normal_quantile(alpha)
         .ok_or_else(|| value_error("alpha must be finite and between 0 and 1"))
@@ -60,6 +63,7 @@ impl ModelSelectionCriteria {
         )
     }
 
+    #[cfg(feature = "python")]
     fn summary(&self) -> String {
         format!(
             "Model Selection Criteria:\n\
@@ -206,6 +210,7 @@ impl SurvivalModelComparison {
         )
     }
 
+    #[cfg(feature = "python")]
     fn get_ranking_by_aic(&self) -> Vec<(String, f64)> {
         let mut ranking: Vec<(String, f64)> = self
             .model_names
@@ -217,6 +222,7 @@ impl SurvivalModelComparison {
         ranking
     }
 
+    #[cfg(feature = "python")]
     fn get_ranking_by_bic(&self) -> Vec<(String, f64)> {
         let mut ranking: Vec<(String, f64)> = self
             .model_names
@@ -368,6 +374,7 @@ impl CrossValidatedScore {
         )
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn confidence_interval(&self, alpha: f64) -> PyResult<(f64, f64)> {
         let z = validate_alpha_quantile(alpha)?;
         let margin = z * self.std_score / (self.n_folds as f64).sqrt();

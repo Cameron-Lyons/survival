@@ -24,6 +24,7 @@ pub struct OneCalibrationResult {
     pub is_calibrated: bool,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl OneCalibrationResult {
     #[new]

@@ -245,6 +245,7 @@ pub struct CalibrationResult {
     #[pyo3(get)]
     pub calibration_intercept: f64,
 }
+#[cfg(any(test, feature = "python"))]
 #[pymethods]
 impl CalibrationResult {
     #[new]
@@ -396,6 +397,7 @@ pub struct PredictionResult {
     #[pyo3(get)]
     pub times: Vec<f64>,
 }
+#[cfg(feature = "python")]
 #[pymethods]
 impl PredictionResult {
     #[new]
@@ -533,6 +535,7 @@ pub struct RiskStratificationResult {
     #[pyo3(get)]
     pub group_median_risk: Vec<f64>,
 }
+#[cfg(feature = "python")]
 #[pymethods]
 impl RiskStratificationResult {
     #[new]
@@ -659,6 +662,7 @@ pub struct TdAUCResult {
     #[pyo3(get)]
     pub integrated_auc: f64,
 }
+#[cfg(feature = "python")]
 #[pymethods]
 impl TdAUCResult {
     #[new]

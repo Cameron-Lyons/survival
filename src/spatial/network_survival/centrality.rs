@@ -11,6 +11,7 @@ pub enum CentralityType {
     PageRank,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl CentralityType {
     #[new]

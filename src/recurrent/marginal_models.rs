@@ -13,6 +13,7 @@ pub enum MarginalMethod {
     AndersenGill,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl MarginalMethod {
     #[new]

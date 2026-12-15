@@ -94,6 +94,7 @@ pub enum SplitRule {
     Hellinger,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl SplitRule {
     #[new]

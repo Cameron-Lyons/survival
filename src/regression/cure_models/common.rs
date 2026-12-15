@@ -11,6 +11,7 @@ pub enum CureDistribution {
     Gamma,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl CureDistribution {
     #[new]
@@ -39,6 +40,7 @@ pub enum LinkFunction {
 
 #[pymethods]
 impl LinkFunction {
+    #[cfg(feature = "python")]
     #[new]
     fn new(name: &str) -> PyResult<Self> {
         match name.to_lowercase().as_str() {
@@ -52,6 +54,7 @@ impl LinkFunction {
         }
     }
 
+    #[cfg(any(test, feature = "python"))]
     fn link(&self, p: f64) -> f64 {
         let p_clamped = p.clamp(
             crate::constants::DIVISION_FLOOR,

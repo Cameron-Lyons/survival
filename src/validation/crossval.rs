@@ -22,6 +22,7 @@ pub struct CVResult {
     #[pyo3(get)]
     pub fold_coefficients: Vec<Vec<f64>>,
 }
+#[cfg(feature = "python")]
 #[pymethods]
 impl CVResult {
     #[new]

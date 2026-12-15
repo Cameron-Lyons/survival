@@ -20,6 +20,7 @@ impl std::fmt::Display for SmoothedCalibrationCurve {
     }
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl SmoothedCalibrationCurve {
     #[new]

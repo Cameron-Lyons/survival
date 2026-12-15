@@ -1,6 +1,9 @@
-use super::id_value::{IdValue, SubjectId};
+#[cfg(feature = "python")]
+use super::id_value::IdValue;
+use super::id_value::SubjectId;
 use crate::error::SurvivalResult;
 use crate::internal::validation::validate_length;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 use std::collections::HashSet;
 
@@ -42,6 +45,7 @@ pub fn nostutter<I: SubjectId, S: SubjectId>(
 }
 
 #[doc = " Python entry point of [`nostutter`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "nostutter")]
 #[pyo3(signature = (id, state, censor, single=false))]
 pub(crate) fn nostutter_py(

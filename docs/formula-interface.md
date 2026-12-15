@@ -208,7 +208,7 @@ points are determined before subsetting.
 
 The Python `strata()` function returns a `StrataFactor`. Its `categories` give
 the level order as an immutable snapshot, and it takes part in the same factor
-protocol as pandas categoricals and factors received from R. Reusing it in
+protocol as pandas categoricals and `survival.r.Factor`. Reusing it in
 `Surv`, another `strata()` call or a model column therefore keeps its categories:
 numeric-looking labels stay categorical rather than becoming a continuous
 predictor. The literal label `"NA"`, including one produced by
@@ -234,19 +234,7 @@ row-aligned arguments such as `weights`, `offset` and `strata`.
 
 Python `subset` is zero-based and takes integer positions or a full-length
 Boolean mask; negative and floating-point positions are rejected. R's
-`subset = c(1L, 3L)` corresponds to Python's `subset=[0, 2]`. The R bridge
-evaluates `subset` in the data and formula environment and translates R's
-selection: positive, negative and fractional numeric selectors, repeated and
-reordered rows, recycled logical selectors and row names. Zero entries select
-nothing; missing indices and unmatched row names create missing rows that reach
-the missing-data action. Mixed positive and negative selectors and out-of-bounds
-positions raise R's indexing errors, and an empty selection raises the no-rows
-error. This applies to `coxph`, `survreg`, formula and direct-response `survfit`,
-`survdiff`, `rttright`, `survcondense`, formula `concordance`, `survConcordance`
-and direct-input `pyears`; the other wrappers use R's `model.frame` selection.
-Formula strings use the calling environment for subset expressions; R formula
-objects use their own environment, with data columns taking precedence. R formula
-evaluation without a data argument has not been checked for every function.
+`subset = c(1L, 3L)` corresponds to Python's `subset=[0, 2]`.
 
 The survival response is constructed before rows are selected or omitted, and the
 normalized response determines which rows are missing. With status codes
@@ -294,11 +282,8 @@ pandas `DataFrame` cannot hold such a column, so pass the data as a mapping.
 `Surv` and `Surv2` keep the censoring factor's first level in `clabel` and format
 it as `:label`; objects without `clabel` keep the `+` marker. A one-shot event
 input is consumed once, and the input values and categories are never modified.
-Plain numeric and logical arrays keep their dtype during validation. In the R
-bridge, native model frames use the same constructor: Date-valued times are
-rejected as in R, `difftime` inputs, named arguments and factor levels are kept,
-and constructor diagnostics are R warnings. `survcheck` reports problem rows by
-their original observation numbers.
+Plain numeric and logical arrays keep their dtype during validation.
+`survcheck` reports problem rows by their original observation numbers.
 
 Row operations are available from `survival.r` and the package root:
 `concat_surv`, `rep_surv`, `rev_surv`, `unique_surv`, `duplicated_surv`,
@@ -414,27 +399,6 @@ input columns independently, so a missing `age` leaves an observed `rx` intact i
 - **Time transforms.** Expanded `tt()` matrices use risk-set row labels and need
   their fitted time and risk-set context to be rebuilt for new data.
 - **Null models.** R null Cox models return `NULL` coefficients, as in R.
-
-### Evaluated R model frames
-
-The R bridge treats a supplied data frame with a non-null `terms` attribute as an
-evaluated model frame. Cox and AFT `model.matrix` then read its evaluated columns
-directly: `age + log(z)` reads `age` and `log(z)` rather than raw `z`, and ridge
-and spline terms use the supplied basis and its current width. As in stock
-survival, `model.frame` is bypassed for such inputs, so missing rows remain under
-every global action, supplied factor levels may differ from the fitted levels, and
-offsets or unused variables do not remove rows. Required column names follow the
-full or reduced formula; missing ones raise the stock mismatch error. A one-column
-numeric matrix gets its variable name alone, even with a column suffix, while
-wider matrices append the supplied names or one-based indices; assignments adapt
-to changed basis widths; with one stratum, the supplied column keeps its
-attributes, including custom contrasts. Logical
-factor coding, interactions, assignments, row labels, contrasts and R `NA`/`NaN`
-payloads are kept. The port's own `model.frame` output contains raw columns
-without R's evaluated-column schema and `terms` attribute. Custom global
-missing-data functions, tagged lists, ordered or nondefault fitted contrasts,
-time-transform and multi-state frames and matrix-valued interactions have not been
-checked against R for evaluated frames.
 
 ## Model-specific design rules
 

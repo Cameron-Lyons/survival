@@ -409,6 +409,7 @@ fn log_detail(fit: &CoxPHFit, riskmat: bool, x: &Array2<f64>) -> SurvivalResult<
 }
 
 #[doc = " `coxph.detail(fit, riskmat)` on a fitted model."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "coxph_detail")]
 #[pyo3(signature = (fit, riskmat = false))]
 pub(crate) fn coxph_detail_py(

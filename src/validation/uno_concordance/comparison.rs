@@ -22,6 +22,7 @@ pub struct ConcordanceComparisonResult {
     pub ci_upper: f64,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl ConcordanceComparisonResult {
     #[new]

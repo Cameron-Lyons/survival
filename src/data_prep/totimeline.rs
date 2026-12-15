@@ -1,4 +1,6 @@
-use super::id_value::{IdValue, SubjectId};
+#[cfg(feature = "python")]
+use super::id_value::IdValue;
+use super::id_value::SubjectId;
 use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::validation::{validate_finite, validate_length};
 use pyo3::prelude::*;
@@ -66,6 +68,7 @@ pub fn totimeline<I: SubjectId>(
 }
 
 #[doc = " Python entry point of [`totimeline`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "totimeline")]
 pub(crate) fn totimeline_py(
     id: Vec<IdValue>,

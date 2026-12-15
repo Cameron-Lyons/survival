@@ -3,12 +3,16 @@ mod quantiles;
 mod survmean;
 mod threshold;
 
+#[cfg(feature = "python")]
 pub(crate) use nnt::number_needed_to_treat_py;
 pub use nnt::{NNTResult, number_needed_to_treat};
 pub use quantiles::SurvfitCurveQuantiles;
+#[cfg(feature = "python")]
 pub(crate) use quantiles::quantile_survfit_curves_py;
 pub use survmean::{RmstComparisonResult, RmstGroupResult, SurvfitSummaryRow, rmst_comparison};
+#[cfg(feature = "python")]
 pub(crate) use survmean::{rmst_comparison_py, survmean_curves_py};
+#[cfg(feature = "python")]
 pub(crate) use threshold::rmst_optimal_threshold_py;
 pub use threshold::{ChangepointInfo, RMSTOptimalThresholdResult, rmst_optimal_threshold};
 

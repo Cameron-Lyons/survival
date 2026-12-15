@@ -18,6 +18,7 @@ pub struct Uspop2Data {
     pub dimnames: Vec<Vec<String>>,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl Uspop2Data {
     #[getter]
@@ -26,14 +27,12 @@ impl Uspop2Data {
     }
 
     #[doc = " An owned, mutable int32 NumPy snapshot with age, sex and year axes."]
-    #[cfg(feature = "python")]
     #[getter(counts)]
     fn counts_array<'py>(&self, py: Python<'py>) -> Bound<'py, numpy::PyArray3<i32>> {
         use numpy::IntoPyArray;
         self.counts.clone().into_pyarray(py)
     }
 
-    #[cfg(feature = "python")]
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<crate::internal::pickle::Reduced<'py>> {
         crate::internal::pickle::reduce(py, self)
     }
@@ -66,6 +65,7 @@ pub fn uspop2() -> Uspop2Data {
 }
 
 #[doc = " Load R's projected US population as an age-by-sex-by-year array and dimnames."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "load_uspop2")]
 pub(crate) fn load_uspop2_py() -> Uspop2Data {
     uspop2()

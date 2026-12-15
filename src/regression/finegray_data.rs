@@ -1,4 +1,5 @@
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
 use crate::internal::numpy_utils::{BoolVec, FloatVec};
 use crate::internal::validation::validate_finite;
 use pyo3::prelude::*;
@@ -259,6 +260,7 @@ fn validate_finegray_inputs(
 }
 
 #[doc = " Python entry point of [`finegray`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "finegray")]
 pub(crate) fn finegray_py(
     py: Python<'_>,

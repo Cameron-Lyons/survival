@@ -11,6 +11,7 @@ pub enum ViewRecommendation {
 
 #[pymethods]
 impl ViewRecommendation {
+    #[cfg(feature = "python")]
     #[new]
     fn new(name: &str) -> PyResult<Self> {
         match name.to_lowercase().as_str() {
@@ -144,6 +145,7 @@ impl LocalGlobalResult {
         )
     }
 
+    #[cfg(feature = "python")]
     fn get_feature_analysis(&self, feature_idx: usize) -> Option<FeatureViewAnalysis> {
         self.analyses
             .iter()
@@ -151,6 +153,7 @@ impl LocalGlobalResult {
             .cloned()
     }
 
+    #[cfg(feature = "python")]
     fn features_by_recommendation(&self, rec: ViewRecommendation) -> Vec<usize> {
         self.analyses
             .iter()

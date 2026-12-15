@@ -19,6 +19,7 @@ pub enum PriorType {
     Flat,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl PriorType {
     #[new]

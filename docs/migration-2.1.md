@@ -25,9 +25,10 @@ the package root for R's exported functions):
 | `from survival import r_api` | `from survival import r` |
 | `survival.r_api.coxph(...)` | `survival.r.coxph(...)` |
 
-The private helpers the R bridge used through `r_api` are attributes of
-`survival.pybridge`. `survivalr` 0.2.0 requires survival 2.1 or later and checks the
-Python package version when it first loads it.
+In 2.1 the private helpers the R bridge used through `r_api` moved to
+`survival.pybridge`, and `survivalr` 0.2.0 required survival 2.1 or later. The R
+bridge and `survival.pybridge` have since been removed; see the
+[changelog](../CHANGELOG.md).
 
 ### Native kernels move to `survival.kernels`
 
@@ -198,9 +199,12 @@ arrays and data frames are unaffected.
 - **`agexact` is removed.** `AgexactFit`, `AgexactOptions` and `agexact_fit` are
   gone; `CoxphFitResult::fit` with `TieMethod::Exact` fits the same model. The
   Python kernel `survival.regression.agexact` is removed too; use
-  `survival.r.agexact_fit`. The R bridge's `agexact.fit` calls it.
+  `survival.r.agexact_fit`.
 
 ## R bridge (survivalr)
+
+These notes applied to `survivalr` 0.2.0, which has since been removed together
+with the rest of the R bridge.
 
 - `cox_zph()` and `coxph_detail()` are removed; call R's `cox.zph()` and
   `coxph.detail()`.

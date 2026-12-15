@@ -86,6 +86,7 @@ pub struct SampleSizeResult {
     #[pyo3(get)]
     pub method: String,
 }
+#[cfg(feature = "python")]
 #[pymethods]
 impl SampleSizeResult {
     #[new]
@@ -281,6 +282,7 @@ pub struct AccrualResult {
     #[pyo3(get)]
     pub expected_events: f64,
 }
+#[cfg(feature = "python")]
 #[pymethods]
 impl AccrualResult {
     #[new]

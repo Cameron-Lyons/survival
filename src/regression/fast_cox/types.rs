@@ -10,6 +10,7 @@ pub enum ScreeningRule {
     EDPP,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl ScreeningRule {
     #[new]

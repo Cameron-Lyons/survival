@@ -100,6 +100,7 @@ pub fn number_needed_to_treat(
     })
 }
 
+#[cfg(feature = "python")]
 #[pyfunction(name = "number_needed_to_treat")]
 #[pyo3(signature = (time, status, group, time_horizon, conf_level=0.95))]
 pub(crate) fn number_needed_to_treat_py(

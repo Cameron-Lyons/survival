@@ -260,6 +260,7 @@ pub fn rmst_optimal_threshold(
     })
 }
 
+#[cfg(feature = "python")]
 #[pyfunction(name = "rmst_optimal_threshold")]
 #[pyo3(signature = (time, status, alpha=0.05, min_events_per_interval=5))]
 pub(crate) fn rmst_optimal_threshold_py(

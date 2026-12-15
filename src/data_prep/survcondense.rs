@@ -1,4 +1,6 @@
-use super::id_value::{IdValue, SubjectId};
+#[cfg(feature = "python")]
+use super::id_value::IdValue;
+use super::id_value::SubjectId;
 use crate::error::SurvivalResult;
 use crate::internal::validation::{validate_finite, validate_length};
 use pyo3::prelude::*;
@@ -74,6 +76,7 @@ pub fn survcondense<I: SubjectId>(
 }
 
 #[doc = " Python entry point of [`survcondense`]."]
+#[cfg(feature = "python")]
 #[pyfunction(name = "survcondense")]
 pub(crate) fn survcondense_py(
     id: Vec<IdValue>,

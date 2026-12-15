@@ -463,9 +463,9 @@ Model helpers include `model_formula`, `model_weights`, `df_residual`,
 confidence-interval, model-matrix/model-frame, and summary accessors for fitted
 Cox and `survreg` models.
 Grouped Cox predictions and Cox/AFT residuals preserve factor order and missing
-groups. Prediction errors combine in quadrature through a shared Rust kernel;
-the R interface retains group names. Grouped predictions sum before leaving Rust,
-and term output storage follows the group count. See
+groups. Prediction errors combine in quadrature through a shared Rust kernel.
+Grouped predictions sum before leaving Rust, and term output storage follows the
+group count. See
 [grouped predictions and residuals](docs/prediction.md#grouped-predictions-and-residuals)
 for omission rules and the native interfaces.
 `predict(pspline(x), newx)` evaluates a spline basis using the original

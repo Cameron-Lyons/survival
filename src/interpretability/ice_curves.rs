@@ -27,6 +27,7 @@ impl ICEResult {
         )
     }
 
+    #[cfg(feature = "python")]
     fn get_curve(&self, index: usize) -> PyResult<Vec<f64>> {
         self.ice_curves.get(index).cloned().ok_or_else(|| {
             PyErr::new::<pyo3::exceptions::PyIndexError, _>("curve index out of bounds")

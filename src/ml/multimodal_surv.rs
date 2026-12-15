@@ -1,4 +1,5 @@
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use rayon::prelude::*;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -94,10 +95,12 @@ impl MultimodalSurvConfig {
     }
 }
 
+#[cfg(any(test, feature = "python"))]
 fn relu(x: f64) -> f64 {
     x.max(0.0)
 }
 
+#[cfg(feature = "python")]
 fn forward_mlp(input: &[f64], weights: &[Vec<f64>], biases: &[f64]) -> Vec<f64> {
     weights
         .iter()
@@ -109,6 +112,7 @@ fn forward_mlp(input: &[f64], weights: &[Vec<f64>], biases: &[f64]) -> Vec<f64> 
         .collect()
 }
 
+#[cfg(feature = "python")]
 fn attention_fusion(embeddings: &[Vec<f64>], attention_weights: &[Vec<f64>]) -> Vec<f64> {
     let n_modalities = embeddings.len();
     if n_modalities == 0 {
@@ -138,6 +142,7 @@ fn attention_fusion(embeddings: &[Vec<f64>], attention_weights: &[Vec<f64>]) -> 
     fused
 }
 
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct MultimodalSurvModel {
@@ -161,6 +166,7 @@ pub struct MultimodalSurvModel {
 
 #[pymethods]
 impl MultimodalSurvModel {
+    #[cfg(feature = "python")]
     fn predict_survival(
         &self,
         clinical: Option<Vec<Vec<f64>>>,
@@ -238,6 +244,7 @@ impl MultimodalSurvModel {
         Ok(survival)
     }
 
+    #[cfg(feature = "python")]
     fn get_modality_embeddings(
         &self,
         clinical: Option<Vec<f64>>,
@@ -264,6 +271,7 @@ impl MultimodalSurvModel {
         Ok(embeddings)
     }
 
+    #[cfg(feature = "python")]
     fn get_attention_weights_for_sample(
         &self,
         clinical: Option<Vec<f64>>,
@@ -301,6 +309,7 @@ impl MultimodalSurvModel {
         Ok(attention)
     }
 
+    #[cfg(feature = "python")]
     fn get_time_bins(&self) -> Vec<f64> {
         self.time_bins.clone()
     }

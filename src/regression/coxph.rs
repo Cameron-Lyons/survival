@@ -13,6 +13,7 @@ pub use types::{
     CoxphOptions, PredictReference, SurvfitOptions,
 };
 
+#[cfg(feature = "python")]
 pub(crate) use bindings::newdata_from_python;
 #[cfg(test)]
 pub(crate) use fitting::linear_predictor_concordance;
