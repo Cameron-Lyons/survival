@@ -100,6 +100,11 @@ unique prefixes, then positions) and R's result types:
 - `pmin()` and `pmax()` with `na.rm`; `round(x, digits)` (halves to even),
   `signif()`, `floor()`, `ceiling()`, `trunc()`, `abs()`, `sign()`, `log(x, base)`,
   `log1p()`, `expm1()`, `log2()` and `log10()`, with R's `NaNs produced` warning.
+- `sin()`, `cos()`, `tan()`, their inverses `asin()`, `acos()`, `atan()` and
+  `atan2(y, x)`, and the hyperbolic `sinh()`, `cosh()`, `tanh()`, `asinh()`,
+  `acosh()` and `atanh()`, with the same warning. Angles are in radians. R's
+  constant `pi` is read as a column name, so write its value:
+  `sin(2 * 3.141592653589793 * month / 12)`.
 - `as.character()`, `as.integer()`, `as.logical()`, `is.na()`, `c()` of
   constants and `%in%` inside a call (`I(ph.ecog %in% c(2, 3))`). Outside calls
   `%in%` remains the nesting operator.

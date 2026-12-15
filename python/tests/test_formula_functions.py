@@ -271,6 +271,83 @@ def test_rounding_coercion_and_labels():
         _values("log2(x)", x=[-1.0])
 
 
+@pytest.mark.parametrize(
+    ("function", "x"),
+    [
+        *((name, [-2.0, 0.0, 0.7]) for name in ("sin", "cos", "tan", "atan")),
+        *((name, [-2.0, 0.0, 0.7]) for name in ("sinh", "cosh", "tanh", "asinh")),
+        *((name, [-0.5, 0.0, 0.25]) for name in ("asin", "acos", "atanh")),
+        ("acosh", [1.0, 1.5, 20.0]),
+    ],
+)
+def test_trigonometric_values(function, x):
+    expected = [getattr(math, function)(value) for value in x]
+    assert list(_values(f"{function}(x)", x=x)) == pytest.approx(expected, rel=1e-14)
+    result = _values(f"base::{function}(x)", x=[None, NAN])
+    assert expression._is_na_real(result[0])
+    assert math.isnan(result[1])
+    assert not expression._is_na_real(result[1])
+
+
+def test_trigonometric_domains():
+    for call, value in (
+        ("sin(x)", math.inf),
+        ("cos(x)", -math.inf),
+        ("tan(x)", math.inf),
+        ("asin(x)", 2.0),
+        ("acos(x)", -2.0),
+        ("acosh(x)", 0.5),
+        ("atanh(x)", 2.0),
+    ):
+        with pytest.warns(UserWarning, match="NaNs produced"):
+            result = _values(call, x=[value])
+        assert math.isnan(result[0])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert list(_values("atanh(x)", x=[1.0, -1.0])) == [math.inf, -math.inf]
+        assert list(_values("tanh(x)", x=[math.inf, -math.inf])) == [1.0, -1.0]
+    with pytest.raises(ValueError, match="non-numeric argument to mathematical function sin"):
+        _values("sin(y)", y=["a", "b"])
+
+
+def test_atan2_takes_y_then_x():
+    y, x = [1.0, 1.0, -1.0, 0.0], [1.0, -1.0, -1.0, -2.0]
+    expected = [math.atan2(a, b) for a, b in zip(y, x, strict=True)]
+    assert list(_values("atan2(y, x)", y=y, x=x)) == pytest.approx(expected, rel=1e-14)
+    assert list(_values("atan2(x = x, y = y)", y=y, x=x)) == pytest.approx(expected, rel=1e-14)
+    assert list(_values("atan2(y, 1)", y=[1.0, 0.0])) == pytest.approx([math.pi / 4, 0.0])
+    result = _values("atan2(y, x)", y=[None, NAN, NAN], x=[NAN, None, 1.0])
+    assert [expression._is_na_real(value) for value in result] == [True, True, False]
+    assert math.isnan(result[2])
+    with pytest.raises(ValueError, match='argument "x" is missing'):
+        _values("atan2(y)", y=y)
+    with pytest.raises(ValueError, match="non-numeric argument to mathematical function atan2"):
+        _values("atan2(y, x)", y=y, x=["a", "b", "c", "d"])
+
+
+def test_trigonometric_terms_fit_like_computed_columns(lung):
+    fit = r.coxph("Surv(time, status) ~ sin(2*age/10) + atan2(wt.loss,age)", lung)
+    assert list(fit.coefficient_names) == ["sin(2 * age/10)", "atan2(wt.loss, age)"]
+    columns = {
+        "s": [math.sin(2 * age / 10) for age in lung["age"]],
+        "a": [
+            None if loss is None or math.isnan(loss) else math.atan2(loss, age)
+            for loss, age in zip(lung["wt.loss"], lung["age"], strict=True)
+        ],
+    }
+    computed = r.coxph("Surv(time, status) ~ s + a", {**lung, **columns})
+    assert fit.n == computed.n == 214
+    assert list(r.coef(fit)) == pytest.approx(list(r.coef(computed)), rel=1e-9)
+    new = {"age": [50.0, 70.0], "wt.loss": [5.0, -3.0]}
+    new_columns = {
+        "s": [math.sin(2 * age / 10) for age in new["age"]],
+        "a": [math.atan2(*pair) for pair in zip(new["wt.loss"], new["age"], strict=True)],
+    }
+    assert r.predict(fit, newdata=new, type="lp") == pytest.approx(
+        r.predict(computed, newdata=new_columns, type="lp"), rel=1e-9
+    )
+
+
 def test_factor_levels_labels_and_interaction_order():
     result = _values('factor(y, levels = c("b", "a"))', y=["a", "b", "c", None])
     assert result.categories == ("b", "a")
