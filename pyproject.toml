@@ -47,7 +47,7 @@ plot = ["matplotlib>=3.11.2"]
 dev = [
   "pre-commit==4.7.0",
   "ruff==0.17.7",
-  "ty==1.1.0",
+  "ty==1.4.0",
 ]
 test = [
   "matplotlib>=3.11.2",
