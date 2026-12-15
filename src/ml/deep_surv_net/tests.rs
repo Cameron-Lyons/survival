@@ -13,27 +13,6 @@ mod tests {
     }
 
     #[test]
-    fn test_config_default() {
-        let config = DeepSurvConfig::new(
-            Some(vec![32, 16]),
-            Activation::ReLU,
-            0.1,
-            0.01,
-            64,
-            50,
-            0.001,
-            Some(42),
-            Some(10),
-            0.2,
-        )
-        .unwrap();
-        assert_eq!(config.hidden_layers, vec![32, 16]);
-        assert_eq!(config.n_epochs, 50);
-        assert_eq!(config.dropout_rate, 0.1);
-        assert_eq!(config.learning_rate, 0.01);
-    }
-
-    #[test]
     fn test_config_validation() {
         assert!(
             DeepSurvConfig::new(

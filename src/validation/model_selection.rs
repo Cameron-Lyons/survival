@@ -3,26 +3,16 @@ use rayon::prelude::*;
 
 use crate::internal::statistical::chi2_cdf;
 #[cfg(any(test, feature = "python"))]
-use crate::internal::statistical::two_sided_normal_quantile;
-use crate::internal::validation::validate_finite;
+use crate::internal::validation::validate_alpha_quantile;
+use crate::internal::validation::{validate_finite, value_error};
 
 type LikelihoodRatioTest = (String, String, f64, f64, f64);
-
-fn value_error(message: impl Into<String>) -> PyErr {
-    PyErr::new::<pyo3::exceptions::PyValueError, _>(message.into())
-}
 
 fn validate_finite_scalar(value: f64, field: &'static str) -> PyResult<()> {
     if !value.is_finite() {
         return Err(value_error(format!("{field} must be finite")));
     }
     Ok(())
-}
-
-#[cfg(any(test, feature = "python"))]
-fn validate_alpha_quantile(alpha: f64) -> PyResult<f64> {
-    two_sided_normal_quantile(alpha)
-        .ok_or_else(|| value_error("alpha must be finite and between 0 and 1"))
 }
 
 #[derive(Debug, Clone)]

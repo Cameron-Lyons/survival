@@ -93,10 +93,6 @@ impl LinkFunction {
     }
 }
 
-fn normal_pdf(x: f64) -> f64 {
-    (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
-}
-
 fn weibull_surv(t: f64, scale: f64, shape: f64) -> f64 {
     if t <= 0.0 {
         return 1.0;

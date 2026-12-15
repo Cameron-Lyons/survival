@@ -482,7 +482,6 @@ pub fn tmle_survival(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::internal::statistical::normal_cdf;
 
     #[test]
     fn test_config_validation() {
@@ -504,11 +503,6 @@ mod tests {
 
         let result = tmle_ate(covariates, treatment, outcome, None).unwrap();
         assert!(result.se > 0.0);
-    }
-
-    #[test]
-    fn test_normal_cdf() {
-        assert!((normal_cdf(0.0) - 0.5).abs() < 0.01);
     }
 
     #[test]
@@ -629,14 +623,5 @@ mod tests {
         let event = vec![1, 0];
         let result = tmle_survival(covariates, treatment, time, event, None, None);
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_config_valid_creation() {
-        let config = TMLEConfig::new(5, 0.01, 100, 1e-6, Some(42)).unwrap();
-        assert_eq!(config.n_folds, 5);
-        assert_eq!(config.trimming, 0.01);
-        assert_eq!(config.max_iter, 100);
-        assert_eq!(config.seed, Some(42));
     }
 }

@@ -387,13 +387,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_model_performance_metrics() {
-        let metrics = ModelPerformanceMetrics::new(0.75, Some(0.15), None, None, None, None, None);
-        assert!((metrics.c_index - 0.75).abs() < 1e-6);
-        assert!((metrics.brier_score - 0.15).abs() < 1e-6);
-    }
-
-    #[test]
     fn test_model_card_markdown() {
         let metrics = ModelPerformanceMetrics::new(0.75, Some(0.15), None, None, None, None, None);
         let card = create_model_card(

@@ -9,8 +9,8 @@ use rayon::prelude::*;
 
 use super::config_validation::{ensure_open_unit_interval, ensure_positive_usize};
 use super::utils::{
-    EarlyStopping, compute_duration_bins, gelu_cpu, layer_norm_cpu, linear_forward,
-    shuffled_epoch_indices, tensor_to_vec_f32, train_validation_split_indices,
+    EarlyStopping, compute_duration_bins, gelu, gelu_cpu, layer_norm, layer_norm_cpu,
+    linear_forward, shuffled_epoch_indices, tensor_to_vec_f32, train_validation_split_indices,
 };
 
 include!("common.rs");

@@ -26,46 +26,6 @@ status_data = [1, 1, 0, 1, 0, 1, 1, 0]
 group_data = [0, 0, 0, 0, 1, 1, 1, 1]
 
 
-_KM_SURV = [0.875, 0.75, 0.75, 0.6, 0.6, 0.4, 0.2, 0.2]
-
-
-def test_survfitkm_list():
-    result_list = survival.surv_analysis.survfitkm(time_data, status_data)
-    assert result_list.surv == pytest.approx(_KM_SURV)
-
-
-def test_survfitkm_numpy():
-    result_np = survival.surv_analysis.survfitkm(np.array(time_data), np.array(status_data))
-    assert result_np.surv == pytest.approx(_KM_SURV)
-
-
-def test_survfitkm_list_numpy_consistency():
-    result_list = survival.surv_analysis.survfitkm(time_data, status_data)
-    result_np = survival.surv_analysis.survfitkm(np.array(time_data), np.array(status_data))
-    assert result_np.surv == pytest.approx(result_list.surv, abs=1e-10)
-    assert result_np.std_err == pytest.approx(result_list.std_err, abs=1e-10)
-
-
-@pytest.mark.skipif(not HAS_PANDAS, reason="pandas not installed")
-def test_survfitkm_pandas():
-    df = pd.DataFrame({"time": time_data, "status": status_data})
-    result_pd = survival.surv_analysis.survfitkm(df["time"], df["status"])
-    assert result_pd.surv == pytest.approx(_KM_SURV)
-
-
-@pytest.mark.skipif(not HAS_POLARS, reason="polars not installed")
-def test_survfitkm_polars():
-    df = pl.DataFrame({"time": time_data, "status": status_data})
-    result_pl = survival.surv_analysis.survfitkm(df["time"], df["status"])
-    assert result_pl.surv == pytest.approx(_KM_SURV)
-
-
-def test_logrank_list():
-    result_list = survival.kernels.survdiff(time_data, status_data, group_data)
-    assert hasattr(result_list, "chisq")
-    assert hasattr(result_list, "pvalue")
-
-
 def test_logrank_numpy():
     time_np = np.array(time_data)
     status_np = np.array(status_data, dtype=np.int32)

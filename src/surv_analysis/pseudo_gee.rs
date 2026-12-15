@@ -1,4 +1,5 @@
 use crate::constants::{DIVISION_FLOOR, normal_ci_95};
+use crate::internal::matrix::invert_matrix;
 use crate::internal::statistical::normal_cdf;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -156,7 +157,7 @@ pub fn pseudo_gee_regression(
             }
         }
 
-        let xtx_inv = invert_matrix(&xtx);
+        let xtx_inv = invert_matrix(&xtx).unwrap_or_else(|| vec![vec![0.0; p]; p]);
         let delta: Vec<f64> = (0..p)
             .map(|j| xtx_inv[j].iter().zip(xty.iter()).map(|(a, b)| a * b).sum())
             .collect();
@@ -371,7 +372,7 @@ fn compute_sandwich_variance(
             }
         }
     }
-    let xtx_inv = invert_matrix(&xtx);
+    let xtx_inv = invert_matrix(&xtx).unwrap_or_else(|| vec![vec![0.0; p]; p]);
 
     let mut meat = vec![vec![0.0; p]; p];
     let max_cluster = *cluster_id.iter().max().unwrap_or(&0);
@@ -404,59 +405,6 @@ fn compute_sandwich_variance(
                     result[i][j] += xtx_inv[i][k] * meat[k][l] * xtx_inv[l][j];
                 }
             }
-        }
-    }
-
-    result
-}
-
-fn invert_matrix(m: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let n = m.len();
-    if n == 0 {
-        return vec![];
-    }
-
-    let mut aug = vec![vec![0.0; 2 * n]; n];
-    for i in 0..n {
-        for j in 0..n {
-            aug[i][j] = m[i][j];
-        }
-        aug[i][n + i] = 1.0;
-    }
-
-    for i in 0..n {
-        let mut max_row = i;
-        for k in (i + 1)..n {
-            if aug[k][i].abs() > aug[max_row][i].abs() {
-                max_row = k;
-            }
-        }
-        aug.swap(i, max_row);
-
-        let pivot = aug[i][i];
-        if pivot.abs() < DIVISION_FLOOR {
-            continue;
-        }
-
-        for val in aug[i].iter_mut() {
-            *val /= pivot;
-        }
-
-        let row_i = aug[i].clone();
-        for (k, row_k) in aug.iter_mut().enumerate() {
-            if k != i {
-                let factor = row_k[i];
-                for (val, &ri) in row_k.iter_mut().zip(row_i.iter()) {
-                    *val -= factor * ri;
-                }
-            }
-        }
-    }
-
-    let mut result = vec![vec![0.0; n]; n];
-    for i in 0..n {
-        for j in 0..n {
-            result[i][j] = aug[i][n + j];
         }
     }
 

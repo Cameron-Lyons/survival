@@ -4,11 +4,8 @@ use rayon::prelude::*;
 use crate::constants::same_time;
 use crate::internal::validation::{
     validate_binary_i32, validate_finite, validate_non_negative, validate_probability_slice,
+    value_error,
 };
-
-fn value_error(message: impl Into<String>) -> PyErr {
-    PyErr::new::<pyo3::exceptions::PyValueError, _>(message.into())
-}
 
 fn validate_threshold_value(value: f64, field: &'static str, index: usize) -> PyResult<()> {
     if !value.is_finite() || value <= 0.0 || value >= 1.0 {

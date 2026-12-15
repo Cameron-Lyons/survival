@@ -1,7 +1,8 @@
 use crate::constants::{clamped_normal_ci_95, same_time};
 use crate::internal::statistical::chi2_sf;
 use crate::internal::validation::{
-    validate_binary_i32, validate_finite, validate_non_negative, validate_probability_slice,
+    validate_binary_i32, validate_finite, validate_non_negative, validate_nondecreasing,
+    validate_probability_slice,
 };
 use crate::simd_ops::{dot_product_simd, mean_simd, subtract_scalar_simd, sum_of_squares_simd};
 use pyo3::exceptions::PyValueError;
@@ -29,17 +30,7 @@ fn validate_time_point(time_point: f64) -> PyResult<()> {
 fn validate_prediction_times(prediction_times: &[f64]) -> PyResult<()> {
     validate_finite(prediction_times, "prediction_times")?;
     validate_non_negative(prediction_times, "prediction_times")?;
-    for (index, pair) in prediction_times.windows(2).enumerate() {
-        if pair[1] < pair[0] {
-            return Err(PyValueError::new_err(format!(
-                "prediction_times must be sorted in nondecreasing order; index {} has {} before {}",
-                index + 1,
-                pair[1],
-                pair[0]
-            )));
-        }
-    }
-    Ok(())
+    validate_nondecreasing(prediction_times, "prediction_times")
 }
 
 fn validate_bandwidth(bandwidth: Option<f64>) -> PyResult<()> {

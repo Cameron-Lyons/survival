@@ -1,11 +1,9 @@
 use pyo3::prelude::*;
 
 use crate::constants::exp_ci_bounds_95;
-use crate::internal::validation::{validate_binary_i32, validate_finite, validate_non_negative};
-
-fn value_error(message: impl Into<String>) -> PyErr {
-    PyErr::new::<pyo3::exceptions::PyValueError, _>(message.into())
-}
+use crate::internal::validation::{
+    validate_binary_i32, validate_finite, validate_non_negative, value_error,
+};
 
 fn validate_expected_hazard(values: &[f64]) -> PyResult<()> {
     validate_finite(values, "expected_hazard")?;

@@ -617,6 +617,44 @@ pub(crate) fn invert_flat_square_matrix_with_fallback(a: &[f64], n: usize) -> Ve
     }
 }
 
+pub(crate) fn solve_linear_system(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
+    let n = b.len();
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    if a.len() != n {
+        return None;
+    }
+    let matrix = matrix_from_rows_with_columns(a, n, "a").ok()?;
+    LuDecomposition::decompose(&matrix).ok()?.solve(b).ok()
+}
+
+pub(crate) fn solve_flat_linear_system(a: &[f64], b: &[f64], n: usize) -> Vec<f64> {
+    if n == 0 {
+        return Vec::new();
+    }
+    Array2::from_shape_vec((n, n), a.to_vec())
+        .ok()
+        .and_then(|matrix| LuDecomposition::decompose(&matrix).ok())
+        .and_then(|lu| lu.solve(b).ok())
+        .unwrap_or_else(|| vec![0.0; n])
+}
+
+pub(crate) fn matrix_multiply(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let n = a.len();
+    let mut result = vec![vec![0.0; n]; n];
+
+    for i in 0..n {
+        for j in 0..n {
+            for k in 0..n {
+                result[i][j] += a[i][k] * b[k][j];
+            }
+        }
+    }
+
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1073,5 +1111,14 @@ mod tests {
         assert!(matches!(matrix, Cow::Owned(_)));
         assert_eq!(means, vec![2.0, 3.0]);
         assert_eq!(scales, vec![1.0, 1.0]);
+    }
+
+    #[test]
+    fn solve_linear_system_pivots_without_singular_matrix() {
+        let solution = solve_linear_system(&[vec![0.0, 2.0], vec![1.0, 1.0]], &[4.0, 3.0]).unwrap();
+
+        assert!((solution[0] - 1.0).abs() < 1e-12);
+        assert!((solution[1] - 2.0).abs() < 1e-12);
+        assert!(solve_linear_system(&[vec![0.0, 0.0], vec![0.0, 1.0]], &[1.0, 2.0]).is_none());
     }
 }

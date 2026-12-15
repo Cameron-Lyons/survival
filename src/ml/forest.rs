@@ -8,7 +8,6 @@ use super::input_validation::{
     validate_prediction_input, validate_training_shape, validate_training_values,
 };
 
-type NelsonAalenCurve = (Vec<f64>, Vec<f64>);
 type SplitCandidate = (usize, f64, Vec<usize>, Vec<usize>);
 type TreeWithOob = (TreeNode, Vec<usize>);
 type OobPrediction = (usize, Vec<f64>);
@@ -216,28 +215,24 @@ struct TreeNode {
     left: Option<Box<TreeNode>>,
     right: Option<Box<TreeNode>>,
     chf: Vec<f64>,
-    _unique_times: Vec<f64>,
-    _n_samples: usize,
 }
 
 impl TreeNode {
     fn new_leaf(times: &[f64], status: &[i32], all_times: &[f64]) -> Self {
-        let (unique_times, chf) = compute_nelson_aalen(times, status, all_times);
+        let chf = compute_nelson_aalen(times, status, all_times);
         TreeNode {
             split_var: None,
             split_value: None,
             left: None,
             right: None,
             chf,
-            _unique_times: unique_times,
-            _n_samples: times.len(),
         }
     }
 }
 
-fn compute_nelson_aalen(times: &[f64], status: &[i32], all_times: &[f64]) -> NelsonAalenCurve {
+fn compute_nelson_aalen(times: &[f64], status: &[i32], all_times: &[f64]) -> Vec<f64> {
     if times.is_empty() {
-        return (all_times.to_vec(), vec![0.0; all_times.len()]);
+        return vec![0.0; all_times.len()];
     }
 
     let mut events: std::collections::HashMap<i64, (f64, f64)> = std::collections::HashMap::new();
@@ -278,7 +273,7 @@ fn compute_nelson_aalen(times: &[f64], status: &[i32], all_times: &[f64]) -> Nel
         chf.push(cum_haz);
     }
 
-    (all_times.to_vec(), chf)
+    chf
 }
 
 fn log_rank_split_score(
@@ -442,7 +437,7 @@ fn build_tree(
             let left_child = build_tree(data, &left_idx, all_times, config, depth + 1, rng);
             let right_child = build_tree(data, &right_idx, all_times, config, depth + 1, rng);
 
-            let (unique_times, chf) = compute_nelson_aalen(&node_times, &node_status, all_times);
+            let chf = compute_nelson_aalen(&node_times, &node_status, all_times);
 
             TreeNode {
                 split_var: Some(split_var),
@@ -450,8 +445,6 @@ fn build_tree(
                 left: Some(Box::new(left_child)),
                 right: Some(Box::new(right_child)),
                 chf,
-                _unique_times: unique_times,
-                _n_samples: indices.len(),
             }
         }
         None => TreeNode::new_leaf(&node_times, &node_status, all_times),
@@ -525,7 +518,6 @@ fn fit_survival_forest_inner(
         oob_error,
         variable_importance,
         n_vars: data.n_vars,
-        _oob_indices: oob_indices,
     }
 }
 
@@ -539,7 +531,6 @@ pub struct SurvivalForest {
     #[pyo3(get)]
     pub variable_importance: Vec<f64>,
     n_vars: usize,
-    _oob_indices: Vec<Vec<usize>>,
 }
 
 impl SurvivalForest {
@@ -837,24 +828,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_config_default() {
-        let config = SurvivalForestConfig {
-            n_trees: 100,
-            min_node_size: 10,
-            ..SurvivalForestConfig::default()
-        };
-        assert_eq!(config.n_trees, 100);
-        assert_eq!(config.min_node_size, 10);
-    }
-
-    #[test]
     fn test_nelson_aalen() {
         let times = vec![1.0, 2.0, 3.0, 4.0];
         let status = vec![1, 1, 0, 1];
         let all_times = vec![1.0, 2.0, 3.0, 4.0];
 
-        let (ut, chf) = compute_nelson_aalen(&times, &status, &all_times);
-        assert_eq!(ut.len(), chf.len());
+        let chf = compute_nelson_aalen(&times, &status, &all_times);
+        assert_eq!(all_times.len(), chf.len());
         assert!(chf.iter().all(|&h| h >= 0.0));
     }
 

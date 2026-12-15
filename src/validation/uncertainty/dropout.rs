@@ -71,21 +71,6 @@ impl UncertaintyResult {
     }
 }
 
-fn _apply_dropout(values: &[f64], dropout_rate: f64, rng: &mut crate::internal::rng::Rng) -> Vec<f64> {
-    debug_assert!(dropout_rate.is_finite() && (0.0..1.0).contains(&dropout_rate));
-    let scale = 1.0 / (1.0 - dropout_rate);
-    values
-        .iter()
-        .map(|&v| {
-            if rng.f64() < dropout_rate {
-                0.0
-            } else {
-                v * scale
-            }
-        })
-        .collect()
-}
-
 fn validate_probability_prediction_cube(
     predictions: &[Vec<Vec<f64>>],
 ) -> PyResult<(usize, usize, usize)> {

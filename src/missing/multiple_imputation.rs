@@ -2,6 +2,8 @@ use pyo3::prelude::*;
 use rayon::prelude::*;
 
 use crate::constants::normal_ci_bounds_95;
+use crate::internal::matrix::solve_flat_linear_system;
+use crate::internal::statistical::sample_normal;
 
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
@@ -305,7 +307,7 @@ fn impute_regression(
         xtx[j * p + j] += 0.001;
     }
 
-    let beta = solve_linear_system(&xtx, &xty, p);
+    let beta = solve_flat_linear_system(&xtx, &xty, p);
 
     let mut residual_var = 0.0;
     for (i, row) in x_obs.iter().enumerate() {
@@ -325,7 +327,7 @@ fn impute_regression(
         }
 
         let pred: f64 = row.iter().zip(beta.iter()).map(|(x, b)| x * b).sum();
-        let noise = standard_normal(rng) * residual_sd;
+        let noise = sample_normal(rng) * residual_sd;
         x[i * n_vars + var_j] = pred + noise;
     }
 }
@@ -555,55 +557,6 @@ fn rubin_rules(results: &[Vec<f64>], n_vars: usize) -> MultipleImputationResult 
         relative_efficiency: rel_eff,
         n_imputations: m,
     }
-}
-
-fn solve_linear_system(a: &[f64], b: &[f64], n: usize) -> Vec<f64> {
-    let mut aug = vec![0.0; n * (n + 1)];
-    for i in 0..n {
-        for j in 0..n {
-            aug[i * (n + 1) + j] = a[i * n + j];
-        }
-        aug[i * (n + 1) + n] = b[i];
-    }
-
-    for i in 0..n {
-        let mut max_row = i;
-        for k in (i + 1)..n {
-            if aug[k * (n + 1) + i].abs() > aug[max_row * (n + 1) + i].abs() {
-                max_row = k;
-            }
-        }
-
-        for j in 0..(n + 1) {
-            aug.swap(i * (n + 1) + j, max_row * (n + 1) + j);
-        }
-
-        let pivot = aug[i * (n + 1) + i];
-        if pivot.abs() < 1e-10 {
-            continue;
-        }
-
-        for j in i..(n + 1) {
-            aug[i * (n + 1) + j] /= pivot;
-        }
-
-        for k in 0..n {
-            if k != i {
-                let factor = aug[k * (n + 1) + i];
-                for j in i..(n + 1) {
-                    aug[k * (n + 1) + j] -= factor * aug[i * (n + 1) + j];
-                }
-            }
-        }
-    }
-
-    (0..n).map(|i| aug[i * (n + 1) + n]).collect()
-}
-
-fn standard_normal(rng: &mut crate::internal::rng::Rng) -> f64 {
-    let u1: f64 = rng.f64().max(1e-10);
-    let u2: f64 = rng.f64();
-    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
 }
 
 #[pyfunction]

@@ -84,25 +84,6 @@ impl SurvivalTransformerConfig {
     }
 }
 
-#[cfg(test)]
-fn _positional_encoding(seq_len: usize, d_model: usize) -> Vec<Vec<f64>> {
-    (0..seq_len)
-        .map(|pos| {
-            (0..d_model)
-                .map(|i| {
-                    let angle =
-                        pos as f64 / (10000.0_f64).powf((2 * (i / 2)) as f64 / d_model as f64);
-                    if i.is_multiple_of(2) {
-                        angle.sin()
-                    } else {
-                        angle.cos()
-                    }
-                })
-                .collect()
-        })
-        .collect()
-}
-
 #[cfg(feature = "python")]
 fn softmax_attention(query: &[f64], keys: &[Vec<f64>], values: &[Vec<f64>]) -> Vec<f64> {
     let d_k = query.len() as f64;
@@ -399,12 +380,5 @@ mod tests {
         let normed = layer_norm(&x, 1e-6);
         let mean: f64 = normed.iter().sum::<f64>() / normed.len() as f64;
         assert!(mean.abs() < 1e-6);
-    }
-
-    #[test]
-    fn test_positional_encoding() {
-        let pe = _positional_encoding(10, 8);
-        assert_eq!(pe.len(), 10);
-        assert_eq!(pe[0].len(), 8);
     }
 }

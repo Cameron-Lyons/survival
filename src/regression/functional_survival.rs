@@ -151,20 +151,6 @@ impl FunctionalSurvivalResult {
     }
 }
 
-#[cfg(test)]
-fn fourier_basis(t: f64, n_basis: usize, period: f64) -> Vec<f64> {
-    let mut basis = vec![1.0];
-    let omega = 2.0 * std::f64::consts::PI / period;
-
-    for k in 1..=n_basis / 2 {
-        basis.push((k as f64 * omega * t).sin());
-        basis.push((k as f64 * omega * t).cos());
-    }
-
-    basis.truncate(n_basis);
-    basis
-}
-
 fn functional_pca(curves: &[Vec<f64>], n_components: usize) -> FunctionalPCAResult {
     let n_curves = curves.len();
     if n_curves == 0 || curves[0].is_empty() {
@@ -489,13 +475,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_functional_survival_config() {
-        let config = FunctionalSurvivalConfig::new(BasisType::BSpline, 10, 5, 0.01, 100, 1e-6);
-        assert_eq!(config.n_basis, 10);
-        assert_eq!(config.n_pca_components, 5);
-    }
-
-    #[test]
     fn test_functional_pca() {
         let curves = vec![
             vec![1.0, 2.0, 3.0, 4.0, 5.0],
@@ -530,11 +509,5 @@ mod tests {
 
         assert!(!result.coefficients.is_empty());
         assert!(result.log_likelihood.is_finite());
-    }
-
-    #[test]
-    fn test_fourier_basis() {
-        let basis = fourier_basis(0.5, 5, 1.0);
-        assert_eq!(basis.len(), 5);
     }
 }

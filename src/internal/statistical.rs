@@ -1,5 +1,5 @@
 use crate::constants::{DEFAULT_CONCORDANCE, LCG64_INCREMENT, LCG64_MULTIPLIER, TIME_EPSILON};
-use crate::internal::dist::{lgammafn, pchisq, pgamma, pnorm, pt, qnorm};
+use crate::internal::dist::{dnorm, lgammafn, pchisq, pgamma, pnorm, pt, qnorm};
 use crate::internal::step::step_at;
 
 #[inline]
@@ -13,6 +13,11 @@ pub(crate) fn sample_normal(rng: &mut crate::internal::rng::Rng) -> f64 {
 #[inline]
 pub(crate) fn probit(p: f64) -> f64 {
     normal_inverse_cdf(p)
+}
+
+#[inline]
+pub(crate) fn normal_pdf(x: f64) -> f64 {
+    dnorm(x, false)
 }
 
 #[inline]
@@ -196,6 +201,17 @@ pub(crate) fn lower_incomplete_gamma(a: f64, x: f64) -> f64 {
         return 0.0;
     }
     pgamma(x, a, 1.0, true, false)
+}
+
+#[inline]
+pub(crate) fn soft_threshold(x: f64, lambda: f64) -> f64 {
+    if x > lambda {
+        x - lambda
+    } else if x < -lambda {
+        x + lambda
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@ use pyo3::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 use crate::constants::TIME_EPSILON;
-use crate::internal::statistical::{normal_cdf, normal_sf};
+use crate::internal::statistical::{ln_gamma, normal_cdf, normal_sf};
 use crate::internal::validation::{validate_finite, validate_no_nan, validate_non_negative};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -299,27 +299,8 @@ fn gamma_pdf(t: f64, shape: f64, rate: f64) -> f64 {
     if t <= 0.0 || shape <= 0.0 || rate <= 0.0 {
         return 0.0;
     }
-    let ln_gamma = ln_gamma_fn(shape);
-    (shape * rate.ln() + (shape - 1.0) * t.ln() - rate * t - ln_gamma).exp()
-}
-
-fn ln_gamma_fn(x: f64) -> f64 {
-    let coeffs = [
-        76.18009172947146,
-        -86.50532032941677,
-        24.01409824083091,
-        -1.231739572450155,
-        0.1208650973866179e-2,
-        -0.5395239384953e-5,
-    ];
-
-    let tmp = x + 5.5;
-    let tmp = tmp - (x + 0.5) * tmp.ln();
-    let mut ser = 1.000000000190015;
-    for (i, &coeff) in coeffs.iter().enumerate() {
-        ser += coeff / (x + 1.0 + i as f64);
-    }
-    -tmp + (2.5066282746310005 * ser / x).ln()
+    let log_gamma = ln_gamma(shape);
+    (shape * rate.ln() + (shape - 1.0) * t.ln() - rate * t - log_gamma).exp()
 }
 
 fn fit_weibull_mle(times: &[f64]) -> (f64, f64) {
@@ -524,10 +505,10 @@ pub fn fit_semi_markov(
                         }
                     }
                     n_params += 2;
-                    let mean = scale * ln_gamma_fn(1.0 + 1.0 / shape).exp();
+                    let mean = scale * ln_gamma(1.0 + 1.0 / shape).exp();
                     let var = scale.powi(2)
-                        * (ln_gamma_fn(1.0 + 2.0 / shape).exp()
-                            - ln_gamma_fn(1.0 + 1.0 / shape).exp().powi(2));
+                        * (ln_gamma(1.0 + 2.0 / shape).exp()
+                            - ln_gamma(1.0 + 1.0 / shape).exp().powi(2));
                     let median = scale * 2.0_f64.ln().powf(1.0 / shape);
                     (shape, scale, 0.0, mean, var, median)
                 }
@@ -568,10 +549,10 @@ pub fn fit_semi_markov(
                         }
                     }
                     n_params += 3;
-                    let mean = scale * ln_gamma_fn(1.0 + 1.0 / shape).exp();
+                    let mean = scale * ln_gamma(1.0 + 1.0 / shape).exp();
                     let var = scale.powi(2)
-                        * (ln_gamma_fn(1.0 + 2.0 / shape).exp()
-                            - ln_gamma_fn(1.0 + 1.0 / shape).exp().powi(2));
+                        * (ln_gamma(1.0 + 2.0 / shape).exp()
+                            - ln_gamma(1.0 + 1.0 / shape).exp().powi(2));
                     let median = scale * 2.0_f64.ln().powf(1.0 / shape);
                     (shape, scale, 0.0, mean, var, median)
                 }

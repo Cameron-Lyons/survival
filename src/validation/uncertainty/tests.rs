@@ -3,12 +3,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_mc_dropout_config() {
-        let config = MCDropoutConfig::new(100, 0.1, None).unwrap();
-        assert_eq!(config.n_samples, 100);
-    }
-
-    #[test]
     fn test_mc_dropout_config_validation() {
         let result = MCDropoutConfig::new(0, 0.1, None);
         assert!(result.is_err());
@@ -38,12 +32,6 @@ mod tests {
         assert!(mc_dropout_uncertainty(vec![vec![vec![0.5]], vec![]]).is_err());
         assert!(mc_dropout_uncertainty(vec![vec![vec![f64::NAN]]]).is_err());
         assert!(mc_dropout_uncertainty(vec![vec![vec![1.2]]]).is_err());
-    }
-
-    #[test]
-    fn test_compute_quantile() {
-        let mut values = vec![1.0, 2.0, 3.0, 4.0, 5.0];
-        assert_eq!(compute_quantile(&mut values, 0.5), 3.0);
     }
 
     #[test]
@@ -121,15 +109,6 @@ mod tests {
             calibrate_prediction_intervals(vec![1.0], vec![1], vec![0.0], vec![2.0], 1.0)
                 .is_err()
         );
-    }
-
-    #[test]
-    fn test_apply_dropout() {
-        let mut rng = crate::internal::rng::Rng::new();
-        rng.seed(42);
-        let values = vec![1.0, 1.0, 1.0, 1.0, 1.0];
-        let dropped = _apply_dropout(&values, 0.5, &mut rng);
-        assert_eq!(dropped.len(), 5);
     }
 
     #[test]

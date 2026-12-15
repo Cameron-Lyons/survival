@@ -521,10 +521,4 @@ mod tests {
         assert_eq!(relu(-1.0), 0.0);
         assert_eq!(relu(1.0), 1.0);
     }
-
-    #[test]
-    fn test_fusion_strategy() {
-        let s = FusionStrategy::Attention;
-        assert_eq!(s, FusionStrategy::Attention);
-    }
 }

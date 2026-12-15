@@ -3,32 +3,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_config_default() {
-        let config = DeepHitConfig::new(
-            Some(vec![64, 32]),
-            Some(vec![16]),
-            10,
-            2,
-            0.1,
-            0.2,
-            0.1,
-            0.001,
-            64,
-            100,
-            0.0001,
-            Some(42),
-            Some(5),
-            0.1,
-            true,
-        )
-        .unwrap();
-        assert_eq!(config.shared_layers, vec![64, 32]);
-        assert_eq!(config.cause_specific_layers, vec![16]);
-        assert_eq!(config.num_risks, 2);
-        assert_eq!(config.num_durations, 10);
-    }
-
-    #[test]
     fn test_config_validation() {
         assert!(
             DeepHitConfig::new(

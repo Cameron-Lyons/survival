@@ -443,14 +443,4 @@ impl TracerNetwork {
 
         outputs
     }
-
-    fn _forward_inference(
-        &self,
-        x: Tensor<3>,
-        mask: Tensor<3>,
-        time_delta: Tensor<3>,
-        seq_lengths: &[usize],
-    ) -> Vec<Tensor<2>> {
-        self.forward(x, mask, time_delta, seq_lengths, false)
-    }
 }

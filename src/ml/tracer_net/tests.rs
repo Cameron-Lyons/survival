@@ -3,31 +3,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_config_default() {
-        let config = TracerConfig::new(
-            32,
-            2,
-            4,
-            10,
-            1,
-            64,
-            0.1,
-            0.0001,
-            0.00001,
-            64,
-            100,
-            Some(5),
-            0.1,
-            1e-12,
-            Some(42),
-        )
-        .unwrap();
-        assert_eq!(config.embedding_dim, 32);
-        assert_eq!(config.num_factorized_layers, 2);
-        assert_eq!(config.num_attention_heads, 4);
-    }
-
-    #[test]
     fn test_config_validation() {
         assert!(
             TracerConfig::new(

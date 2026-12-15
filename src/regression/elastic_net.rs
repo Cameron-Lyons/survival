@@ -4,6 +4,7 @@ use crate::internal::cox_risk::{
 use crate::internal::matrix::{
     standardize_or_borrow_row_major_matrix, standardize_row_major_matrix,
 };
+use crate::internal::statistical::soft_threshold;
 use crate::internal::typed_inputs::{CovariateMatrix, CoxRegressionInput, SurvivalData, Weights};
 use pyo3::prelude::*;
 use rayon::prelude::*;
@@ -234,16 +235,6 @@ impl ElasticNetCVConfig {
             n_lambda,
             n_folds,
         })
-    }
-}
-
-fn soft_threshold(x: f64, lambda: f64) -> f64 {
-    if x > lambda {
-        x - lambda
-    } else if x < -lambda {
-        x + lambda
-    } else {
-        0.0
     }
 }
 

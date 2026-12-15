@@ -315,11 +315,53 @@ pub(crate) fn validate_positive_finite_slice(values: &[f64], name: &str) -> Resu
     Ok(())
 }
 
+pub(crate) fn value_error(message: impl Into<String>) -> PyErr {
+    PyValueError::new_err(message.into())
+}
+
 pub(crate) fn validate_confidence_level(confidence_level: f64) -> Result<(), PyErr> {
     if !confidence_level.is_finite() || confidence_level <= 0.0 || confidence_level >= 1.0 {
-        return Err(PyValueError::new_err(
+        return Err(value_error(
             "confidence_level must be a finite value between 0 and 1",
         ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_risk_survival_inputs(
+    risk_scores: &[f64],
+    time: &[f64],
+    event: &[i32],
+) -> Result<(), PyErr> {
+    if risk_scores.is_empty() || time.len() != risk_scores.len() || event.len() != risk_scores.len()
+    {
+        return Err(value_error(
+            "risk_scores, time, and event must have the same non-zero length",
+        ));
+    }
+    validate_finite(risk_scores, "risk_scores")?;
+    validate_finite(time, "time")?;
+    validate_non_negative(time, "time")?;
+    validate_binary_i32(event, "event")?;
+    Ok(())
+}
+
+#[cfg(any(test, feature = "python"))]
+pub(crate) fn validate_alpha_quantile(alpha: f64) -> Result<f64, PyErr> {
+    crate::internal::statistical::two_sided_normal_quantile(alpha)
+        .ok_or_else(|| value_error("alpha must be finite and between 0 and 1"))
+}
+
+pub(crate) fn validate_nondecreasing(values: &[f64], name: &str) -> Result<(), PyErr> {
+    for (index, pair) in values.windows(2).enumerate() {
+        if pair[1] < pair[0] {
+            return Err(value_error(format!(
+                "{name} must be sorted in nondecreasing order; index {} has {} before {}",
+                index + 1,
+                pair[1],
+                pair[0]
+            )));
+        }
     }
     Ok(())
 }

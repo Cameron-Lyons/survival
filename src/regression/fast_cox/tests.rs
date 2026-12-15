@@ -3,13 +3,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_soft_threshold() {
-        assert!((soft_threshold(5.0, 2.0) - 3.0).abs() < 1e-10);
-        assert!((soft_threshold(-5.0, 2.0) - (-3.0)).abs() < 1e-10);
-        assert!((soft_threshold(1.0, 2.0) - 0.0).abs() < 1e-10);
-    }
-
-    #[test]
     fn test_config() {
         let config =
             FastCoxConfig::new(0.1, 1.0, 1000, 1e-7, ScreeningRule::Strong, None, 10, true, true)

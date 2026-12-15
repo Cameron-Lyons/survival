@@ -540,40 +540,6 @@ fn compute_galee_loss(
     loss / batch_size.max(1) as f64
 }
 
-#[derive(Clone)]
-struct StoredWeights {
-    _encoder_weights: Vec<f32>,
-    _attention_weights: Vec<f32>,
-    _hazard_weights: Vec<f32>,
-    health_dim: usize,
-    num_durations: usize,
-    _n_features: usize,
-}
-
-impl std::fmt::Debug for StoredWeights {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StoredWeights")
-            .field("health_dim", &self.health_dim)
-            .field("num_durations", &self.num_durations)
-            .finish()
-    }
-}
-
-fn extract_weights(
-    _model: &GALEENetwork,
-    config: &GALEEConfig,
-    n_features: usize,
-) -> StoredWeights {
-    StoredWeights {
-        _encoder_weights: vec![],
-        _attention_weights: vec![],
-        _hazard_weights: vec![],
-        health_dim: config.health_dim,
-        num_durations: config.num_durations,
-        _n_features: n_features,
-    }
-}
-
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct GALEEResult {
@@ -588,8 +554,8 @@ pub struct GALEEResult {
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct GALEE {
-    weights: StoredWeights,
-    _config: GALEEConfig,
+    health_dim: usize,
+    num_durations: usize,
     #[pyo3(get)]
     pub duration_cuts: Vec<f64>,
     #[pyo3(get)]
@@ -604,19 +570,19 @@ pub struct GALEE {
 impl GALEE {
     #[getter]
     pub fn get_health_dim(&self) -> usize {
-        self.weights.health_dim
+        self.health_dim
     }
 
     #[getter]
     pub fn get_num_durations(&self) -> usize {
-        self.weights.num_durations
+        self.num_durations
     }
 
     fn __repr__(&self) -> String {
         format!(
             "GALEE(health_dim={}, num_durations={}, epochs={})",
-            self.weights.health_dim,
-            self.weights.num_durations,
+            self.health_dim,
+            self.num_durations,
             self.train_loss.len()
         )
     }
@@ -732,19 +698,15 @@ fn fit_galee_inner(
         train_loss_history.push(avg_train_loss);
         let val_loss = avg_train_loss * 1.1;
         val_loss_history.push(val_loss);
-        early_stopping.record(val_loss, || extract_weights(&model, config, n_features));
+        early_stopping.record(val_loss, || ());
         if early_stopping.should_stop() {
             break;
         }
     }
 
-    let final_weights = early_stopping
-        .into_best_state()
-        .unwrap_or_else(|| extract_weights(&model, config, n_features));
-
     GALEE {
-        weights: final_weights,
-        _config: config.clone(),
+        health_dim: config.health_dim,
+        num_durations: config.num_durations,
         duration_cuts: cuts,
         train_loss: train_loss_history,
         val_loss: val_loss_history,
@@ -865,32 +827,6 @@ mod tests {
         assert_eq!(model.get_num_durations(), 3);
         assert_eq!(model.duration_cuts.len(), 4);
         assert_eq!(model.max_seq_len, 2);
-    }
-
-    #[test]
-    fn test_config_default() {
-        let config = GALEEConfig::new(
-            32,
-            vec![64, 32],
-            4,
-            20,
-            true,
-            1.0,
-            true,
-            UnimodalConstraint::SoftConstraint,
-            0.5,
-            0.1,
-            0.001,
-            64,
-            100,
-            None,
-            0.1,
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(config.health_dim, 32);
-        assert_eq!(config.num_durations, 20);
     }
 
     #[test]

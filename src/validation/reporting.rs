@@ -6,7 +6,7 @@ use crate::constants::{
 use crate::internal::statistical::{lower_incomplete_gamma, normal_sf};
 use crate::internal::validation::{
     validate_binary_i32, validate_confidence_level, validate_finite, validate_non_negative,
-    validate_positive_finite_slice, validate_probability_slice,
+    validate_positive_finite_slice, validate_probability_slice, value_error,
 };
 
 const MEDIAN_CI_LOWER_FACTOR: f64 = 0.8;
@@ -19,10 +19,6 @@ struct SurvivalTimeSummary {
     at_risk: usize,
     n_events: usize,
     n_censored: usize,
-}
-
-fn value_error(message: impl Into<String>) -> PyErr {
-    PyErr::new::<pyo3::exceptions::PyValueError, _>(message.into())
 }
 
 fn validate_survival_plot_inputs(time: &[f64], event: &[i32]) -> PyResult<()> {

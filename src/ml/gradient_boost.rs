@@ -7,6 +7,7 @@ use super::config_validation::{
 use super::input_validation::{
     validate_prediction_input, validate_training_shape, validate_training_values,
 };
+use super::utils::compute_baseline_hazard;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[pyclass(module = "survival._survival", from_py_object)]
@@ -620,43 +621,6 @@ fn compute_cox_loss(time: &[f64], status: &[i32], predictions: &[f64]) -> f64 {
     -loglik
 }
 
-fn compute_baseline_hazard(
-    time: &[f64],
-    status: &[i32],
-    predictions: &[f64],
-    unique_times: &[f64],
-) -> Vec<f64> {
-    let n = time.len();
-
-    let mut indices: Vec<usize> = (0..n).collect();
-    indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
-
-    let exp_preds: Vec<f64> = predictions
-        .iter()
-        .map(|&p| p.clamp(-700.0, 700.0).exp())
-        .collect();
-
-    let mut risk_sum = exp_preds.iter().sum::<f64>();
-    let mut baseline_hazard = Vec::with_capacity(unique_times.len());
-    let mut cum_haz = 0.0;
-
-    let mut time_idx = 0;
-
-    for &ut in unique_times {
-        while time_idx < n && time[indices[time_idx]] <= ut {
-            let idx = indices[time_idx];
-            if status[idx] == 1 && risk_sum > 0.0 {
-                cum_haz += 1.0 / risk_sum;
-            }
-            risk_sum -= exp_preds[idx];
-            time_idx += 1;
-        }
-        baseline_hazard.push(cum_haz);
-    }
-
-    baseline_hazard
-}
-
 #[pyfunction]
 #[pyo3(signature = (x, n_obs, n_vars, time, status, config=None))]
 pub fn gradient_boost_survival(
@@ -690,25 +654,6 @@ pub fn gradient_boost_survival(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_config_default() {
-        let config = GradientBoostSurvivalConfig::new(
-            50,
-            0.1,
-            3,
-            5,
-            2,
-            0.8,
-            None,
-            GBSurvLoss::CoxPH,
-            0.0,
-            None,
-        )
-        .unwrap();
-        assert_eq!(config.n_estimators, 50);
-        assert_eq!(config.max_depth, 3);
-    }
 
     #[test]
     fn test_gradient_boost_basic() {

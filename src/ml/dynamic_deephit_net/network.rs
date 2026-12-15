@@ -303,10 +303,6 @@ impl SharedNetwork {
         }
         h
     }
-
-    fn _output_size(&self) -> usize {
-        self.layers.last().map(|l| l.weight.dims()[0]).unwrap_or(0)
-    }
 }
 
 #[derive(Module, Debug)]

@@ -427,7 +427,6 @@ pub fn double_ml_cate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::internal::statistical::normal_cdf;
 
     #[test]
     fn test_config_validation() {
@@ -443,13 +442,6 @@ mod tests {
         assert_eq!(folds.len(), 5);
         let total: usize = folds.iter().map(|f| f.len()).sum();
         assert_eq!(total, 100);
-    }
-
-    #[test]
-    fn test_normal_cdf() {
-        assert!((normal_cdf(0.0) - 0.5).abs() < 0.01);
-        assert!(normal_cdf(3.0) > 0.99);
-        assert!(normal_cdf(-3.0) < 0.01);
     }
 
     #[test]

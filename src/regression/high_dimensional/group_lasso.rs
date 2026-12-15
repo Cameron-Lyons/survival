@@ -89,16 +89,6 @@ impl GroupLassoResult {
     }
 }
 
-fn soft_threshold(x: f64, lambda: f64) -> f64 {
-    if x > lambda {
-        x - lambda
-    } else if x < -lambda {
-        x + lambda
-    } else {
-        0.0
-    }
-}
-
 fn group_soft_threshold(beta_group: &[f64], lambda: f64) -> Vec<f64> {
     let norm: f64 = beta_group.iter().map(|&b| b * b).sum::<f64>().sqrt();
     if norm <= lambda {

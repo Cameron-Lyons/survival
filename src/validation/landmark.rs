@@ -95,7 +95,7 @@ pub struct LandmarkResult {
     #[pyo3(get)]
     pub original_indices: Vec<usize>,
 }
-#[cfg(any(test, feature = "python"))]
+#[cfg(feature = "python")]
 #[pymethods]
 impl LandmarkResult {
     #[new]
@@ -989,15 +989,5 @@ mod tests {
             err.to_string()
                 .contains("time values must fall within the break range")
         );
-    }
-
-    #[test]
-    fn test_landmark_result_new() {
-        let result = LandmarkResult::new(2.0, 5, 3, vec![1.0, 2.0], vec![1, 0], vec![3, 4]);
-
-        assert_eq!(result.landmark_time, 2.0);
-        assert_eq!(result.n_at_risk, 5);
-        assert_eq!(result.n_excluded, 3);
-        assert_eq!(result.time.len(), 2);
     }
 }

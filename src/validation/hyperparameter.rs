@@ -1,8 +1,11 @@
 use crate::constants::{DIVISION_FLOOR, same_time};
 use crate::internal::statistical::concordance_index_with_horizon;
 #[cfg(any(test, feature = "python"))]
-use crate::internal::statistical::two_sided_normal_quantile;
-use crate::internal::validation::{validate_binary_i32, validate_finite, validate_non_negative};
+use crate::internal::validation::validate_alpha_quantile;
+use crate::internal::validation::{
+    validate_binary_i32, validate_finite, validate_non_negative, validate_risk_survival_inputs,
+    value_error,
+};
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
@@ -10,30 +13,6 @@ type Hyperparameter = (String, f64);
 type HyperparameterSet = Vec<Hyperparameter>;
 type HyperparameterSearchResult = (HyperparameterSet, Vec<f64>);
 type NestedCVFoldResult = (f64, HyperparameterSet);
-
-fn value_error(message: impl Into<String>) -> PyErr {
-    PyErr::new::<pyo3::exceptions::PyValueError, _>(message.into())
-}
-
-#[cfg(any(test, feature = "python"))]
-fn validate_alpha_quantile(alpha: f64) -> PyResult<f64> {
-    two_sided_normal_quantile(alpha)
-        .ok_or_else(|| value_error("alpha must be finite and between 0 and 1"))
-}
-
-fn validate_survival_inputs(risk_scores: &[f64], time: &[f64], event: &[i32]) -> PyResult<()> {
-    if risk_scores.is_empty() || time.len() != risk_scores.len() || event.len() != risk_scores.len()
-    {
-        return Err(value_error(
-            "risk_scores, time, and event must have the same non-zero length",
-        ));
-    }
-    validate_finite(risk_scores, "risk_scores")?;
-    validate_finite(time, "time")?;
-    validate_non_negative(time, "time")?;
-    validate_binary_i32(event, "event")?;
-    Ok(())
-}
 
 fn validate_cv_folds(n_folds: usize, n_obs: usize, field: &'static str) -> PyResult<()> {
     if n_folds < 2 || n_folds > n_obs {
@@ -263,7 +242,7 @@ pub fn hyperparameter_search(
         HyperparameterSearchConfig::new(SearchStrategy::Random, 20, 5, None, None)
     });
 
-    validate_survival_inputs(&risk_scores, &time, &event)?;
+    validate_risk_survival_inputs(&risk_scores, &time, &event)?;
     validate_param_grid(&param_grid)?;
     validate_search_config(&config, risk_scores.len())?;
 
@@ -545,7 +524,7 @@ pub fn nested_cross_validation(
     inner_folds: usize,
     seed: Option<u64>,
 ) -> PyResult<NestedCVResult> {
-    validate_survival_inputs(&risk_scores, &time, &event)?;
+    validate_risk_survival_inputs(&risk_scores, &time, &event)?;
     validate_param_grid(&param_grid)?;
     let n = risk_scores.len();
     validate_cv_folds(outer_folds, n, "outer_folds")?;

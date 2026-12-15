@@ -3,10 +3,7 @@ use rayon::prelude::*;
 
 use crate::internal::dist::qnorm;
 use crate::internal::statistical::{normal_cdf, normal_inverse_cdf, two_sided_normal_quantile};
-
-fn value_error(message: impl Into<String>) -> PyErr {
-    PyErr::new::<pyo3::exceptions::PyValueError, _>(message.into())
-}
+use crate::internal::validation::value_error;
 
 fn validate_open_probability(name: &str, value: f64) -> PyResult<()> {
     if !value.is_finite() || value <= 0.0 || value >= 1.0 {

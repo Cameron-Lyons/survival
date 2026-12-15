@@ -5,7 +5,7 @@ use crate::constants::{
 use crate::internal::numpy_utils::{extract_optional_vec_f64, extract_vec_f64, extract_vec_i32};
 use crate::internal::statistical::lcg64_shuffle_per_index_seed;
 use crate::internal::validation::{
-    validate_binary_f64, validate_binary_i32, validate_finite, validate_non_negative,
+    validate_binary_f64, validate_binary_i32, validate_finite, validate_non_negative, value_error,
 };
 use ndarray::Array2;
 use pyo3::prelude::*;
@@ -53,10 +53,6 @@ impl Default for CVConfig {
             seed: None,
         }
     }
-}
-
-fn value_error(message: impl Into<String>) -> PyErr {
-    PyErr::new::<pyo3::exceptions::PyValueError, _>(message.into())
 }
 
 fn validate_cv_config(n_folds: usize, n_obs: usize) -> PyResult<()> {

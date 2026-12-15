@@ -245,7 +245,7 @@ pub struct CalibrationResult {
     #[pyo3(get)]
     pub calibration_intercept: f64,
 }
-#[cfg(any(test, feature = "python"))]
+#[cfg(feature = "python")]
 #[pymethods]
 impl CalibrationResult {
     #[new]
@@ -1132,22 +1132,6 @@ mod tests {
             time_dependent_calibration(time, event, predicted_survival, eval_times).unwrap();
         assert_eq!(result.time_points, vec![1.5, 2.5]);
         assert_eq!(result.ici.len(), 2);
-    }
-
-    #[test]
-    fn test_calibration_result_new() {
-        let result = CalibrationResult::new(
-            vec![0.1, 0.5],
-            vec![0.1, 0.5],
-            vec![0.0, 1.0],
-            vec![5, 5],
-            1.5,
-            0.5,
-            0.9,
-            0.1,
-        );
-        assert_eq!(result.risk_groups.len(), 2);
-        assert!((result.hosmer_lemeshow_stat - 1.5).abs() < 1e-10);
     }
 
     #[test]

@@ -547,14 +547,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_config() {
-        let config =
-            ChangepointConfig::new(ChangepointMethod::PELT, CostFunction::L2, 1.0, 2, None)
-                .unwrap();
-        assert_eq!(config.min_size, 2);
-    }
-
-    #[test]
     fn test_segment_cost_l2() {
         let data = vec![1.0, 2.0, 3.0, 4.0, 5.0];
         let cost = compute_segment_cost(&data, 0, 5, CostFunction::L2);
