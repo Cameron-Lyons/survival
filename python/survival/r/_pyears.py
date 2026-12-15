@@ -52,6 +52,7 @@ from ._coerce import (
 from ._fit import _excluded_rows, _pad_rows
 from ._formula import (
     _arithmetic_expression_values,
+    _bind_pi,
     _call_arguments,
     _column,
     _column_source,
@@ -72,6 +73,7 @@ from ._formula import (
     _numeric_scalar,
     _numeric_vector,
     _prepare_formula_inputs,
+    _quote_pi,
     _r_literal,
     _response_spec,
     _seq_length,
@@ -393,6 +395,7 @@ def _rmap_value(name: str, text: str, data: Any, n: int) -> list[Any]:
     word, quoted = _formula_name(text)
     if not quoted and not _unsupported_formula_name(word, quoted):
         return [text] * n
+    text = _bind_pi(text, data)
     try:
         used = _expression_columns(text)
     except ValueError as exc:
@@ -968,7 +971,7 @@ def _rmap_source_names(
             sources[value] = None
             continue
         try:
-            used = _expression_columns(value)
+            used = _expression_columns(_quote_pi(value))
         except ValueError:
             continue
         sources.update((name, None) for name in used if name in available)

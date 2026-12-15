@@ -79,6 +79,7 @@ from ._fit import (
     _with_factor_contrasts,
 )
 from ._formula import (
+    _bind_pi,
     _column,
     _column_or_values,
     _column_source,
@@ -1420,7 +1421,7 @@ def clogit(
                 "weights ignored: not possible for the exact method", RuntimeWarning
             )
             weights = None
-    if not _response_arg_columns(response):
+    if not _response_arg_columns(_bind_pi(response, data)):
         raise ValueError("clogit response must name a column of data")
     fit = coxph(
         f"Surv(rep(1, length({response})), {response}) ~ {rhs.strip()}",

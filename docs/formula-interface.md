@@ -102,9 +102,11 @@ unique prefixes, then positions) and R's result types:
   `log1p()`, `expm1()`, `log2()` and `log10()`, with R's `NaNs produced` warning.
 - `sin()`, `cos()`, `tan()`, their inverses `asin()`, `acos()`, `atan()` and
   `atan2(y, x)`, and the hyperbolic `sinh()`, `cosh()`, `tanh()`, `asinh()`,
-  `acosh()` and `atanh()`, with the same warning. Angles are in radians. R's
-  constant `pi` is read as a column name, so write its value:
-  `sin(2 * 3.141592653589793 * month / 12)`.
+  `acosh()` and `atanh()`, with the same warning. Angles are in radians.
+- The constant `pi` in an expression, as in `sin(2 * pi * month / 12)` or
+  `Surv(time / pi, status)`, and in cut points and knots, as in
+  `cut(angle, c(0, pi, 2 * pi))`. As in R, a data column named `pi` is used instead
+  when there is one.
 - `as.character()`, `as.integer()`, `as.logical()`, `is.na()`, `c()` of
   constants and `%in%` inside a call (`I(ph.ecog %in% c(2, 3))`). Outside calls
   `%in%` remains the nesting operator.

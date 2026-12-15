@@ -508,6 +508,8 @@ class _ExpressionParser:
                 raise self.error()
             if self.token[0] == "(":
                 left = self.call(value)
+            elif value == "pi" and self.text[begin] != "`":
+                left = _ExpressionNode("constant", value)
             else:
                 left = _ExpressionNode("column", value, columns=(value,))
         elif kind == "(":
@@ -537,10 +539,15 @@ class _ExpressionParser:
 
 @lru_cache(maxsize=1024)
 def _parse_expression(expression: str) -> _ExpressionNode:
+    """The tree of *expression*. Inside it ``pi`` is R's constant and a backquoted `pi`
+    a column (see ``_bind_pi``); on its own ``pi`` can only be a column."""
+
     parser = _ExpressionParser(expression.strip())
     tree = parser.parse()
     if parser.token[0] != "end":
         raise parser.error()
+    if tree.kind == "constant":
+        return replace(tree, kind="column", columns=(tree.value,))
     return tree
 
 
@@ -598,7 +605,7 @@ def _deparse(node: _ExpressionNode, keep_integer: bool = False) -> str:
     """R's ``deparse`` of a parsed expression: its spacing, quotes and number format."""
     if node.kind == "literal":
         text = _deparse_literal(node, keep_integer)
-    elif node.kind == "column":
+    elif node.kind in {"column", "constant"}:
         text = _deparse_name(node.value)
     elif node.kind == "call":
         names = node.names or (None,) * len(node.children)
@@ -856,6 +863,8 @@ def _evaluate_expression(
             if len(values) != n:
                 raise ValueError("formula columns must have the same length as the Surv response")
             return values
+        if node.kind == "constant":
+            return _ExpressionVector([math.pi] * n, "numeric", storage="double")
         if node.kind == "literal":
             if node.declared_kind == "null":
                 raise ValueError("NULL is not a vector in a formula expression")

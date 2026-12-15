@@ -23,6 +23,8 @@
 - Formula terms accept R's trigonometric and hyperbolic functions: `sin()`,
   `cos()`, `tan()`, `asin()`, `acos()`, `atan()`, `atan2()`, `sinh()`, `cosh()`,
   `tanh()`, `asinh()`, `acosh()` and `atanh()`.
+- Formulas accept R's constant `pi`, in terms such as `sin(2 * pi * month / 12)` and
+  in responses. A data column named `pi` still takes precedence.
 
 ### Performance
 

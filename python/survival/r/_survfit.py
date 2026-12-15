@@ -283,7 +283,7 @@ def _formula_model_frame(
 
     data, extras = _prepare_formula_inputs(data, subset=subset, **extras)
     subset = extras.pop("subset")
-    response_name = _formula_response_spec(formula).name
+    response_name = _formula_response_spec(formula, data).name
     extras = {
         name: _column_source(data, values) if isinstance(values, str) else values
         for name, values in extras.items()

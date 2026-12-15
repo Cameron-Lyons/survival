@@ -587,7 +587,7 @@ def _formula_frame(
     cluster: Any | None,
     keep_model: bool,
 ) -> _SurvregFrame:
-    spec = _formula_response_spec(formula)
+    spec = _formula_response_spec(formula, data)
     data, supplied = _prepare_formula_inputs(
         data, weights=weights, offset=offset, cluster=cluster, subset=subset
     )

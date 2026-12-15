@@ -337,6 +337,12 @@ class AaregModel:
         return self.robust_test_variance
 
 
+def _call_label(call: str) -> str:
+    """The label of *call*, without the backquotes that mark ``pi`` as a column."""
+
+    return call.replace("`pi`", "pi")
+
+
 @dataclass(frozen=True)
 class _SurvResponseSpec:
     """The left-hand side of a formula: a ``Surv(...)`` call, or a plain numeric response.
@@ -362,13 +368,13 @@ class _SurvResponseSpec:
     def name(self) -> str:
         """R's name of the response column in the model frame."""
 
-        if self.stored:
+        if self.stored and not self.arguments[0].startswith("("):
             # R deparses a symbol bare (`my y` is my y) and keeps a parenthesized one.
-            lhs = self.arguments[0]
-            return lhs if lhs.startswith("(") else self.columns[0]
-        if not self.surv:
-            return self.arguments[0]
-        return f"{'Surv2' if self.timeline else 'Surv'}({', '.join(self.arguments)})"
+            return self.columns[0]
+        if self.stored or not self.surv:
+            return _call_label(self.arguments[0])
+        call = "Surv2" if self.timeline else "Surv"
+        return _call_label(f"{call}({', '.join(self.arguments)})")
 
 
 @dataclass(frozen=True)
