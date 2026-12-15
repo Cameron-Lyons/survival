@@ -20,6 +20,9 @@
   `regression.pyi`, `surv_analysis.pyi`, `validation.pyi`) via
   `scripts/generate_binding_manifest.py`, and removed the catch-all
   `__getattr__` fallback from `python/survival/__init__.pyi`.
+- Formula terms accept R's trigonometric and hyperbolic functions: `sin()`,
+  `cos()`, `tan()`, `asin()`, `acos()`, `atan()`, `atan2()`, `sinh()`, `cosh()`,
+  `tanh()`, `asinh()`, `acosh()` and `atanh()`.
 
 ### Performance
 

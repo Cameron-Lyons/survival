@@ -219,6 +219,19 @@ _FORMALS: dict[str, tuple[tuple[str, ...], str | None]] = {
     "expm1": (("x",), None),
     "log2": (("x",), None),
     "log10": (("x",), None),
+    "sin": (("x",), None),
+    "cos": (("x",), None),
+    "tan": (("x",), None),
+    "asin": (("x",), None),
+    "acos": (("x",), None),
+    "atan": (("x",), None),
+    "sinh": (("x",), None),
+    "cosh": (("x",), None),
+    "tanh": (("x",), None),
+    "asinh": (("x",), None),
+    "acosh": (("x",), None),
+    "atanh": (("x",), None),
+    "atan2": (("y", "x"), None),
     "as.character": (("x",), "after"),
     "as.integer": (("x",), "after"),
     "as.logical": (("x",), "after"),
@@ -1319,6 +1332,18 @@ _MATH = {
     "expm1": np.expm1,
     "log2": np.log2,
     "log10": np.log10,
+    "sin": np.sin,
+    "cos": np.cos,
+    "tan": np.tan,
+    "asin": np.arcsin,
+    "acos": np.arccos,
+    "atan": np.arctan,
+    "sinh": np.sinh,
+    "cosh": np.cosh,
+    "tanh": np.tanh,
+    "asinh": np.arcsinh,
+    "acosh": np.arccosh,
+    "atanh": np.arctanh,
 }
 
 
@@ -1350,6 +1375,18 @@ def _math(
     result[na] = _NA_REAL
     if function == "abs" and _integer_operand(values):
         return _integer_result(result.tolist())
+    return _ExpressionVector(result.tolist(), "numeric")
+
+
+def _atan2(y: _ExpressionVector, x: _ExpressionVector) -> _ExpressionVector:
+    """R's ``atan2``: a row with an NA is NA, even beside a NaN."""
+
+    if any(vector.kind in {"factor", "character"} for vector in (y, x)):
+        raise ValueError("non-numeric argument to mathematical function atan2()")
+    stack = np.array([_floats_or_nan(y), _floats_or_nan(x)], dtype=float)
+    na = np.isnan(stack) & ((stack.view(np.uint64) & np.uint64(0xFFFFFFFF)) == np.uint64(1954))
+    result = np.arctan2(stack[0], stack[1])
+    result[na.any(axis=0)] = _NA_REAL
     return _ExpressionVector(result.tolist(), "numeric")
 
 
@@ -1447,6 +1484,8 @@ def _evaluate_call(
         )
     if function == "ifelse":
         return _ifelse(argument("test"), argument("yes"), argument("no"))
+    if function == "atan2":
+        return _atan2(argument("y"), argument("x"))
     x = argument("x")
     label = _deparse(arguments["x"])
     if function in {"I", "identity"}:
