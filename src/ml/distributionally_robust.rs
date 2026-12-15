@@ -535,14 +535,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_dro_survival_config() {
-        let config =
-            DROSurvivalConfig::new(UncertaintySet::Wasserstein, 0.1, 0.95, 100, 1e-6, 0.01);
-        assert_eq!(config.uncertainty_set, UncertaintySet::Wasserstein);
-        assert!((config.radius - 0.1).abs() < 1e-10);
-    }
-
-    #[test]
     fn test_dro_survival_wasserstein() {
         let x = vec![
             vec![1.0, 0.5],

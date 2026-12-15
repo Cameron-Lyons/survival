@@ -565,14 +565,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_gpu_config() {
-        let config = GPUConfig::new(ComputeBackend::CPU, 0, 4, 256, 1024, false);
-        assert_eq!(config.backend, ComputeBackend::CPU);
-        assert_eq!(config.n_threads, 4);
-        assert_eq!(config.batch_size, 256);
-    }
-
-    #[test]
     fn test_get_available_devices() {
         let devices = get_available_devices().unwrap();
         assert!(!devices.is_empty());

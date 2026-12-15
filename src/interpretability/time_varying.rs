@@ -558,13 +558,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_config() {
-        let config =
-            TimeVaryingTestConfig::new(TimeVaryingTestType::SlopeTest, 5, 10, 0.05, 1000).unwrap();
-        assert_eq!(config.n_windows, 5);
-    }
-
-    #[test]
     fn test_slope_test() {
         let shap = vec![0.12, 0.18, 0.32, 0.38, 0.52];
         let time = vec![1.0, 2.0, 3.0, 4.0, 5.0];

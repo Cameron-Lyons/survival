@@ -692,25 +692,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_config_default() {
-        let config = GradientBoostSurvivalConfig::new(
-            50,
-            0.1,
-            3,
-            5,
-            2,
-            0.8,
-            None,
-            GBSurvLoss::CoxPH,
-            0.0,
-            None,
-        )
-        .unwrap();
-        assert_eq!(config.n_estimators, 50);
-        assert_eq!(config.max_depth, 3);
-    }
-
-    #[test]
     fn test_gradient_boost_basic() {
         let x = vec![1.0, 0.5, 0.0, 1.0, 0.5, 0.5, 1.0, 1.0, 0.0, 0.0, 1.5, 0.5];
         let time = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];

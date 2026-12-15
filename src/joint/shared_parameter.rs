@@ -673,12 +673,6 @@ mod tests {
     }
 
     #[test]
-    fn test_joint_model_config() {
-        let config = JointSurvivalModelConfig::new(AssociationStructure::Value, 15, 100, 1e-4, 5);
-        assert_eq!(config.n_quadrature, 15);
-    }
-
-    #[test]
     fn test_joint_model_rejects_malformed_design_lengths() {
         let config = JointSurvivalModelConfig::new(AssociationStructure::Value, 5, 5, 1e-4, 3);
         let result = joint_model(

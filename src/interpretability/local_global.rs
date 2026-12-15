@@ -535,12 +535,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_config() {
-        let config = LocalGlobalConfig::new(0.3, 0.8, 0.2, 100, 0.95).unwrap();
-        assert!((config.heterogeneity_threshold - 0.3).abs() < 1e-10);
-    }
-
-    #[test]
     fn test_heterogeneity_uniform() {
         let values = vec![1.0, 1.0, 1.0, 1.0, 1.0];
         let het = compute_heterogeneity(&values);

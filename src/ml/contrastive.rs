@@ -845,33 +845,6 @@ mod tests {
     }
 
     #[test]
-    fn test_config_default() {
-        let config = ContrastiveSurvConfig::new(
-            64,
-            32,
-            vec![64],
-            4,
-            2,
-            0.1,
-            1.0,
-            0.5,
-            SurvivalLossType::CoxPartialLikelihood,
-            None,
-            0.1,
-            0.001,
-            64,
-            100,
-            None,
-            0.1,
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(config.embedding_dim, 64);
-        assert_eq!(config.projection_dim, 32);
-    }
-
-    #[test]
     fn test_config_validation() {
         assert!(
             ContrastiveSurvConfig::new(

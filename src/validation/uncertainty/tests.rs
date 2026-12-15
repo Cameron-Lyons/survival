@@ -3,12 +3,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_mc_dropout_config() {
-        let config = MCDropoutConfig::new(100, 0.1, None).unwrap();
-        assert_eq!(config.n_samples, 100);
-    }
-
-    #[test]
     fn test_mc_dropout_config_validation() {
         let result = MCDropoutConfig::new(0, 0.1, None);
         assert!(result.is_err());

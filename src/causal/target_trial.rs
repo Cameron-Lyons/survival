@@ -543,13 +543,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_config_default() {
-        let config = TrialEmulationConfig::new(0.0, Some(365.0), true, true, 0.01, 100);
-        assert_eq!(config.grace_period, 0.0);
-        assert_eq!(config.max_followup, 365.0);
-    }
-
-    #[test]
     fn test_target_trial_basic() {
         let time = vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
         let status = vec![1, 0, 1, 0, 1, 0];

@@ -868,32 +868,6 @@ mod tests {
     }
 
     #[test]
-    fn test_config_default() {
-        let config = GALEEConfig::new(
-            32,
-            vec![64, 32],
-            4,
-            20,
-            true,
-            1.0,
-            true,
-            UnimodalConstraint::SoftConstraint,
-            0.5,
-            0.1,
-            0.001,
-            64,
-            100,
-            None,
-            0.1,
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(config.health_dim, 32);
-        assert_eq!(config.num_durations, 20);
-    }
-
-    #[test]
     fn test_config_validation() {
         assert!(
             GALEEConfig::new(

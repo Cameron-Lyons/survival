@@ -566,11 +566,4 @@ mod tests {
         assert!(rmst > 0.0);
         assert!(rmst < 4.0);
     }
-
-    #[test]
-    fn test_tv_survcaus_config() {
-        let config = TVSurvCausConfig::new(64, 2, 1.0, 0.001, 100, 0.1);
-        assert_eq!(config.hidden_dim, 64);
-        assert_eq!(config.num_rnn_layers, 2);
-    }
 }

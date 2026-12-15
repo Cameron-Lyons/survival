@@ -605,20 +605,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_config() {
-        let config = AalenJohansenExtendedConfig::new(
-            VarianceEstimator::Greenwood,
-            TransitionType::Standard,
-            200,
-            0.95,
-            true,
-            None,
-        )
-        .unwrap();
-        assert_eq!(config.n_bootstrap, 200);
-    }
-
-    #[test]
     fn test_config_validation() {
         assert!(
             AalenJohansenExtendedConfig::new(

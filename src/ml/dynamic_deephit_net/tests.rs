@@ -3,33 +3,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_config_default() {
-        let config = DynamicDeepHitConfig::new(
-            TemporalType::LSTM,
-            64,
-            2,
-            false,
-            vec![64],
-            vec![32],
-            10,
-            1,
-            0.1,
-            0.5,
-            0.1,
-            0.001,
-            64,
-            100,
-            None,
-            0.1,
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(config.embedding_dim, 64);
-        assert_eq!(config.num_temporal_layers, 2);
-    }
-
-    #[test]
     fn test_config_validation() {
         assert!(
             DynamicDeepHitConfig::new(

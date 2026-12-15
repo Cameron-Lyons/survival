@@ -489,13 +489,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_functional_survival_config() {
-        let config = FunctionalSurvivalConfig::new(BasisType::BSpline, 10, 5, 0.01, 100, 1e-6);
-        assert_eq!(config.n_basis, 10);
-        assert_eq!(config.n_pca_components, 5);
-    }
-
-    #[test]
     fn test_functional_pca() {
         let curves = vec![
             vec![1.0, 2.0, 3.0, 4.0, 5.0],

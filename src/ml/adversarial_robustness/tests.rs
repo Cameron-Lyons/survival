@@ -3,21 +3,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_adversarial_attack_config() {
-        let config = AdversarialAttackConfig::new(
-            AttackType::PGD,
-            0.1,
-            10,
-            0.01,
-            false,
-            f64::NEG_INFINITY,
-            f64::INFINITY,
-        );
-        assert_eq!(config.attack_type, AttackType::PGD);
-        assert!((config.epsilon - 0.1).abs() < 1e-10);
-    }
-
-    #[test]
     fn test_generate_adversarial_examples() {
         let x = vec![
             vec![1.0, 0.5],

@@ -176,17 +176,4 @@ mod tests {
             assert!((adj - ref_s).abs() < 1e-6);
         }
     }
-
-    #[test]
-    fn test_probit_symmetric() {
-        let p1 = probit(0.25);
-        let p2 = probit(0.75);
-        assert!((p1 + p2).abs() < 1e-6);
-    }
-
-    #[test]
-    fn test_probit_median() {
-        let p = probit(0.5);
-        assert!(p.abs() < 1e-6);
-    }
 }

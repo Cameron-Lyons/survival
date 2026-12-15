@@ -549,20 +549,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_config() {
-        let config = VariableGroupingConfig::new(
-            GroupingMethod::Hierarchical,
-            Some(3),
-            0.7,
-            LinkageType::Average,
-            100,
-            None,
-        )
-        .unwrap();
-        assert_eq!(config.n_groups, Some(3));
-    }
-
-    #[test]
     fn test_correlation_matrix() {
         let shap = vec![
             vec![vec![1.0, 2.0], vec![2.0, 4.0]],

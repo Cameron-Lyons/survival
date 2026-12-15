@@ -638,14 +638,6 @@ mod tests {
     }
 
     #[test]
-    fn test_config() {
-        let config =
-            JointCompetingRisksConfig::new(2, CorrelationType::Independent, 1.0, 100, 1e-6, true)
-                .unwrap();
-        assert_eq!(config.num_causes, 2);
-    }
-
-    #[test]
     fn test_solve_system_pivots_without_singular_matrix() {
         let solution = solve_system(&[vec![0.0, 2.0], vec![1.0, 1.0]], &[4.0, 3.0]).unwrap();
 

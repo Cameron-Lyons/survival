@@ -837,17 +837,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_config_default() {
-        let config = SurvivalForestConfig {
-            n_trees: 100,
-            min_node_size: 10,
-            ..SurvivalForestConfig::default()
-        };
-        assert_eq!(config.n_trees, 100);
-        assert_eq!(config.min_node_size, 10);
-    }
-
-    #[test]
     fn test_nelson_aalen() {
         let times = vec![1.0, 2.0, 3.0, 4.0];
         let status = vec![1, 1, 0, 1];

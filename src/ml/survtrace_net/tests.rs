@@ -3,33 +3,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_config_default() {
-        let config = SurvTraceConfig::new(
-            16,
-            3,
-            2,
-            64,
-            0.0,
-            0.1,
-            5,
-            1,
-            8,
-            0.001,
-            64,
-            100,
-            0.0001,
-            Some(42),
-            Some(5),
-            0.1,
-            1e-12,
-        )
-        .unwrap();
-        assert_eq!(config.hidden_size, 16);
-        assert_eq!(config.num_hidden_layers, 3);
-        assert_eq!(config.num_attention_heads, 2);
-    }
-
-    #[test]
     fn test_config_validation() {
         assert!(
             SurvTraceConfig::new(

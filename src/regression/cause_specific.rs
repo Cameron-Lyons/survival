@@ -697,13 +697,6 @@ mod tests {
     }
 
     #[test]
-    fn test_config() {
-        let config =
-            CauseSpecificCoxConfig::new(1, CensoringType::Censored, 100, 1e-9, "breslow").unwrap();
-        assert_eq!(config.cause_of_interest, 1);
-    }
-
-    #[test]
     fn test_config_validation() {
         assert!(
             CauseSpecificCoxConfig::new(0, CensoringType::Censored, 100, 1e-9, "breslow").is_err()

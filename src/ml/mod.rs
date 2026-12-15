@@ -39,6 +39,8 @@ mod config_tests;
 mod dimension_tests;
 #[cfg(test)]
 mod input_value_tests;
+#[cfg(test)]
+mod test_support;
 
 #[cfg(feature = "ml")]
 pub use active_learning::{
