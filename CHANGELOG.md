@@ -1,33 +1,138 @@
 # Changelog
 
-## Unreleased
+## 2.2.0
+
+**2.2.0 removes the experimental R bridge and raises the NumPy requirement.** The rest
+of the public Python API and the Rust API are unchanged. Some results change to match
+R; those are listed under Fixed below.
 
 ### Breaking changes
 
-- Removed the experimental `r/survivalr` R bridge package and the Python/Rust
-  `survival.pybridge` / `src/pybridge/` bridge layer; stock CRAN R differential
-  fixtures (`test/r/`) and reference generators (`scripts/generate_*_reference.R`)
-  remain for verification against R `survival`.
-- Removed legacy 2.x pickle class-rename shims (`_renamed_classes`) and
-  bridge-only private hooks (`_EvaluatedModelFrame`, `_RSubset`, `_RDesignMatrix`,
-  `_Timeline`, `_totimeline`, `_frailty_encoding`, `_survcheck_codes`,
-  `_penalty_control`, `_parms_null` on Python d/p/q/rsurvreg).
+- NumPy 2.4.6 or later is required; 2.1.0 accepted 1.20.0 and later. The `plot`
+  extra requires Matplotlib 3.11.2 or later, up from 3.8.
+- Removed the experimental `r/survivalr` R bridge package and the bridge layer it
+  used, `survival.pybridge` in Python and `src/pybridge/` in Rust. The fixtures
+  (`test/r/`) and reference generators (`scripts/generate_*_reference.R`) that check
+  results against stock R `survival` remain.
+- Removed the aliases that let 2.1.0 load pickles naming the result classes renamed
+  in 2.1.0, such as `CoxZPHResult`, `SurvDiffResult` and `TMergeFrame`. To keep such
+  an object pickled by 2.0.0, load it in 2.1.0 and pickle it again, or refit the model.
+- Removed private hooks that only the bridge used: `_EvaluatedModelFrame`, `_RSubset`,
+  `_RDesignMatrix`, `_Timeline`, `_totimeline`, `_frailty_encoding`,
+  `_survcheck_codes`, `_penalty_control`, and `_parms_null` on Python's
+  `dsurvreg`, `psurvreg`, `qsurvreg` and `rsurvreg`.
 
 ### Added
 
-- Generated `.pyi` type stubs for all seven core Python domain modules
-  (`core.pyi`, `data_prep.pyi`, `interval.pyi`, `population.pyi`,
-  `regression.pyi`, `surv_analysis.pyi`, `validation.pyi`) via
-  `scripts/generate_binding_manifest.py`, and removed the catch-all
-  `__getattr__` fallback from `python/survival/__init__.pyi`.
 - Formula terms accept R's trigonometric and hyperbolic functions: `sin()`,
   `cos()`, `tan()`, `asin()`, `acos()`, `atan()`, `atan2()`, `sinh()`, `cosh()`,
   `tanh()`, `asinh()`, `acosh()` and `atanh()`.
 - Formulas accept R's constant `pi`, in terms such as `sin(2 * pi * month / 12)` and
   in responses. A data column named `pi` still takes precedence.
+- A response may be a `Surv` or `Surv2` object stored in the data, R's `y ~ x`
+  idiom (`d$y <- Surv(time, status); coxph(y ~ age, d)`). Every formula fitter and
+  data-preparation function reads it as R's model frame does; `survSplit` and
+  `survcondense` store their result under the response's name.
+  A survival-object column of `newdata` is kept whole through Cox curves, their
+  subsets and `summary_survfit(..., data_frame=True)`, as one `Surv` or `Surv2` column.
+- `coxph`, `survreg`, `survfit`, `survdiff`, `concordance`, `aareg` and `survcheck`
+  read `survival::strata(...)`, `survival::cluster(...)`, `survival::pspline(...)`,
+  `survival::tt(...)`, `survival::ridge(...)` and the `survival::frailty*` terms as
+  the specials, as R's `removeDoubleColonSurv()` does: the fit is the unprefixed
+  formula's, and stores that formula.
+- Formulas accept namespaced calls such as `splines::ns(age, df = 2)`,
+  `stats::poly(age, 2)`, `survival::nsk(age, df = 3)` and `base::log(age)`, which
+  evaluate as the unqualified functions and keep the call as written in their
+  names (`splines::ns(age, df = 2)1`), as R's model frame does.
+- Penalty terms evaluate expression arguments as R's model frame does:
+  `pspline(log(age))`, `ridge(age, I(age^2))` and `frailty(factor(inst))` fit as
+  the same terms on precomputed columns, before row selection and with their
+  missing values, in fits, predictions and model matrices. Coefficients carry R's
+  deparsed names (`ps(log(age))3`, `ridge(I(age^2))`), and ridge's matrix columns
+  follow `cbind()`'s names. Backquoted column names still read the column.
+- `PsplineBasis.to_arrays()` returns the basis matrix and knots as NumPy arrays.
+- `CoxSurvfitResult.to_arrays()` returns the time grid and the `surv`, `cumhaz`,
+  `std_err`, `std_chaz`, `lower` and `upper` curves as independent NumPy arrays,
+  without building the fields' nested lists.
+- Generated `.pyi` type stubs for all seven core Python domain modules
+  (`core.pyi`, `data_prep.pyi`, `interval.pyi`, `population.pyi`,
+  `regression.pyi`, `surv_analysis.pyi`, `validation.pyi`) via
+  `scripts/generate_binding_manifest.py`, and removed the catch-all
+  `__getattr__` fallback from `python/survival/__init__.pyi`.
 
 ### Performance
 
+- `survfit` on a Cox fit stores its curve matrices as arrays and builds a field's
+  nested lists on first read; summaries, prints, quantiles, `survfit0`, subsets,
+  aggregates, data frames and plot data read the arrays. `survfit(coxph,
+  newdata=)` is 3-3.6x faster, 50 ms instead of 182 ms for 1,000 new rows at 10^4
+  observations. The fields read as the same lists as before, and lists that have
+  been read keep carrying in-place edits through every reader, pickle and copy;
+  only `vars(fit)` now shows the stored arrays in a private wrapper.
+- Formula calls on list columns, as the bundled datasets and the `survSplit`,
+  `finegray` and `tmerge` results hold them, classify each column from its
+  distinct value types: `coxph` on 100,000 list rows is 1.6x faster and `survreg`
+  1.4x, approaching DataFrame input. Results are unchanged.
+- `finegray` builds its weighted rows in bulk (1.4x faster at 10,000 subjects),
+  and a counting-process `Surv` checks backward intervals with NumPy, so the
+  follow-up `coxph` on 2 million `finegray` rows is 1.3x faster. The `tt()`
+  risk-set expansion is built the same way; `pspline()` is 2.7x faster at 100,000
+  rows, and `pspline()` formula terms read the native basis as an array.
+- Small stratified Kaplan–Meier fits prepare curves sequentially, avoiding
+  thread-dispatch overhead while larger fits retain parallel preparation.
+- Rate-table matching checks string columns, and the model frame checks label
+  columns, once per distinct value type; `survexp` and `pyears` with a date rate
+  variable are 5-10% faster at 100,000 rows.
+- Tied deaths add Efron's information in O(d + p²) per event time instead of
+  R's O(d p²) loop over the d deaths, in ordinary Cox fits and in penalized fits
+  without a sparse frailty, whose Breslow ties also looped over every death.
+  Log-likelihoods and scores are unchanged bit for bit; information entries agree
+  with the per-death sums to about 1e-15 of their second moments, coefficients to
+  about 1e-13 and variances to about 1e-14 (2e-11 for ill-conditioned pspline
+  information). With about 40 deaths per event time, a ten-covariate Efron `coxph`
+  is 1.2x faster and pspline fits 1.3-1.4x.
+- Right-censored Breslow and Efron fits with eight or more covariates build their
+  information from two weighted Gram matrices, `X' diag(w) X` for each subject's
+  hazard-weighted risk and the outer products of the death-time means, instead of
+  R's running second-moment sums, which cost `p^2` per subject and per death time.
+  At 10^5 rows `coxph.fit` is 1.1-2.2x faster for 10 to 50 covariates with
+  continuous times and 1.5-3.8x with tied ones. Penalized fits without a sparse
+  frailty do the same, so a pspline term (about 11 basis columns) makes `coxph`
+  1.7-2x faster at 10^5 rows. Counting-process fits, penalized ones included,
+  weight each `(start, stop]` row by a difference of double-double prefix sums
+  over the death times: they are 1.1-1.5x faster for 12 to 32 covariates at
+  2 x 10^5 rows, and a pspline fit on 1.6 x 10^5 rows 1.3x. Log-likelihoods and scores are unchanged bit for
+  bit; the information agrees to about 1e-15 of its second moments, and fits
+  whose sums overflow keep R's sweep.
+- `survreg` fits with eight or more covariates build the covariate block of
+  their information, robust squared scores and starting values from weighted Gram
+  products: 1.1-1.35x faster for 20 to 50 covariates at 10^5 rows. Log-likelihoods
+  and scores are unchanged bit for bit; variances agree to about 1e-12.
+- `yates(..., predict="risk")` and `predict="survival"` evaluate their simulated
+  coefficient draws in parallel and fold them into the running moments in draw
+  order, so results are bitwise identical. Survival predictions for 10,000 rows
+  take 2.4 s instead of 12.5 s, and risk predictions for 100,000 rows take
+  0.31 s instead of 0.91 s.
+- `royston()` computes Gönen and Heller's concordance in O(n log n) work instead of
+  summing all n²/2 pairs: pairs across sorted halves use separated Chebyshev
+  expansions of the logistic kernel, saturated pairs count as one and small blocks
+  are summed directly, with compensated sums throughout. The result is within a few
+  ulps of the exact pair sum and no longer depends on the thread count. 100,000
+  rows take 38 ms instead of 1.7 s.
+- `yates` builds each level's population design, and the SGTT and estimability
+  designs, as float64 arrays that the native kernels read directly, instead of
+  lists of row lists that were then copied column by column. Results are bitwise
+  identical; population means for 100,000 rows take 40 ms instead of 90 ms.
+- Exact-ties Cox fits reuse one running recursion across tied deaths when the risk
+  sets are nested, including counting-process strata. The exact likelihood of 4,096
+  rows takes 0.23 ms instead of 49 ms.
+- Turnbull curves share sums of jump probabilities between intervals and split large
+  grids across threads without changing the result. A 10,000-row fit with wide
+  intervals takes 15 ms instead of 70 ms.
+- `tmerge` matches update ids once per call: 20,000 subjects with four updates each
+  take 6.8 ms instead of 18.3 ms.
+- Stratified log-rank tests update the covariance only for groups present in each
+  stratum, which is 28x faster with 128 strata of two groups each.
 - Switched `royston` Python bindings to zero-copy NumPy extraction and GIL
   release.
 - Rewrote `strata` with O(n) zero-heap flat-table paths, NumPy integer-array
@@ -53,6 +158,77 @@
   scans in `predict(..., na_action="na.pass")`, and streamlined `Surv` status
   and origin handling.
 
+### Fixed
+
+- `interval.interval_censored_regression` fits the same accelerated failure time
+  models as `survreg`, by Newton's method. It used fixed-step gradient ascent, so its
+  estimates change. The [low-level guide](docs/low-level-api.md) describes its
+  censoring codes and results.
+- `kernels.coxph_fit` and Rust's `CoxPHFit::fit` report robust standard errors when a
+  case weight is fractional, and multi-state Cox fits cluster on the subject id, as R
+  does. Pass `robust=False` for the model-based ones.
+- `survfit(..., reverse=True)` with tied times removes deaths from the risk set before
+  it counts the censorings, also with weights and delayed entry.
+- Kaplan–Meier curves and their robust standard errors keep small case weights
+  accurate after a very large weight leaves the risk set. Splitting a subject's
+  follow-up at a time without an event no longer changes a clustered standard error.
+- `rttright` keeps its weights accurate across extreme case weights and long censoring
+  histories.
+- Interval-censored `survfit` rounds near-tied endpoints before it applies
+  `start.time`, treats positive and negative zero as equal, and stops with R's "an
+  interval has effective length 0" when rounding closes an interval.
+- `survdiff` handles data without events as R does, and returns plain vectors when
+  `strata()` has a single level.
+- The scikit-learn style Cox estimators predict the midpoint as the median survival
+  time when a curve is flat at 0.5, as R does.
+- AFT quantile predictions keep a row with a missing or unseen scale stratum under
+  `na.pass`, and term predictions keep R's distinction between `NA` and `NaN`.
+- `lvcf`, `neardate` and `tmerge` match integer ids beyond the range a double holds
+  exactly, and `lvcf` and `neardate` order visits by their exact times.
+- `tcut` accepts empty data with explicit cutpoints, and zero or negative scales, as R
+  does.
+- `yates(population = "sas")` builds its population per model-frame variable, as R's
+  `yates_xmat` does: categorical adjusters take their factorial levels and
+  continuous adjusters their whole data-row values, so `I(age / 10)` adjusters no
+  longer raise a KeyError, and `cut(age) + age`, `factor(sex) + sex:age` or
+  `I(ph.ecog * sex)` beside a tested `factor(ph.ecog)` match R instead of
+  re-evaluating one variable from a column another shares. `population =
+  "factorial"` refuses a continuous adjuster with R's message.
+- `ridge()` reads a factor argument's level codes, as R's `cbind()` does, and
+  `pspline()` rejects a factor with R's "'range' not meaningful for factors";
+  before, both read the factor's labels.
+- `strata(x, na.group = TRUE)` keeps its missing-x stratum when the formula also
+  has a transformed variable such as `log(ph.karno)`; the transformed variable's
+  evaluation had returned x to the missing-value scan.
+- `summary_coxph(fit, scale=)` accepts one value per coefficient, recycled as R's
+  `beta * scale` is.
+- A direct `cargo build --features extension-module` links on macOS: `build.rs`
+  emits PyO3's extension-module link arguments, which only maturin supplied before.
+- Native Python bindings, prepared matrix fitters and direct Cox curves preserve
+  NumPy masks as missing values across designs, responses, risks, weights and
+  covariance inputs. Ordinary arrays retain their direct conversion path.
+- `coxph_detail` reports exactly zero information for a risk set of one subject,
+  instead of the rounding left by its moment difference.
+- Stratum-centered Cox predictions compute finite weighted means when intermediate
+  sums overflow, preserving predictions and standard errors for large covariates.
+- `tmerge` applies its update arguments in order, as R's `...` does, so a repeated
+  name such as `infect = event(etime1), infect = event(etime2)` (the cgd vignette)
+  adds every set of events to one column instead of keeping only the last; Python
+  takes them as ordered `(name, operation)` pairs, and `TmergeFrame.tcount_rows`
+  keeps R's per-argument `tcount` rows. A character `tdc` is missing (`None`)
+  before its first value instead of the string `"NaN"`.
+- Aalen–Johansen restricted-mean standard errors integrate retained probability
+  influences, including truncation between fitted times and extension beyond the
+  final observation. Fits and summaries support infinite time endpoints with R's
+  time-in-state and uncertainty conventions.
+- `survSplit` follows R in four more cases: `episode` and `added` names pass through
+  `make.names`, `id=` adds only an id column that it creates, `timefix` runs before a
+  `zero` vector becomes the start times, and `zero` may be `-Inf`.
+- `finegray` accepts a missing case weight under the default `na.pass`. As in R, it is
+  missing in that subject's rows only.
+- `royston` of a null Cox model gives `R.N` as NaN, R's NA, where it gave 0.
+- `cox_zph` labels a callable `transform` with its own name, unless it is a lambda.
+
 ## 2.1.0
 
 ### Breaking changes
@@ -66,33 +242,11 @@ Numerical corrections are described under Fixed below.
 
 ### Added
 
-- A response may be a `Surv` or `Surv2` object stored in the data, R's `y ~ x`
-  idiom (`d$y <- Surv(time, status); coxph(y ~ age, d)`). It works in Python and in
-  the R bridge, with survival's `Surv` matrices or survivalr's `Surv` as columns. Every
-  formula fitter and data-preparation function reads it as R's model frame does;
-  `survSplit` and `survcondense` store their result under the response's name.
-  A survival-object column of `newdata` is kept whole through Cox curves, their
-  subsets and `summary(data.frame = TRUE)`, as one `Surv` or `Surv2` column.
 - Typed Rust multistate Cox fitting and curve APIs, available without Python,
   with named results and validation of mutable input fields.
 - Spline and polynomial formula terms accept composed numeric inputs, including
   `ns(log(age), df=3)` and `poly(age / 10, 2)`. Fitted bases retain their knots
   and coefficients for prediction, with expressions evaluated before row selection.
-- `coxph`, `survreg`, `survfit`, `survdiff`, `concordance`, `aareg` and `survcheck`
-  read `survival::strata(...)`, `survival::cluster(...)`, `survival::pspline(...)`,
-  `survival::tt(...)`, `survival::ridge(...)` and the `survival::frailty*` terms as
-  the specials, as R's `removeDoubleColonSurv()` does: the fit is the unprefixed
-  formula's, and stores that formula.
-- Formulas accept namespaced calls such as `splines::ns(age, df = 2)`,
-  `stats::poly(age, 2)`, `survival::nsk(age, df = 3)` and `base::log(age)`, which
-  evaluate as the unqualified functions and keep the call as written in their
-  names (`splines::ns(age, df = 2)1`), as R's model frame does.
-- Penalty terms evaluate expression arguments as R's model frame does:
-  `pspline(log(age))`, `ridge(age, I(age^2))` and `frailty(factor(inst))` fit as
-  the same terms on precomputed columns, before row selection and with their
-  missing values, in fits, predictions and model matrices. Coefficients carry R's
-  deparsed names (`ps(log(age))3`, `ridge(I(age^2))`), and ridge's matrix columns
-  follow `cbind()`'s names. Backquoted column names still read the column.
 - `summary_survfit(..., data_frame=True)` supports ordinary and multi-state Cox
   curves, with requested-time selection and new-data columns.
 - `survival.datasets.load_uspop2()` provides R's complete US population
@@ -114,34 +268,9 @@ Numerical corrections are described under Fixed below.
   results `SurvDiffResult`, `SurvExpResult`, `PyearsResult` and `RateTable`
   (including `survexp_us()`) pickle and copy.
 - `coef`, `vcov`, `concat_surv` and `model_summary` have precise return types.
-- `PsplineBasis.to_arrays()` returns the basis matrix and knots as NumPy arrays.
-- `CoxSurvfitResult.to_arrays()` returns the time grid and the `surv`, `cumhaz`,
-  `std_err`, `std_chaz`, `lower` and `upper` curves as independent NumPy arrays,
-  without building the fields' nested lists.
 
 ### Performance
 
-- `survfit` on a Cox fit stores its curve matrices as arrays and builds a field's
-  nested lists on first read; summaries, prints, quantiles, `survfit0`, subsets,
-  aggregates, data frames and plot data read the arrays. `survfit(coxph,
-  newdata=)` is 3-3.6x faster, 50 ms instead of 182 ms for 1,000 new rows at 10^4
-  observations. The fields read as the same lists as before, and lists that have
-  been read keep carrying in-place edits through every reader, pickle and copy;
-  only `vars(fit)` now shows the stored arrays in a private wrapper.
-- Formula calls on list columns, as the bundled datasets and the `survSplit`,
-  `finegray` and `tmerge` results hold them, classify each column from its
-  distinct value types: `coxph` on 100,000 list rows is 1.6x faster and `survreg`
-  1.4x, approaching DataFrame input. Results are unchanged.
-- `finegray` builds its weighted rows in bulk (1.4x faster at 10,000 subjects),
-  and a counting-process `Surv` checks backward intervals with NumPy, so the
-  follow-up `coxph` on 2 million `finegray` rows is 1.3x faster. The `tt()`
-  risk-set expansion is built the same way; `pspline()` is 2.7x faster at 100,000
-  rows, and `pspline()` formula terms read the native basis as an array.
-- Small stratified Kaplan–Meier fits prepare curves sequentially, avoiding
-  thread-dispatch overhead while larger fits retain parallel preparation.
-- Rate-table matching checks string columns, and the model frame checks label
-  columns, once per distinct value type; `survexp` and `pyears` with a date rate
-  variable are 5-10% faster at 100,000 rows.
 - Concordance is 3-5x faster at 10^4 to 10^6 rows with bitwise-identical
   results. This covers `concordance`, `concordancefit` and the concordance that
   every `coxph` fit reports; with the Cox fit changes below, `coxph` itself is
@@ -152,27 +281,6 @@ Numerical corrections are described under Fixed below.
   covariates in row-major passes, and skip the tied-death sums that Breslow
   fits and single-death times never read. `coxph.fit` is 1.3-2.1x faster at
   10^6 rows with bitwise-identical results.
-- Tied deaths add Efron's information in O(d + p²) per event time instead of
-  R's O(d p²) loop over the d deaths, in ordinary Cox fits and in penalized fits
-  without a sparse frailty, whose Breslow ties also looped over every death.
-  Log-likelihoods and scores are unchanged bit for bit; information entries agree
-  with the per-death sums to about 1e-15 of their second moments, coefficients to
-  about 1e-13 and variances to about 1e-14 (2e-11 for ill-conditioned pspline
-  information). With about 40 deaths per event time, a ten-covariate Efron `coxph`
-  is 1.2x faster and pspline fits 1.3-1.4x.
-- Right-censored Breslow and Efron fits with eight or more covariates build their
-  information from two weighted Gram matrices, `X' diag(w) X` for each subject's
-  hazard-weighted risk and the outer products of the death-time means, instead of
-  R's running second-moment sums, which cost `p^2` per subject and per death time.
-  At 10^5 rows `coxph.fit` is 1.1-2.2x faster for 10 to 50 covariates with
-  continuous times and 1.5-3.8x with tied ones. Penalized fits without a sparse
-  frailty do the same, so a pspline term (about 11 basis columns) makes `coxph`
-  1.7-2x faster at 10^5 rows. Counting-process fits, penalized ones included,
-  weight each `(start, stop]` row by a difference of double-double prefix sums
-  over the death times: they are 1.1-1.5x faster for 12 to 32 covariates at
-  2 x 10^5 rows, and a pspline fit on 1.6 x 10^5 rows 1.3x. Log-likelihoods and scores are unchanged bit for
-  bit; the information agrees to about 1e-15 of its second moments, and fits
-  whose sums overflow keep R's sweep.
 - Robust and cluster variances, counting-process martingale residuals, and
   score, dfbeta and Schoenfeld residuals reuse the fit's row order and dense
   cluster ids instead of re-sorting and regrouping rows. `cox.zph` buckets
@@ -187,10 +295,6 @@ Numerical corrections are described under Fixed below.
   count rows and missing responses without copying columns, and `survSplit`,
   `tmerge` and `survcondense` select rows through storage, not value by value
   (1.3-2x faster).
-- `survreg` fits with eight or more covariates build the covariate block of
-  their information, robust squared scores and starting values from weighted Gram
-  products: 1.1-1.35x faster for 20 to 50 covariates at 10^5 rows. Log-likelihoods
-  and scores are unchanged bit for bit; variances agree to about 1e-12.
 - `survreg` is 1.4-1.6x faster with bitwise-identical results. Each built-in
   family's likelihood sweep is compiled separately, each stratum's scale and
   its logarithm are computed once per evaluation, the robust and cluster
@@ -253,130 +357,15 @@ Numerical corrections are described under Fixed below.
 - `coxph_detail` and `rttright` release the GIL during their native computations.
 - `neardate` with integer id arrays passes them to the kernel without per-element
   conversion: 100,000 rows take 9 ms instead of 34 ms (R: 10 ms).
-- `yates(..., predict="risk")` and `predict="survival"` evaluate their simulated
-  coefficient draws in parallel and fold them into the running moments in draw
-  order, so results are bitwise identical. Survival predictions for 10,000 rows
-  take 2.4 s instead of 12.5 s, and risk predictions for 100,000 rows take
-  0.31 s instead of 0.91 s.
-- `royston()` computes Gönen and Heller's concordance in O(n log n) work instead of
-  summing all n²/2 pairs: pairs across sorted halves use separated Chebyshev
-  expansions of the logistic kernel, saturated pairs count as one and small blocks
-  are summed directly, with compensated sums throughout. The result is within a few
-  ulps of the exact pair sum and no longer depends on the thread count. 100,000
-  rows take 38 ms instead of 1.7 s.
-- `yates` builds each level's population design, and the SGTT and estimability
-  designs, as float64 arrays that the native kernels read directly, instead of
-  lists of row lists that were then copied column by column. Results are bitwise
-  identical; population means for 100,000 rows take 40 ms instead of 90 ms.
 
 ### Fixed
 
-- The R bridge's `yates`:
-  - runs on Cox fits with `pspline()` or `ridge()` terms, aligning their basis
-    columns with the coefficients by position as R does, and on fits with ordered
-    factors, which keep their polynomial contrasts. All three refused with
-    "population design does not match fitted coefficients".
-  - runs with `predict = "survival"` for survivalr Cox fits, which failed assigning
-    into the immutable Python curve.
-  - has R's `print.yates` layout, through the port's report.
-- The R bridge's per-stratum Kaplan–Meier curves keep whole level labels when a
-  term label holds commas: `survfit(Surv(time, status) ~ strata(sex, ph.ecog))`
-  curves are `sex=1, ph.ecog=0` instead of `strata(sex, sex=1, 0`, and
-  `factor(sex, levels = c(2, 1))` curves are `2` and `1`.
-- R bridge results take R's shapes:
-  - `brier(detail = TRUE)` names `phat`'s columns by the rows scored.
-  - `concordancefit`'s `cvar` is a vector, and its `dfbeta` is named by cluster.
-- The R bridge no longer registers a global `model.frame.formula` method, which
-  rewrote every session's `model.frame()` calls, `lm` and `glm` and other packages'
-  formulas included; `stats::model.frame()` now behaves as it does with survival
-  loaded. The wrappers that build R model frames (`aareg`, `cch`, `finegray`,
-  `pyears`, `survexp`, `survobrien`, `survSplit`, `survcheck`, `fromtimeline` and
-  `totimeline`) bind survivalr's `Surv()` themselves, as survival does, so they work
-  without survivalr attached; survSplit and survcheck read their response with the
-  full `Surv()`, as that method had made them. A `Surv` proxy saved by survivalr
-  2.1.0 or earlier keeps its methods, which convert it to survival's matrix, and
-  `Surv(old)` converts it directly.
-- R bridge arguments are matched as R matches them:
-  - `coxph` and `survreg` take partial names of their formals and of their control
-    options passed through `...`. Examples are `coxph(..., meth = "breslow")`,
-    `coxph(..., iter = 2)` (R's `pmatch` against `coxph.control`) and
-    `survreg(..., maxit = 1)`.
-  - `brier(fit, times = 300)` takes a single time.
-  - `concordance(formula, timewt = "n/G")` matches `"n/G2"`, and `concordance`
-    ignores arguments its formula method lacks, such as `std.err`.
-  - `survfit0(fit, start.time = 0)` ignores extra arguments, as R's
-    `survfit0(x, ...)` does.
-  - `cox.zph(transform = sqrt)` takes any R function, primitives included. It is
-    labelled `deparse(substitute(transform))` as in R, also in Python's `cox_zph`
-    for callables other than lambdas.
-- `yates(population = "sas")` builds its population per model-frame variable, as R's
-  `yates_xmat` does: categorical adjusters take their factorial levels and
-  continuous adjusters their whole data-row values, so `I(age / 10)` adjusters no
-  longer raise a KeyError, and `cut(age) + age`, `factor(sex) + sex:age` or
-  `I(ph.ecog * sex)` beside a tested `factor(ph.ecog)` match R instead of
-  re-evaluating one variable from a column another shares. `population =
-  "factorial"` refuses a continuous adjuster with R's message.
-- `ridge()` reads a factor argument's level codes, as R's `cbind()` does, and
-  `pspline()` rejects a factor with R's "'range' not meaningful for factors";
-  before, both read the factor's labels.
-- `strata(x, na.group = TRUE)` keeps its missing-x stratum when the formula also
-  has a transformed variable such as `log(ph.karno)`; the transformed variable's
-  evaluation had returned x to the missing-value scan.
-- `update()`, `getCall()`, `drop1()`, `add1()` and `step()` work on R bridge Cox and
-  survreg fits. A fit records the call that made it, so it can be refit from that
-  call. `step()`'s assignments to `fit$formula` and `fit$call` are kept on the R
-  side, since the Python fit is immutable. `nobs()` accepts `use.fallback`.
-- `summary(coxph, scale =)` multiplies each coefficient by its own element of a
-  `scale` vector, recycled as R's `beta * scale` is, in Python and in the R bridge;
-  the bridge applied the first element to every coefficient, and Python refused a
-  vector.
-- The R bridge's `summary(coxph)$waldtest` tests `coef - init`, as R's `wald.test`
-  does; it tested `coef`, so fits with `init` (or `iter.max = 0`) reported the wrong
-  statistic.
-- R bridge results carry R's names and shapes:
-  - Cox and survreg residuals are named by model-frame row, with the rows
-    `na.exclude` pads named too. Partial residuals have their term columns (also
-    with `strata()`) and `attr(, "constant")`.
-  - `d/p/qsurvreg` keep the names R's arithmetic gives.
-  - `cipoisson` names its rows and limits as R does, and returns NaN with R's
-    warning for an Anscombe interval at `k = 0`.
-  - `extractAIC` is unnamed.
-  - `summary(coxph)$robscore` is a named vector.
-  - `df.residual` of a Cox fit is `NULL`.
-  - The coefficients of a Cox fit with no events are `NA`.
-- A direct `cargo build --features extension-module` links on macOS: `build.rs`
-  emits PyO3's extension-module link arguments, which only maturin supplied before.
-- Native Python bindings, prepared matrix fitters and direct Cox curves preserve
-  NumPy masks as missing values across designs, responses, risks, weights and
-  covariance inputs. Ordinary arrays retain their direct conversion path.
-- `coxph_detail` reports exactly zero information for a risk set of one subject,
-  instead of the rounding left by its moment difference.
-- Stratum-centered Cox predictions compute finite weighted means when intermediate
-  sums overflow, preserving predictions and standard errors for large covariates.
-- `tmerge` applies its update arguments in order, as R's `...` does, so a repeated
-  name such as `infect = event(etime1), infect = event(etime2)` (the cgd vignette)
-  adds every set of events to one column instead of keeping only the last; Python
-  takes them as ordered `(name, operation)` pairs, and `TmergeFrame.tcount_rows`
-  keeps R's per-argument `tcount` rows. A character `tdc` is missing (`None`, `NA`
-  in R) before its first value instead of the string `"NaN"`.
-- The R bridge's `survcheck` tabulates `(start, stop]` transitions without `istate`
-  from the states it works out row by row, as R does, instead of placing every row
-  in the initial state.
-- Aalen–Johansen restricted-mean standard errors integrate retained probability
-  influences, including truncation between fitted times and extension beyond the
-  final observation. Fits and summaries support infinite time endpoints with R's
-  time-in-state and uncertainty conventions.
 - The Python package-layout example uses the current `survival.kernels` import.
 - Optional ML builds use `chacha20` 0.10.2, fixing the RNG's use of an SSE4.1
   instruction in its SSE2 backend ([upstream fix](https://github.com/RustCrypto/stream-ciphers/pull/580)).
 - Concordance formulas retain source columns used by logical or factor responses
   for explicit predictors, weights and clusters, while keeping R's `.` expansion.
 - Release wheel smoke tests import the current `survival.r` interface.
-- The R bridge reads formula variables that the data lacks from the formula's
-  environment, as R's `model.frame` does, so `survfit(Surv(time, status) ~ sex)`
-  without `data`, a vector beside a data frame, or variables local to a calling
-  function work in `survfit`, `coxph`, `survreg`, `survdiff`, `concordance`,
-  `rttright` and `survcondense`.
 - Concordance treats positive and negative zero as tied times and predictions,
   preserving event/censor ordering and preventing a panic when ranks are requested.
 - Spline formulas accept quoted column names containing spaces.
@@ -387,16 +376,6 @@ Numerical corrections are described under Fixed below.
   collide with curve fields; the R bridge retains R's duplicate names.
 - `neardate` treats negative and positive zero dates as ties, preserving R's
   first-row (`after`) and last-row (`prior`) tie rules.
-- Three R bridge `survfit` lookups follow R:
-  - `survfit(coxfit, newdata, id = pid)` reads `pid` from `newdata`, as R's model
-    frame does. It failed with "object 'pid' not found", or silently used a
-    calling-environment `pid` instead.
-  - A selection of two or more strata of a grouped Kaplan–Meier or multi-state fit
-    (`fit[1:2]`, `fit[c(1, 3), ]`) keeps the fit that `summary(times =)`, `survfit0`
-    and the other whole-fit methods read; they failed with "function requires a
-    survfit object", and `summary()` lost the strata.
-  - Multi-state `summary(times =)` sorts and deduplicates the times and accumulates
-    the event and censoring counts, as `summary.survfitms` does.
 - `strata` accepts a shared one-shot iterator in multiple columns, including
   iterators with declared factor levels.
 
@@ -408,28 +387,6 @@ Numerical corrections are described under Fixed below.
 - Cox risk-set fallbacks preserve small late risk sets and avoid overflowing
   exponentials. Kalbfleisch–Prentice curves keep survival increments in log
   scale, and event-free curves avoid evaluating irrelevant extreme risks.
-- `survSplit` names, keeps and orders its columns as R's code does. The R bridge
-  read `Surv()`'s arguments by position, so `Surv(event = status, time = time)`
-  swapped the two names, and named expression arguments after their inner variables
-  where R keeps `tstart`, `tstop` and `event`. It refused R's
-  `survSplit(data, cut, end =, event =)` form and `Surv2` timelines. A `.`
-  right-hand side now keeps the data's own columns (the unsplit response among
-  them) when no rows are dropped, and the model frame's columns when `subset` or
-  `na.action` drops some. A multi-state status has R's `"censor"` first level.
-  `episode` and `added` names pass through `make.names` in Python and R. Python's
-  `survSplit(id=)` adds only an id column it creates, as R does; a data column of
-  that name stays only when the formula uses it. The bridge splits:
-  - a single row
-  - `Surv2` subjects with missing or character ids
-  - a multi-state status with a state named `"censor"` (merged as R's
-    `factor(labels =)` merges it)
-  - a one-level factor status
-
-  It checks `cut`, `zero` and `timefix` as R does, and reads `zero` only for
-  `(time, status)` data. It is also faster than before, on par with stock R.
-  In Python, `timefix` now runs before a `zero` vector becomes the start times,
-  `zero = -Inf` is allowed, and `make.names` keeps names that start with a
-  non-ASCII letter or number.
 - Penalized Cox fits use consistent extreme risks for fitting and post-fit
   calculations; sparse frailty corrections avoid repeated work across tied deaths.
 - Dense frailty formulas reject a single observed group consistently with the
@@ -441,15 +398,6 @@ Numerical corrections are described under Fixed below.
   unmatched queries, including with a custom `nomatch` value.
 - `lvcf` preserves factor levels, and `nostutter` returns a factor with the
   censoring level first, so downstream `Surv` calls retain multi-state events.
-- `finegray` accepts a missing case weight under the default `na.pass`. As in R,
-  where the weights only scale the expanded rows, it is NA in that subject's rows
-  only; Python and the R bridge raised an error.
-- The R bridge's `survexp` with a Cox rate table reads a numeric `newdata` column
-  for a factor covariate as R does, with R's "is not a factor" warning. It used to
-  fail with "contrasts apply only to factors".
-- `royston` of a null Cox model gives `R.N` as NA, as R does, where it gave 0; the
-  bridge's `D` and `R.D` are NA rather than NaN.
-- The R bridge's `survConcordance` keeps R's `na.action` component.
 - Raw `coxmart` and `agmart` residuals handle extreme finite risks and weights
   without overflowing or losing later small risk sets. Negative risks and
   positive-weight events with zero risk-set denominators raise errors.
@@ -461,11 +409,6 @@ Numerical corrections are described under Fixed below.
 - The Rust `coxph_detail` entry point validates modified fitted-model dimensions,
   values and stored row ordering before constructing risk sets.
 - The Python lockfile matches the current development and test dependency pins.
-- `residuals()` and `predict()` of R bridge multi-state Cox fits return R's
-  matrices, with one column per transition (`1:2`, `sexM_1:2`) and R's row names.
-  They failed for every type except Schoenfeld residuals.
-- The R bridge's `basehaz()` returns R's data frame, with `strata` a factor, so
-  `head()` and data-frame code work on it.
 - `neardate(nomatch=)` refuses a value that is also a zero-based row of `id2`
   (such as R's `nomatch=0`), which made a match and a non-match look alike.
 - Warnings raised under the model generics report the caller's line, not a
@@ -478,12 +421,6 @@ Numerical corrections are described under Fixed below.
   as R's long-double sums give, instead of leaving a degenerate fit.
 - `survreg(..., y=True)` stores interval rows with a zero lower bound as the
   left-censored rows that were fitted, as R's `fit$y` does.
-- R bridge print methods match R. Cox (ordinary, null, penalized, stratified,
-  robust and `clogit`), survreg, survfit, survdiff, cox.zph and concordance
-  objects print through the port's R-format reports, under R's call header and
-  default digits; they used to print data frames or bare coefficients. `anova()`
-  returns R's `anova` data frame (a plain data frame for several survreg fits),
-  which prints as R prints it.
 - R bridge: `agexact.fit` fits a design without columns, as R does, and leaves
   residuals unnamed for `rownames = NULL`; `survSplit` takes `timefix` and
   `added`, keeps the data's column order for `~ .` and returns a double event.
@@ -495,18 +432,6 @@ Numerical corrections are described under Fixed below.
   factors evaluated before subsetting, and `coxph`/`survreg` accept them.
 - Character columns are factors, as in R: a column of digit strings was fitted
   as one numeric covariate. Character levels sort as strings ("10" before "9").
-- The R bridge's `Surv()` returns survival's own `Surv` matrix, `identical()` to
-  `survival::Surv()`: the same columns, `type`, `states`, `clabel`,
-  `inputAttributes` (difftime units, names and labels included), NaN times and
-  warnings, and `aeqSurv()` is `identical()` to survival's. A fit's `$y`, the
-  response in `$model` and `cch$y` are survival `Surv` matrices too (without R's row
-  names or `inputAttributes`), so base R, `saveRDS` and survival's own methods work
-  on them without Python. A `Surv` passed straight to `coxph`,
-  `survreg(x = matrix)`, `survfit`, `pyears` or a low-level fitter converts at the
-  call, one-row responses included; `survreg.fit` keeps the fitter's status codes as
-  given. `aeqSurv()` returns untied input unchanged, NaN included, and survSplit's
-  and survcheck's own `Surv()` keeps multi-state events. Proxies saved by earlier
-  builds still convert and print.
 - The bundled data sets keep R's factor levels, so models on `veteran`,
   `colon`, `pbc` and others use R's reference levels and R's multi-state
   examples on `hoel` and `mgus1` run. Factor columns are `survival.r.Factor`
