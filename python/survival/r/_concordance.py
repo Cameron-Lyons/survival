@@ -221,7 +221,7 @@ def concordancefit(
             raise ValueError("x must not be empty")
         if nvar == 0:
             raise ValueError("x must have at least one column")
-        if type(array) is np.ndarray and array.dtype.kind in "biuf":
+        if type(array) is np.ndarray and array.dtype == np.float64:
             values = array
         else:
             with np.errstate(over="ignore", under="ignore", invalid="ignore"):
@@ -240,7 +240,11 @@ def concordancefit(
     else:
         arr1d = _numeric_ndarray(x)
         if arr1d is not None and type(arr1d) is np.ndarray and arr1d.dtype.kind in "biuf":
-            values = arr1d
+            if arr1d.dtype.kind == "f" and arr1d.dtype.itemsize > 8:
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    values = np.asarray(arr1d, dtype=float)
+            else:
+                values = arr1d
             nrow, nvar = len(arr1d), 1
         else:
             values = _float_vector(x, "x")
@@ -292,6 +296,9 @@ def concordancefit(
         if w_arr is not None and type(w_arr) is np.ndarray and w_arr.dtype.kind in "biuf":
             if len(w_arr) != n:
                 raise ValueError(f"weights must have length {n}")
+            if w_arr.dtype.kind == "f" and w_arr.dtype.itemsize > 8:
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    w_arr = np.asarray(w_arr, dtype=float)
             weights_obj = _core.Weights(cast(Any, w_arr))
         else:
             weight_values = _optional_float_vector(weights, "weights", n)
