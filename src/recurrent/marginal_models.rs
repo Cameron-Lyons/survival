@@ -1,9 +1,10 @@
 use pyo3::prelude::*;
 
 use crate::constants::{exp_ci_bounds_95, exp_clamped};
+use crate::recurrent::detach_if_python;
 use crate::recurrent::validation::{
-    compact_subject_index, unique_subject_count, validate_counting_process_design,
-    validate_event_time_design, validate_solver_controls,
+    compact_subject_ids, validate_counting_process_design, validate_event_time_design,
+    validate_solver_controls,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -93,18 +94,21 @@ pub fn marginal_recurrent_model(
     )?;
     validate_solver_controls(max_iter, tol)?;
 
-    marginal_recurrent_model_impl(
-        &subject_id,
-        Some(&start_time),
-        &stop_time,
-        &event_status,
-        &x,
-        n_obs,
-        n_vars,
-        method,
-        max_iter,
-        tol,
-    )
+    let method = *method;
+    detach_if_python(move || {
+        marginal_recurrent_model_impl(
+            &subject_id,
+            Some(&start_time),
+            &stop_time,
+            &event_status,
+            &x,
+            n_obs,
+            n_vars,
+            &method,
+            max_iter,
+            tol,
+        )
+    })
 }
 
 fn marginal_recurrent_model_impl(
@@ -120,7 +124,7 @@ fn marginal_recurrent_model_impl(
     tol: f64,
 ) -> PyResult<MarginalModelResult> {
     let n_events = event_status.iter().filter(|&&s| s == 1).count();
-    let n_subjects = unique_subject_count(subject_id);
+    let (compact_subj, n_subjects) = compact_subject_ids(subject_id);
     let mean_events = n_events as f64 / n_subjects.max(1) as f64;
 
     let mut beta = vec![0.0; n_vars];
@@ -129,57 +133,76 @@ fn marginal_recurrent_model_impl(
     let mut indices: Vec<usize> = (0..n_obs).collect();
     indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
 
+    let check_wlw_start = matches!(method, MarginalMethod::WeiLinWeissfeld) && start_time.is_some();
+
+    // Pack into descending time order once so every Newton iteration and the fused SE pass
+    // scan sequential memory with zero indirect gathers or eta/exp_eta scratch arrays.
+    let mut status_sorted = Vec::with_capacity(n_obs);
+    let mut subj_sorted = Vec::with_capacity(n_obs);
+    let mut include_sorted = if check_wlw_start {
+        Vec::with_capacity(n_obs)
+    } else {
+        Vec::new()
+    };
+    let mut x_sorted = Vec::with_capacity(n_obs * n_vars);
+    for &orig in &indices {
+        status_sorted.push(event_status[orig]);
+        subj_sorted.push(compact_subj[orig]);
+        if check_wlw_start {
+            include_sorted.push(time[orig] >= start_time.unwrap()[orig]);
+        }
+        x_sorted.extend_from_slice(&x[orig * n_vars..(orig + 1) * n_vars]);
+    }
+
+    let mut gradient = vec![0.0; n_vars];
+    let mut hessian_diag = vec![0.0; n_vars];
+    let mut weighted_x = vec![0.0; n_vars];
+    let mut weighted_x_sq = vec![0.0; n_vars];
+
     let mut prev_loglik = f64::NEG_INFINITY;
     for _iter in 0..max_iter {
-        let mut gradient = vec![0.0; n_vars];
-        let mut hessian_diag = vec![0.0; n_vars];
-
-        let eta: Vec<f64> = (0..n_obs)
-            .map(|i| {
-                let mut e = 0.0;
-                for j in 0..n_vars {
-                    e += x[i * n_vars + j] * beta[j];
-                }
-                e.clamp(-700.0, 700.0)
-            })
-            .collect();
-
-        let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
-
+        gradient.fill(0.0);
+        hessian_diag.fill(0.0);
+        weighted_x.fill(0.0);
+        weighted_x_sq.fill(0.0);
         let mut risk_sum = 0.0;
-        let mut weighted_x = vec![0.0; n_vars];
-        let mut weighted_x_sq = vec![0.0; n_vars];
         let mut loglik = 0.0;
 
-        for &i in &indices {
-            match method {
-                MarginalMethod::AndersenGill => {
-                    risk_sum += exp_eta[i];
-                    for j in 0..n_vars {
-                        weighted_x[j] += exp_eta[i] * x[i * n_vars + j];
-                        weighted_x_sq[j] += exp_eta[i] * x[i * n_vars + j] * x[i * n_vars + j];
-                    }
-                }
-                MarginalMethod::WeiLinWeissfeld => {
-                    let start = start_time.map_or(0.0, |values| values[i]);
-                    if time[i] >= start {
-                        risk_sum += exp_eta[i];
-                        for j in 0..n_vars {
-                            weighted_x[j] += exp_eta[i] * x[i * n_vars + j];
-                            weighted_x_sq[j] += exp_eta[i] * x[i * n_vars + j] * x[i * n_vars + j];
-                        }
-                    }
+        for pos in 0..n_obs {
+            let row = &x_sorted[pos * n_vars..(pos + 1) * n_vars];
+            let mut e = 0.0;
+            for j in 0..n_vars {
+                e += row[j] * beta[j];
+            }
+            let eta_i = e.clamp(-700.0, 700.0);
+            if !check_wlw_start || include_sorted[pos] {
+                let w = eta_i.exp();
+                risk_sum += w;
+                for j in 0..n_vars {
+                    let xij = row[j];
+                    let wx = w * xij;
+                    weighted_x[j] += wx;
+                    weighted_x_sq[j] += wx * xij;
                 }
             }
 
-            if event_status[i] == 1 && risk_sum > 0.0 {
-                loglik += eta[i] - risk_sum.ln();
-
-                for j in 0..n_vars {
-                    let x_bar = weighted_x[j] / risk_sum;
-                    let x_sq_bar = weighted_x_sq[j] / risk_sum;
-                    gradient[j] += x[i * n_vars + j] - x_bar;
-                    hessian_diag[j] += x_sq_bar - x_bar * x_bar;
+            if status_sorted[pos] == 1 && risk_sum > 0.0 {
+                loglik += eta_i - risk_sum.ln();
+                if risk_sum > 1e-300 && risk_sum < 1e300 {
+                    let inv_risk = 1.0 / risk_sum;
+                    for j in 0..n_vars {
+                        let x_bar = weighted_x[j] * inv_risk;
+                        let x_sq_bar = weighted_x_sq[j] * inv_risk;
+                        gradient[j] += row[j] - x_bar;
+                        hessian_diag[j] += x_sq_bar - x_bar * x_bar;
+                    }
+                } else {
+                    for j in 0..n_vars {
+                        let x_bar = weighted_x[j] / risk_sum;
+                        let x_sq_bar = weighted_x_sq[j] / risk_sum;
+                        gradient[j] += row[j] - x_bar;
+                        hessian_diag[j] += x_sq_bar - x_bar * x_bar;
+                    }
                 }
             }
         }
@@ -200,21 +223,79 @@ fn marginal_recurrent_model_impl(
         prev_loglik = loglik;
     }
 
-    let (naive_se, info_matrix) = compute_naive_se(time, event_status, &beta, x, n_obs, n_vars);
+    // Fused single sequential pass for both naive_se and robust_se.
+    weighted_x.fill(0.0);
+    weighted_x_sq.fill(0.0);
+    let mut info = vec![0.0; n_vars];
+    let mut subject_scores = vec![0.0; n_subjects * n_vars];
+    let mut risk_sum = 0.0;
 
-    let robust_se = compute_robust_se(
-        subject_id,
-        time,
-        event_status,
-        &beta,
-        x,
-        n_obs,
-        n_vars,
-        &info_matrix,
-    );
+    for pos in 0..n_obs {
+        let row = &x_sorted[pos * n_vars..(pos + 1) * n_vars];
+        let mut e = 0.0;
+        for j in 0..n_vars {
+            e += row[j] * beta[j];
+        }
+        let w = e.clamp(-700.0, 700.0).exp();
+        risk_sum += w;
+        for j in 0..n_vars {
+            let xij = row[j];
+            let wx = w * xij;
+            weighted_x[j] += wx;
+            weighted_x_sq[j] += wx * xij;
+        }
+
+        if status_sorted[pos] == 1 && risk_sum > 0.0 {
+            let subj_offset = subj_sorted[pos] * n_vars;
+            if risk_sum > 1e-300 && risk_sum < 1e300 {
+                let inv_risk = 1.0 / risk_sum;
+                for j in 0..n_vars {
+                    let x_bar = weighted_x[j] * inv_risk;
+                    let x_sq_bar = weighted_x_sq[j] * inv_risk;
+                    info[j] += x_sq_bar - x_bar * x_bar;
+                    subject_scores[subj_offset + j] += row[j] - x_bar;
+                }
+            } else {
+                for j in 0..n_vars {
+                    let x_bar = weighted_x[j] / risk_sum;
+                    let x_sq_bar = weighted_x_sq[j] / risk_sum;
+                    info[j] += x_sq_bar - x_bar * x_bar;
+                    subject_scores[subj_offset + j] += row[j] - x_bar;
+                }
+            }
+        }
+    }
+
+    let naive_se: Vec<f64> = info
+        .iter()
+        .map(|&inf| {
+            if inf > 1e-10 {
+                (1.0 / inf).sqrt()
+            } else {
+                f64::INFINITY
+            }
+        })
+        .collect();
+
+    let mut meat = vec![0.0; n_vars];
+    for subj in 0..n_subjects {
+        let scores = &subject_scores[subj * n_vars..(subj + 1) * n_vars];
+        for j in 0..n_vars {
+            meat[j] += scores[j] * scores[j];
+        }
+    }
+
+    let robust_se: Vec<f64> = (0..n_vars)
+        .map(|j| {
+            if info[j] > 1e-10 && meat[j] > 0.0 {
+                (meat[j] / (info[j] * info[j])).sqrt()
+            } else {
+                f64::INFINITY
+            }
+        })
+        .collect();
 
     let hazard_ratios: Vec<f64> = beta.iter().map(|&b| exp_clamped(b)).collect();
-
     let (hr_ci_lower, hr_ci_upper) = exp_ci_bounds_95(&beta, &robust_se);
 
     let score_test: f64 = beta
@@ -239,131 +320,6 @@ fn marginal_recurrent_model_impl(
         n_subjects,
         mean_events_per_subject: mean_events,
     })
-}
-
-fn compute_naive_se(
-    time: &[f64],
-    status: &[i32],
-    beta: &[f64],
-    x: &[f64],
-    n: usize,
-    p: usize,
-) -> (Vec<f64>, Vec<f64>) {
-    let eta: Vec<f64> = (0..n)
-        .map(|i| {
-            let mut e = 0.0;
-            for j in 0..p {
-                e += x[i * p + j] * beta[j];
-            }
-            e.clamp(-700.0, 700.0)
-        })
-        .collect();
-
-    let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
-
-    let mut indices: Vec<usize> = (0..n).collect();
-    indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
-
-    let mut risk_sum = 0.0;
-    let mut weighted_x = vec![0.0; p];
-    let mut weighted_x_sq = vec![0.0; p];
-    let mut info = vec![0.0; p];
-
-    for &i in &indices {
-        risk_sum += exp_eta[i];
-        for j in 0..p {
-            weighted_x[j] += exp_eta[i] * x[i * p + j];
-            weighted_x_sq[j] += exp_eta[i] * x[i * p + j] * x[i * p + j];
-        }
-
-        if status[i] == 1 && risk_sum > 0.0 {
-            for j in 0..p {
-                let x_bar = weighted_x[j] / risk_sum;
-                let x_sq_bar = weighted_x_sq[j] / risk_sum;
-                info[j] += x_sq_bar - x_bar * x_bar;
-            }
-        }
-    }
-
-    let se: Vec<f64> = info
-        .iter()
-        .map(|&i| {
-            if i > 1e-10 {
-                (1.0 / i).sqrt()
-            } else {
-                f64::INFINITY
-            }
-        })
-        .collect();
-
-    (se, info)
-}
-
-fn compute_robust_se(
-    subject_id: &[usize],
-    time: &[f64],
-    status: &[i32],
-    beta: &[f64],
-    x: &[f64],
-    n: usize,
-    p: usize,
-    info_matrix: &[f64],
-) -> Vec<f64> {
-    let eta: Vec<f64> = (0..n)
-        .map(|i| {
-            let mut e = 0.0;
-            for j in 0..p {
-                e += x[i * p + j] * beta[j];
-            }
-            e.clamp(-700.0, 700.0)
-        })
-        .collect();
-
-    let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
-
-    let mut indices: Vec<usize> = (0..n).collect();
-    indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
-
-    let subject_index = compact_subject_index(subject_id);
-
-    let mut subject_scores: Vec<Vec<f64>> = vec![vec![0.0; p]; subject_index.len()];
-
-    let mut risk_sum = 0.0;
-    let mut weighted_x = vec![0.0; p];
-
-    for &i in &indices {
-        risk_sum += exp_eta[i];
-        for j in 0..p {
-            weighted_x[j] += exp_eta[i] * x[i * p + j];
-        }
-
-        if status[i] == 1 && risk_sum > 0.0 {
-            let subj = subject_index[&subject_id[i]];
-            for j in 0..p {
-                let x_bar = weighted_x[j] / risk_sum;
-                subject_scores[subj][j] += x[i * p + j] - x_bar;
-            }
-        }
-    }
-
-    let mut meat = vec![0.0; p];
-    for scores in &subject_scores {
-        for j in 0..p {
-            meat[j] += scores[j].powi(2);
-        }
-    }
-
-    let robust_se: Vec<f64> = (0..p)
-        .map(|j| {
-            if info_matrix[j] > 1e-10 && meat[j] > 0.0 {
-                (meat[j] / (info_matrix[j] * info_matrix[j])).sqrt()
-            } else {
-                f64::INFINITY
-            }
-        })
-        .collect();
-
-    robust_se
 }
 
 #[pyfunction]
@@ -400,18 +356,20 @@ pub fn wei_lin_weissfeld(
     n_vars: usize,
 ) -> PyResult<MarginalModelResult> {
     validate_event_time_design(&subject_id, &event_time, &event_status, &x, n_obs, n_vars)?;
-    marginal_recurrent_model_impl(
-        &subject_id,
-        None,
-        &event_time,
-        &event_status,
-        &x,
-        n_obs,
-        n_vars,
-        &MarginalMethod::WeiLinWeissfeld,
-        100,
-        1e-6,
-    )
+    detach_if_python(move || {
+        marginal_recurrent_model_impl(
+            &subject_id,
+            None,
+            &event_time,
+            &event_status,
+            &x,
+            n_obs,
+            n_vars,
+            &MarginalMethod::WeiLinWeissfeld,
+            100,
+            1e-6,
+        )
+    })
 }
 
 #[cfg(test)]

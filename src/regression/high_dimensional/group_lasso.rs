@@ -1,5 +1,3 @@
-
-
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 
@@ -89,13 +87,31 @@ impl GroupLassoResult {
     }
 }
 
-fn group_soft_threshold(beta_group: &[f64], lambda: f64) -> Vec<f64> {
+#[cfg(feature = "python")]
+#[inline]
+fn detach_high_dim<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    let mut f = Some(f);
+    match pyo3::Python::try_attach(|py| py.detach(|| (f.take().unwrap())())) {
+        Some(result) => result,
+        None => (f.take().unwrap())(),
+    }
+}
+
+#[cfg(not(feature = "python"))]
+#[inline]
+fn detach_high_dim<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
+
+fn group_soft_threshold_into(beta_group: &[f64], lambda: f64, out: &mut [f64]) {
     let norm: f64 = beta_group.iter().map(|&b| b * b).sum::<f64>().sqrt();
     if norm <= lambda {
-        vec![0.0; beta_group.len()]
+        out.fill(0.0);
     } else {
         let scale = 1.0 - lambda / norm;
-        beta_group.iter().map(|&b| b * scale).collect()
+        for (dst, &b) in out.iter_mut().zip(beta_group.iter()) {
+            *dst = b * scale;
+        }
     }
 }
 
@@ -127,19 +143,28 @@ pub fn group_lasso_cox(
         ));
     }
 
+    let config_cloned = config.clone();
+    Ok(detach_high_dim(move || {
+        group_lasso_cox_core(&time, &event, &covariates, &groups, &config_cloned, n, p)
+    }))
+}
+
+fn group_lasso_cox_core(
+    time: &[f64],
+    event: &[i32],
+    covariates: &[f64],
+    groups: &[usize],
+    config: &GroupLassoConfig,
+    n: usize,
+    p: usize,
+) -> GroupLassoResult {
     let max_group = *groups.iter().max().unwrap_or(&0);
     let n_groups = max_group + 1;
 
-    let group_indices: Vec<Vec<usize>> = (0..n_groups)
-        .map(|g| {
-            groups
-                .iter()
-                .enumerate()
-                .filter(|(_, gr)| **gr == g)
-                .map(|(i, _)| i)
-                .collect()
-        })
-        .collect();
+    let mut group_indices: Vec<Vec<usize>> = vec![Vec::new(); n_groups];
+    for (j, &g) in groups.iter().enumerate() {
+        group_indices[g].push(j);
+    }
 
     let group_weights: Vec<f64> = config.group_weights.clone().unwrap_or_else(|| {
         group_indices
@@ -148,113 +173,197 @@ pub fn group_lasso_cox(
             .collect()
     });
 
-    let x_means: Vec<f64> = (0..p)
-        .map(|j| (0..n).map(|i| covariates[i * p + j]).sum::<f64>() / n as f64)
-        .collect();
+    let inv_n = 1.0 / n as f64;
+    let mut x_means = vec![0.0; p];
+    let mut x_stds = vec![1.0; p];
+    if config.standardize {
+        for row in covariates.chunks_exact(p) {
+            for (m, &v) in x_means.iter_mut().zip(row.iter()) {
+                *m += v;
+            }
+        }
+        for m in &mut x_means {
+            *m *= inv_n;
+        }
+        let mut x_vars = vec![0.0; p];
+        for row in covariates.chunks_exact(p) {
+            for ((var, &v), &mean) in x_vars.iter_mut().zip(row.iter()).zip(x_means.iter()) {
+                let diff = v - mean;
+                *var += diff * diff;
+            }
+        }
+        for (sd, &var) in x_stds.iter_mut().zip(x_vars.iter()) {
+            *sd = (var * inv_n).sqrt().max(crate::constants::DIVISION_FLOOR);
+        }
+    }
 
-    let x_stds: Vec<f64> = (0..p)
-        .map(|j| {
-            let mean = x_means[j];
-            let var: f64 = (0..n)
-                .map(|i| (covariates[i * p + j] - mean).powi(2))
-                .sum::<f64>()
-                / n as f64;
-            var.sqrt().max(crate::constants::DIVISION_FLOOR)
-        })
-        .collect();
+    let mut sorted_indices: Vec<usize> = (0..n).collect();
+    sorted_indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
 
-    let x_std: Vec<f64> = if config.standardize {
-        (0..n * p)
-            .map(|idx| {
-                let j = idx % p;
-                (covariates[idx] - x_means[j]) / x_stds[j]
-            })
-            .collect()
-    } else {
-        covariates.clone()
-    };
+    let event_sorted: Vec<i32> = sorted_indices.iter().map(|&i| event[i]).collect();
 
-    let mut beta = vec![0.0; p];
+    // Pack covariates per group in sorted_indices order so each group update streams contiguously.
+    let mut x_by_group: Vec<Vec<f64>> = Vec::with_capacity(n_groups);
+    for indices in &group_indices {
+        let g_len = indices.len();
+        let mut xg = Vec::with_capacity(n * g_len);
+        if config.standardize {
+            for &i in &sorted_indices {
+                let row = &covariates[i * p..(i + 1) * p];
+                for &j in indices {
+                    xg.push((row[j] - x_means[j]) / x_stds[j]);
+                }
+            }
+        } else {
+            for &i in &sorted_indices {
+                let row = &covariates[i * p..(i + 1) * p];
+                for &j in indices {
+                    xg.push(row[j]);
+                }
+            }
+        }
+        x_by_group.push(xg);
+    }
+
+    let max_group_len = group_indices.iter().map(Vec::len).max().unwrap_or(0);
+    let mut gradient = vec![0.0; max_group_len];
+    let mut hessian_diag = vec![0.0; max_group_len];
+    let mut weighted_x = vec![0.0; max_group_len];
+    let mut weighted_xx = vec![0.0; max_group_len];
+    let mut z_buf = vec![0.0; max_group_len];
+    let mut new_beta_group = vec![0.0; max_group_len];
+    let mut deltas = vec![0.0; max_group_len];
+
+    let mut beta = vec![0.0f64; p];
+    let mut raw_eta = vec![0.0f64; n];
+    let mut exp_eta = vec![1.0f64; n];
+    let mut inv_risk_event = vec![0.0f64; n];
+    let mut eta_dirty = true;
+
     let mut converged = false;
     let mut n_iter = 0;
 
-    let mut sorted_indices: Vec<usize> = (0..n).collect();
-    sorted_indices.sort_by(|&a, &b| {
-        time[b].total_cmp(&time[a])
-    });
-
     for iter in 0..config.max_iter {
         n_iter = iter + 1;
-        let beta_old = beta.clone();
+        let mut max_change = 0.0f64;
 
         for g in 0..n_groups {
             let indices = &group_indices[g];
-            if indices.is_empty() {
+            let g_len = indices.len();
+            if g_len == 0 {
                 continue;
             }
 
-            let mut gradient = vec![0.0; indices.len()];
-            let mut hessian_diag = vec![0.0; indices.len()];
-
-            let eta: Vec<f64> = (0..n)
-                .map(|i| {
-                    let mut e = 0.0;
-                    for j in 0..p {
-                        e += x_std[i * p + j] * beta[j];
-                    }
-                    e.clamp(-700.0, 700.0)
-                })
-                .collect();
-
-            let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
-
-            let mut risk_sum = 0.0;
-            let mut weighted_x: Vec<f64> = vec![0.0; indices.len()];
-            let mut weighted_xx: Vec<f64> = vec![0.0; indices.len()];
-
-            for &i in &sorted_indices {
-                risk_sum += exp_eta[i];
-                for (k, &j) in indices.iter().enumerate() {
-                    weighted_x[k] += exp_eta[i] * x_std[i * p + j];
-                    weighted_xx[k] += exp_eta[i] * x_std[i * p + j] * x_std[i * p + j];
+            if eta_dirty {
+                for (dst, &re) in exp_eta.iter_mut().zip(raw_eta.iter()) {
+                    *dst = re.clamp(-700.0, 700.0).exp();
                 }
+                let mut risk_sum = 0.0;
+                for r in 0..n {
+                    risk_sum += exp_eta[r];
+                    inv_risk_event[r] = if event_sorted[r] == 1 && risk_sum > 0.0 {
+                        1.0 / risk_sum
+                    } else {
+                        0.0
+                    };
+                }
+                eta_dirty = false;
+            }
 
-                if event[i] == 1 && risk_sum > 0.0 {
-                    for (k, &j) in indices.iter().enumerate() {
-                        let x_bar = weighted_x[k] / risk_sum;
-                        let x_sq_bar = weighted_xx[k] / risk_sum;
-                        gradient[k] += x_std[i * p + j] - x_bar;
-                        hessian_diag[k] += x_sq_bar - x_bar * x_bar;
+            let xg = &x_by_group[g];
+            let grad = &mut gradient[..g_len];
+            let hess = &mut hessian_diag[..g_len];
+            let wx = &mut weighted_x[..g_len];
+            let wxx = &mut weighted_xx[..g_len];
+            grad.fill(0.0);
+            hess.fill(0.0);
+            wx.fill(0.0);
+            wxx.fill(0.0);
+
+            if g_len == 1 {
+                let mut g0 = 0.0;
+                let mut h0 = 0.0;
+                let mut wx0 = 0.0;
+                let mut wxx0 = 0.0;
+                for r in 0..n {
+                    let xval = xg[r];
+                    let w = exp_eta[r];
+                    let wx_inc = w * xval;
+                    wx0 += wx_inc;
+                    wxx0 += wx_inc * xval;
+
+                    let inv_r = inv_risk_event[r];
+                    if inv_r > 0.0 {
+                        let x_bar = wx0 * inv_r;
+                        let x_sq_bar = wxx0 * inv_r;
+                        g0 += xval - x_bar;
+                        h0 += x_sq_bar - x_bar * x_bar;
+                    }
+                }
+                grad[0] = g0;
+                hess[0] = h0;
+            } else {
+                for r in 0..n {
+                    let x_row = &xg[r * g_len..(r + 1) * g_len];
+                    let w = exp_eta[r];
+                    for k in 0..g_len {
+                        let xval = x_row[k];
+                        let wx_inc = w * xval;
+                        wx[k] += wx_inc;
+                        wxx[k] += wx_inc * xval;
+                    }
+
+                    let inv_r = inv_risk_event[r];
+                    if inv_r > 0.0 {
+                        for k in 0..g_len {
+                            let x_bar = wx[k] * inv_r;
+                            let x_sq_bar = wxx[k] * inv_r;
+                            grad[k] += x_row[k] - x_bar;
+                            hess[k] += x_sq_bar - x_bar * x_bar;
+                        }
                     }
                 }
             }
 
-            let z: Vec<f64> = indices
-                .iter()
-                .enumerate()
-                .map(|(k, &j)| {
-                    let h = hessian_diag[k].max(crate::constants::DIVISION_FLOOR);
-                    beta[j] + gradient[k] / h
-                })
-                .collect();
+            let z = &mut z_buf[..g_len];
+            let mut hess_sum = 0.0;
+            for (k, &j) in indices.iter().enumerate() {
+                let h = hess[k].max(crate::constants::DIVISION_FLOOR);
+                z[k] = beta[j] + grad[k] / h;
+                hess_sum += hess[k];
+            }
 
-            let avg_hessian: f64 =
-                hessian_diag.iter().sum::<f64>() / hessian_diag.len().max(1) as f64;
+            let avg_hessian = hess_sum / g_len as f64;
             let group_lambda = config.lambda * group_weights[g]
                 / avg_hessian.max(crate::constants::DIVISION_FLOOR);
 
-            let new_beta_group = group_soft_threshold(&z, group_lambda);
+            let new_bg = &mut new_beta_group[..g_len];
+            group_soft_threshold_into(z, group_lambda, new_bg);
 
+            let mut any_changed = false;
             for (k, &j) in indices.iter().enumerate() {
-                beta[j] = new_beta_group[k].clamp(-10.0, 10.0);
+                let new_val = new_bg[k].clamp(-10.0, 10.0);
+                let delta = new_val - beta[j];
+                deltas[k] = delta;
+                if delta != 0.0 {
+                    beta[j] = new_val;
+                    max_change = max_change.max(delta.abs());
+                    any_changed = true;
+                }
+            }
+
+            if any_changed {
+                let d_slice = &deltas[..g_len];
+                for (eta_r, x_row) in raw_eta.iter_mut().zip(xg.chunks_exact(g_len)) {
+                    let mut inc = 0.0;
+                    for k in 0..g_len {
+                        inc += x_row[k] * d_slice[k];
+                    }
+                    *eta_r += inc;
+                }
+                eta_dirty = true;
             }
         }
-
-        let max_change: f64 = beta
-            .iter()
-            .zip(beta_old.iter())
-            .map(|(&b, &bo)| (b - bo).abs())
-            .fold(0.0, f64::max);
 
         if max_change < config.tol {
             converged = true;
@@ -288,25 +397,20 @@ pub fn group_lasso_cox(
         .count();
 
     let mut log_likelihood = 0.0;
-    let eta: Vec<f64> = (0..n)
-        .map(|i| {
-            let mut e = 0.0;
-            for j in 0..p {
-                e += covariates[i * p + j] * beta[j];
-            }
-            e
-        })
-        .collect();
-
     let mut risk_sum = 0.0;
     for &i in &sorted_indices {
-        risk_sum += eta[i].exp();
+        let row = &covariates[i * p..(i + 1) * p];
+        let mut eta_i = 0.0;
+        for (&xval, &b) in row.iter().zip(beta.iter()) {
+            eta_i += xval * b;
+        }
+        risk_sum += eta_i.exp();
         if event[i] == 1 && risk_sum > 0.0 {
-            log_likelihood += eta[i] - risk_sum.ln();
+            log_likelihood += eta_i - risk_sum.ln();
         }
     }
 
-    Ok(GroupLassoResult {
+    GroupLassoResult {
         coefficients: beta,
         selected_groups,
         group_norms,
@@ -316,5 +420,5 @@ pub fn group_lasso_cox(
         lambda: config.lambda,
         n_groups,
         df,
-    })
+    }
 }

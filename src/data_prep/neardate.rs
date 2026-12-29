@@ -1,11 +1,179 @@
 #[cfg(feature = "python")]
 use super::id_value::IdValue;
-use super::id_value::SubjectId;
+use super::id_value::{FastKey, FxHashMap, FxHasher, SubjectId};
 use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::validation::validate_length;
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
-use std::collections::HashMap;
+use rayon::prelude::*;
+use std::hash::{Hash, Hasher};
+
+#[inline]
+fn hash_str_fx(s: &str) -> u64 {
+    let mut h = FxHasher::default();
+    s.hash(&mut h);
+    h.finish()
+}
+
+fn partition_str_chunks<const PARTS: usize, const SHIFT: u32>(
+    keys: &[&str],
+    filter: Option<&[f64]>,
+) -> Vec<[Vec<u32>; PARTS]> {
+    let n = keys.len();
+    let chunk_size = 8192usize;
+    let init_cap = chunk_size / PARTS + 32;
+    (0..n.div_ceil(chunk_size))
+        .into_par_iter()
+        .map(|c| {
+            let start = c * chunk_size;
+            let end = (start + chunk_size).min(n);
+            let mut buckets: [Vec<u32>; PARTS] =
+                std::array::from_fn(|_| Vec::with_capacity(init_cap));
+            for row in start..end {
+                if filter.is_none_or(|y| !y[row].is_nan()) {
+                    buckets[(hash_str_fx(keys[row]) >> SHIFT) as usize].push(row as u32);
+                }
+            }
+            buckets
+        })
+        .collect()
+}
+
+fn build_csr_from_pairs(
+    counts: &[u32],
+    pairs: impl IntoIterator<Item = (u32, usize)>,
+    y2: &[f64],
+) -> (Vec<usize>, Vec<(f64, usize)>) {
+    let ng = counts.len();
+    let mut offsets = Vec::with_capacity(ng + 1);
+    let mut total = 0usize;
+    for &c in counts {
+        offsets.push(total);
+        total += c as usize;
+    }
+    offsets.push(total);
+    let mut cursor = offsets[..ng].to_vec();
+    let mut pool = vec![(0.0_f64, 0usize); total];
+    for (g, row) in pairs {
+        let pos = cursor[g as usize];
+        cursor[g as usize] = pos + 1;
+        pool[pos] = (y2[row], row);
+    }
+    for g in 0..ng {
+        let (s, e) = (offsets[g], offsets[g + 1]);
+        if e - s > 1 {
+            pool[s..e].sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        }
+    }
+    (offsets, pool)
+}
+
+/// 16-partition L1/L2-cache parallel hash join for large string subject sets.
+fn neardate_strings_parallel(
+    s1: &[&str],
+    y1: &[f64],
+    s2: &[&str],
+    y2: &[f64],
+    best: NeardateBest,
+) -> SurvivalResult<Vec<Option<usize>>> {
+    const PARTS: usize = 16;
+    const SHIFT: u32 = 60;
+    let (ref_chunks, q_chunks) = rayon::join(
+        || partition_str_chunks::<PARTS, SHIFT>(s2, Some(y2)),
+        || partition_str_chunks::<PARTS, SHIFT>(s1, None),
+    );
+
+    type PartitionResult = (bool, Vec<(u32, Option<usize>)>);
+    let part_results: Vec<PartitionResult> = (0..PARTS)
+        .into_par_iter()
+        .map(|p| {
+            let ref_len: usize = ref_chunks.iter().map(|c| c[p].len()).sum();
+            let q_len: usize = q_chunks.iter().map(|c| c[p].len()).sum();
+            if ref_len == 0 || q_len == 0 {
+                return (false, Vec::new());
+            }
+
+            let mut map: FxHashMap<&str, u32> =
+                FxHashMap::with_capacity_and_hasher(ref_len, Default::default());
+            let mut counts: Vec<u32> = Vec::with_capacity(ref_len);
+            let mut first_row: Vec<u32> = Vec::with_capacity(ref_len);
+            let mut ref_rows_local: Vec<(u32, usize)> = Vec::new();
+            let mut any_multi = false;
+
+            for chunk in &ref_chunks {
+                for &row_u32 in &chunk[p] {
+                    let row = row_u32 as usize;
+                    let key = s2[row];
+                    match map.get(key) {
+                        None => {
+                            let ng = counts.len() as u32;
+                            map.insert(key, ng);
+                            counts.push(1);
+                            first_row.push(row_u32);
+                            if any_multi {
+                                ref_rows_local.push((ng, row));
+                            }
+                        }
+                        Some(&g) => {
+                            if !any_multi {
+                                any_multi = true;
+                                ref_rows_local.reserve(ref_len);
+                                for (prev_g, &fr) in first_row.iter().enumerate() {
+                                    ref_rows_local.push((prev_g as u32, fr as usize));
+                                }
+                            }
+                            counts[g as usize] += 1;
+                            ref_rows_local.push((g, row));
+                        }
+                    }
+                }
+            }
+
+            let csr = any_multi.then(|| build_csr_from_pairs(&counts, ref_rows_local, y2));
+            let mut matched = false;
+            let mut answers = Vec::with_capacity(q_len);
+            for chunk in &q_chunks {
+                for &q_u32 in &chunk[p] {
+                    let q = q_u32 as usize;
+                    if let Some(&g) = map.get(s1[q]) {
+                        matched = true;
+                        let date = y1[q];
+                        if !date.is_nan() {
+                            let ans = match &csr {
+                                None => {
+                                    let r = first_row[g as usize] as usize;
+                                    match_single(y2[r], r, date, best)
+                                }
+                                Some((offsets, pool)) => lookup_sorted(
+                                    &pool[offsets[g as usize]..offsets[g as usize + 1]],
+                                    date,
+                                    best,
+                                ),
+                            };
+                            if ans.is_some() {
+                                answers.push((q_u32, ans));
+                            }
+                        }
+                    }
+                }
+            }
+            (matched, answers)
+        })
+        .collect();
+
+    if !part_results.iter().any(|(m, _)| *m) {
+        return Err(SurvivalError::invalid_input(
+            "No valid entries in data set 2",
+        ));
+    }
+    let mut out = vec![None; s1.len()];
+    for (_, answers) in part_results {
+        for (q, ans) in answers {
+            out[q as usize] = ans;
+        }
+    }
+    Ok(out)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NeardateBest {
@@ -25,6 +193,143 @@ impl NeardateBest {
     }
 }
 
+#[inline]
+fn lookup_sorted(rows: &[(f64, usize)], date: f64, best: NeardateBest) -> Option<usize> {
+    if rows.len() == 1 {
+        let (d, r) = rows[0];
+        return match best {
+            NeardateBest::After => (d >= date).then_some(r),
+            NeardateBest::Prior => (d <= date).then_some(r),
+        };
+    }
+    match best {
+        NeardateBest::After => {
+            let pos = rows.partition_point(|(d, _)| *d < date);
+            rows.get(pos).map(|(_, row)| *row)
+        }
+        NeardateBest::Prior => {
+            let pos = rows.partition_point(|(d, _)| *d <= date);
+            pos.checked_sub(1).map(|p| rows[p].1)
+        }
+    }
+}
+
+#[inline]
+fn match_single(cand_date: f64, cand_row: usize, date: f64, best: NeardateBest) -> Option<usize> {
+    match best {
+        NeardateBest::After => (cand_date >= date).then_some(cand_row),
+        NeardateBest::Prior => (cand_date <= date).then_some(cand_row),
+    }
+}
+
+fn dense_bounds<I: SubjectId>(ids: &[I], max_span: usize) -> Option<(i64, usize)> {
+    if ids.is_empty() {
+        return None;
+    }
+    let (mut low, mut high) = (i64::MAX, i64::MIN);
+    for id in ids {
+        let k = id.integer_key()?;
+        low = low.min(k);
+        high = high.max(k);
+    }
+    let span = usize::try_from(high.checked_sub(low)?).ok()?;
+    (span <= max_span).then_some((low, span + 1))
+}
+
+fn build_and_sort_csr(
+    n_groups: usize,
+    counts: &[u32],
+    row_group: &[u32],
+    y2: &[f64],
+) -> (Vec<usize>, Vec<(f64, usize)>) {
+    let mut offsets = Vec::with_capacity(n_groups + 1);
+    let mut total = 0usize;
+    for &c in counts {
+        offsets.push(total);
+        total += c as usize;
+    }
+    offsets.push(total);
+
+    let mut cursor = offsets[..n_groups].to_vec();
+    let mut pool = vec![(0.0_f64, 0usize); total];
+    for (row, &g) in row_group.iter().enumerate() {
+        if g != u32::MAX {
+            let pos = cursor[g as usize];
+            cursor[g as usize] = pos + 1;
+            pool[pos] = (y2[row], row);
+        }
+    }
+
+    if total >= 16_384 && n_groups >= 64 {
+        // Sort multi-element buckets in parallel by splitting pool into slices per bucket.
+        let mut slices: Vec<&mut [(f64, usize)]> = Vec::with_capacity(n_groups);
+        let mut rem = pool.as_mut_slice();
+        for &c in counts {
+            let (head, tail) = rem.split_at_mut(c as usize);
+            if head.len() > 1 {
+                slices.push(head);
+            }
+            rem = tail;
+        }
+        slices.into_par_iter().for_each(|bucket| {
+            bucket.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        });
+    } else {
+        for g in 0..n_groups {
+            let s = offsets[g];
+            let e = offsets[g + 1];
+            if e - s > 1 {
+                pool[s..e].sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            }
+        }
+    }
+    (offsets, pool)
+}
+
+#[inline(always)]
+fn answer_grouped_queries<I: SubjectId>(
+    id1: &[I],
+    y1: &[f64],
+    y2: &[f64],
+    best: NeardateBest,
+    counts: &[u32],
+    first_row: &[u32],
+    row_group: &[u32],
+    any_multi: bool,
+    lookup_g: impl Fn(&I) -> Option<usize>,
+) -> SurvivalResult<Vec<Option<usize>>> {
+    if !id1.iter().any(|id| lookup_g(id).is_some()) {
+        return Err(SurvivalError::invalid_input(
+            "No valid entries in data set 2",
+        ));
+    }
+    if !any_multi {
+        return Ok(id1
+            .iter()
+            .zip(y1)
+            .map(|(id, &date)| {
+                if date.is_nan() {
+                    return None;
+                }
+                let r = first_row[lookup_g(id)?] as usize;
+                match_single(y2[r], r, date, best)
+            })
+            .collect());
+    }
+    let (offsets, pool) = build_and_sort_csr(counts.len(), counts, row_group, y2);
+    Ok(id1
+        .iter()
+        .zip(y1)
+        .map(|(id, &date)| {
+            if date.is_nan() {
+                return None;
+            }
+            let g = lookup_g(id)?;
+            lookup_sorted(&pool[offsets[g]..offsets[g + 1]], date, best)
+        })
+        .collect())
+}
+
 pub fn neardate<I: SubjectId>(
     id1: &[I],
     y1: &[f64],
@@ -35,62 +340,219 @@ pub fn neardate<I: SubjectId>(
     validate_length(id1.len(), y1.len(), "y1")?;
     validate_length(id2.len(), y2.len(), "y2")?;
 
-    let query_keys: Vec<I::Key> = id1.iter().map(SubjectId::key).collect();
-    // A small query set can avoid indexing unrelated reference subjects. For
-    // comparable input sizes, keep the single-pass reference index: preparing
-    // a query index adds hashing and string clones with little work to skip.
-    let restrict_reference = id1.len() <= id2.len() / 16;
-    let mut by_id: HashMap<I::Key, Vec<(f64, usize)>> = HashMap::new();
-    if restrict_reference {
-        for key in &query_keys {
-            by_id.entry(key.clone()).or_default();
-        }
-    }
-    for (row, (id, &date)) in id2.iter().zip(y2).enumerate() {
-        if !date.is_nan() {
-            if restrict_reference {
-                if let Some(rows) = by_id.get_mut(&id.key()) {
-                    rows.push((date, row));
-                }
-            } else {
-                by_id.entry(id.key()).or_default().push((date, row));
-            }
-        }
-    }
-    if !query_keys
-        .iter()
-        .any(|key| by_id.get(key).is_some_and(|rows| !rows.is_empty()))
-    {
+    let (n1, n2) = (id1.len(), id2.len());
+    if n1 == 0 || n2 == 0 {
         return Err(SurvivalError::invalid_input(
             "No valid entries in data set 2",
         ));
     }
-    for rows in by_id.values_mut() {
-        // NaNs were removed above. Numeric comparison keeps -0 and +0 tied;
-        // stable sorting preserves the first/last reference row chosen below.
-        rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+
+    // Fast path 1: restricted reference indexing when id1 is much smaller than id2.
+    if n1 <= n2 / 16 {
+        let mut q_map: FxHashMap<FastKey<'_, I::Key>, u32> =
+            FxHashMap::with_capacity_and_hasher(n1, Default::default());
+        let mut query_groups = Vec::with_capacity(n1);
+        let mut n_groups = 0u32;
+        for id in id1 {
+            let g = *q_map.entry(FastKey::of(id)).or_insert_with(|| {
+                let idx = n_groups;
+                n_groups += 1;
+                idx
+            });
+            query_groups.push(g);
+        }
+        let ng = n_groups as usize;
+        let mut counts = vec![0u32; ng];
+        let mut first_row = vec![0u32; ng];
+        let mut matched_rows: Vec<(u32, usize)> = Vec::new();
+        let (mut any_multi, mut any_valid) = (false, false);
+
+        let mut record_hit = |g: u32, row: usize| {
+            let gu = g as usize;
+            if counts[gu] == 0 {
+                first_row[gu] = row as u32;
+            } else {
+                any_multi = true;
+            }
+            counts[gu] += 1;
+            any_valid = true;
+            matched_rows.push((g, row));
+        };
+        if let Some((low, len)) = dense_bounds(id1, n1.saturating_mul(8).max(256)) {
+            let mut table = vec![u32::MAX; len];
+            for (i, id) in id1.iter().enumerate() {
+                table[(id.integer_key().unwrap() - low) as usize] = query_groups[i];
+            }
+            for (row, (id, &date)) in id2.iter().zip(y2).enumerate() {
+                if !date.is_nan()
+                    && let Some(k) = id.integer_key()
+                    && let Some(off) = k.checked_sub(low).and_then(|d| usize::try_from(d).ok())
+                    && let Some(&g) = table.get(off)
+                    && g != u32::MAX
+                {
+                    record_hit(g, row);
+                }
+            }
+        } else {
+            for (row, (id, &date)) in id2.iter().zip(y2).enumerate() {
+                if !date.is_nan()
+                    && let Some(&g) = q_map.get(&FastKey::of(id))
+                {
+                    record_hit(g, row);
+                }
+            }
+        }
+        if !any_valid {
+            return Err(SurvivalError::invalid_input(
+                "No valid entries in data set 2",
+            ));
+        }
+        let csr = any_multi.then(|| build_csr_from_pairs(&counts, matched_rows, y2));
+        return Ok(query_groups
+            .iter()
+            .zip(y1)
+            .map(|(&g, &date)| {
+                let gu = g as usize;
+                if date.is_nan() || counts[gu] == 0 {
+                    return None;
+                }
+                match &csr {
+                    None => {
+                        let r = first_row[gu] as usize;
+                        match_single(y2[r], r, date, best)
+                    }
+                    Some((offsets, pool)) => {
+                        lookup_sorted(&pool[offsets[gu]..offsets[gu + 1]], date, best)
+                    }
+                }
+            })
+            .collect());
     }
 
-    Ok(query_keys
-        .iter()
-        .zip(y1)
-        .map(|(key, &date)| {
+    // Fast path 2: dense integer keys in id2 (zero HashMap, zero per-subject Vecs).
+    if let Some((low, len)) = dense_bounds(id2, n2.saturating_mul(4).max(256)) {
+        let mut table = vec![u32::MAX; len];
+        let (mut counts, mut first_row, mut row_group) = (Vec::new(), Vec::new(), Vec::new());
+        let mut any_multi = false;
+        for (row, (id, &date)) in id2.iter().zip(y2).enumerate() {
             if date.is_nan() {
-                return None;
-            }
-            let rows = by_id.get(key)?;
-            match best {
-                NeardateBest::After => {
-                    let position = rows.partition_point(|(d, _)| *d < date);
-                    rows.get(position).map(|(_, row)| *row)
+                if any_multi {
+                    row_group.push(u32::MAX);
                 }
-                NeardateBest::Prior => {
-                    let position = rows.partition_point(|(d, _)| *d <= date);
-                    position.checked_sub(1).map(|p| rows[p].1)
+                continue;
+            }
+            let slot = (id.integer_key().unwrap() - low) as usize;
+            let g = table[slot];
+            if g == u32::MAX {
+                let ng = counts.len() as u32;
+                table[slot] = ng;
+                counts.push(1);
+                first_row.push(row as u32);
+                if any_multi {
+                    row_group.push(ng);
+                }
+            } else {
+                if !any_multi {
+                    any_multi = true;
+                    row_group = vec![u32::MAX; n2];
+                    for (prev_g, &fr) in first_row.iter().enumerate() {
+                        row_group[fr as usize] = prev_g as u32;
+                    }
+                    row_group.truncate(row);
+                }
+                counts[g as usize] += 1;
+                row_group.push(g);
+            }
+        }
+        return answer_grouped_queries(
+            id1,
+            y1,
+            y2,
+            best,
+            &counts,
+            &first_row,
+            &row_group,
+            any_multi,
+            |id| {
+                let k = id.integer_key()?;
+                let off = usize::try_from(k.checked_sub(low)?).ok()?;
+                let g = *table.get(off)?;
+                (g != u32::MAX).then_some(g as usize)
+            },
+        );
+    }
+
+    // Fast path 3: large string inputs -> 16-partition parallel L1/L2 hash join.
+    if n1 >= 32_768
+        && n2 >= 32_768
+        && n1 <= u32::MAX as usize
+        && n2 <= u32::MAX as usize
+        && id1[0].str_key().is_some()
+        && id2[0].str_key().is_some()
+        && let (Some(s1), Some(s2)) = (
+            id1.iter()
+                .map(SubjectId::str_key)
+                .collect::<Option<Vec<_>>>(),
+            id2.iter()
+                .map(SubjectId::str_key)
+                .collect::<Option<Vec<_>>>(),
+        )
+    {
+        return neardate_strings_parallel(&s1, y1, &s2, y2, best);
+    }
+
+    // General path (strings, sparse ints, IdValue): borrowed-key FxHashMap + flat CSR.
+    let cap = n2.min(1 << 17);
+    let mut map: FxHashMap<FastKey<'_, I::Key>, u32> =
+        FxHashMap::with_capacity_and_hasher(cap, Default::default());
+    let mut counts: Vec<u32> = Vec::with_capacity(cap);
+    let mut first_row: Vec<u32> = Vec::with_capacity(cap);
+    let mut row_group: Vec<u32> = Vec::new();
+    let mut any_multi = false;
+
+    for (row, (id, &date)) in id2.iter().zip(y2).enumerate() {
+        if date.is_nan() {
+            if any_multi {
+                row_group.push(u32::MAX);
+            }
+            continue;
+        }
+        let key = FastKey::of(id);
+        match map.get(&key) {
+            None => {
+                let ng = counts.len() as u32;
+                map.insert(key, ng);
+                counts.push(1);
+                first_row.push(row as u32);
+                if any_multi {
+                    row_group.push(ng);
                 }
             }
-        })
-        .collect())
+            Some(&g) => {
+                if !any_multi {
+                    any_multi = true;
+                    row_group = vec![u32::MAX; n2];
+                    for (prev_g, &fr) in first_row.iter().enumerate() {
+                        row_group[fr as usize] = prev_g as u32;
+                    }
+                    row_group.truncate(row);
+                }
+                counts[g as usize] += 1;
+                row_group.push(g);
+            }
+        }
+    }
+    answer_grouped_queries(
+        id1,
+        y1,
+        y2,
+        best,
+        &counts,
+        &first_row,
+        &row_group,
+        any_multi,
+        |id| map.get(&FastKey::of(id)).map(|&g| g as usize),
+    )
 }
 
 #[doc = " Subject ids from Python: an int64 array is read without per-element"]

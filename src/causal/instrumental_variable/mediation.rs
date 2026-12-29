@@ -1,4 +1,3 @@
-
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct MediationSurvivalConfig {
@@ -72,138 +71,131 @@ pub fn mediation_survival(
         ));
     }
 
-    let p_cov = if covariates.is_empty() {
-        0
-    } else {
-        covariates.len() / n
-    };
+    let _ = &covariates;
+    let config = config.clone();
 
-    let (alpha, _alpha_se) = fit_mediator_model(&treatment, &mediator, &covariates, n, p_cov);
+    Ok(crate::causal::detach_gil(move || {
+        let mut sorted_indices: Vec<usize> = (0..n).collect();
+        sorted_indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
 
-    let (beta_total, _beta_total_se) = fit_outcome_model(
-        &time,
-        &event,
-        &treatment,
-        None,
-        &covariates,
-        n,
-        p_cov,
-        config.max_iter,
-    );
+        let event_sorted: Vec<i32> = sorted_indices.iter().map(|&i| event[i]).collect();
+        let treat_sorted: Vec<f64> = sorted_indices.iter().map(|&i| treatment[i]).collect();
+        let med_sorted: Vec<f64> = sorted_indices.iter().map(|&i| mediator[i]).collect();
 
-    let (beta_direct, gamma, _) = fit_outcome_model_with_mediator(
-        &time,
-        &event,
-        &treatment,
-        &mediator,
-        &covariates,
-        n,
-        p_cov,
-        config.max_iter,
-    );
-
-    let total_effect = beta_total;
-    let direct_effect = beta_direct;
-    let indirect_effect = alpha * gamma;
-
-    let proportion_mediated = if total_effect.abs() > crate::constants::DIVISION_FLOOR {
-        (indirect_effect / total_effect).clamp(-1.0, 2.0)
-    } else {
-        0.0
-    };
-
-    let mut rng = crate::internal::rng::Rng::new();
-    if let Some(seed) = config.seed {
-        rng.seed(seed);
-    }
-
-    let mut total_effects = Vec::new();
-    let mut direct_effects = Vec::new();
-    let mut indirect_effects = Vec::new();
-
-    for _ in 0..config.n_bootstrap {
-        let boot_indices: Vec<usize> = (0..n).map(|_| rng.usize(0..n)).collect();
-
-        let boot_time: Vec<f64> = boot_indices.iter().map(|&i| time[i]).collect();
-        let boot_event: Vec<i32> = boot_indices.iter().map(|&i| event[i]).collect();
-        let boot_treatment: Vec<f64> = boot_indices.iter().map(|&i| treatment[i]).collect();
-        let boot_mediator: Vec<f64> = boot_indices.iter().map(|&i| mediator[i]).collect();
-        let cov_ref = &covariates;
-        let boot_cov: Vec<f64> = if p_cov > 0 {
-            boot_indices
-                .iter()
-                .flat_map(|&i| (0..p_cov).map(move |j| cov_ref[i * p_cov + j]))
-                .collect()
+        let is_binary_treat = treat_sorted.iter().all(|&t| t == 0.0 || t == 1.0);
+        let unit_counts = vec![1u32; n];
+        let alpha = fit_mediator_alpha_weighted(&treat_sorted, &med_sorted, &unit_counts, n);
+        let beta_total = if is_binary_treat {
+            fit_outcome_binary_weighted(&event_sorted, &treat_sorted, &unit_counts, config.max_iter)
         } else {
-            vec![]
+            fit_outcome_weighted(&event_sorted, &treat_sorted, &unit_counts, config.max_iter)
+        };
+        let (beta_direct, gamma) = fit_outcome_with_mediator_weighted(
+            &event_sorted,
+            &treat_sorted,
+            &med_sorted,
+            &unit_counts,
+            config.max_iter,
+        );
+
+        let total_effect = beta_total;
+        let direct_effect = beta_direct;
+        let indirect_effect = alpha * gamma;
+
+        let proportion_mediated = if total_effect.abs() > crate::constants::DIVISION_FLOOR {
+            (indirect_effect / total_effect).clamp(-1.0, 2.0)
+        } else {
+            0.0
         };
 
-        let (boot_alpha, _) =
-            fit_mediator_model(&boot_treatment, &boot_mediator, &boot_cov, n, p_cov);
-        let (boot_total, _) = fit_outcome_model(
-            &boot_time,
-            &boot_event,
-            &boot_treatment,
-            None,
-            &boot_cov,
-            n,
-            p_cov,
-            50,
-        );
-        let (boot_direct, boot_gamma, _) = fit_outcome_model_with_mediator(
-            &boot_time,
-            &boot_event,
-            &boot_treatment,
-            &boot_mediator,
-            &boot_cov,
-            n,
-            p_cov,
-            50,
-        );
+        let base_seed = config
+            .seed
+            .unwrap_or_else(|| crate::internal::rng::Rng::new().usize(..) as u64);
 
-        total_effects.push(boot_total);
-        direct_effects.push(boot_direct);
-        indirect_effects.push(boot_alpha * boot_gamma);
-    }
+        // Pre-sort subjects once so each bootstrap uses O(n) frequency counts directly
+        // without sorting or expanding duplicated rows!
+        let run_boot = |b: usize| {
+            let b_seed = base_seed.wrapping_add((b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut rng = crate::internal::rng::Rng::with_seed(b_seed);
+            let mut counts = vec![0u32; n];
+            for _ in 0..n {
+                counts[rng.usize(0..n)] += 1;
+            }
 
-    let total_se = std_dev(&total_effects);
-    let direct_se = std_dev(&direct_effects);
-    let indirect_se = std_dev(&indirect_effects);
+            let boot_alpha = fit_mediator_alpha_weighted(&treat_sorted, &med_sorted, &counts, n);
+            let boot_total = if is_binary_treat {
+                fit_outcome_binary_weighted(&event_sorted, &treat_sorted, &counts, 50)
+            } else {
+                fit_outcome_weighted(&event_sorted, &treat_sorted, &counts, 50)
+            };
+            let (boot_direct, boot_gamma) = fit_outcome_with_mediator_weighted(
+                &event_sorted,
+                &treat_sorted,
+                &med_sorted,
+                &counts,
+                50,
+            );
 
-    let total_z = if total_se > crate::constants::DIVISION_FLOOR {
-        total_effect / total_se
-    } else {
-        0.0
-    };
-    let direct_z = if direct_se > crate::constants::DIVISION_FLOOR {
-        direct_effect / direct_se
-    } else {
-        0.0
-    };
-    let indirect_z = if indirect_se > crate::constants::DIVISION_FLOOR {
-        indirect_effect / indirect_se
-    } else {
-        0.0
-    };
+            (boot_total, boot_direct, boot_alpha * boot_gamma)
+        };
+        let boot_results: Vec<(f64, f64, f64)> =
+            if config.n_bootstrap >= 8 && config.n_bootstrap * n >= 2048 {
+                (0..config.n_bootstrap)
+                    .into_par_iter()
+                    .map(run_boot)
+                    .collect()
+            } else {
+                (0..config.n_bootstrap).map(run_boot).collect()
+            };
 
-    let total_pvalue = 2.0 * normal_sf(total_z.abs());
-    let direct_pvalue = 2.0 * normal_sf(direct_z.abs());
-    let indirect_pvalue = 2.0 * normal_sf(indirect_z.abs());
+        let mut total_effects = Vec::with_capacity(boot_results.len());
+        let mut direct_effects = Vec::with_capacity(boot_results.len());
+        let mut indirect_effects = Vec::with_capacity(boot_results.len());
+        for (t, d, ind) in boot_results {
+            total_effects.push(t);
+            direct_effects.push(d);
+            indirect_effects.push(ind);
+        }
 
-    Ok(MediationSurvivalResult {
-        total_effect,
-        direct_effect,
-        indirect_effect,
-        proportion_mediated,
-        total_se,
-        direct_se,
-        indirect_se,
-        total_pvalue,
-        direct_pvalue,
-        indirect_pvalue,
-        treatment_to_mediator: alpha,
-        mediator_to_outcome: gamma,
-    })
+        let total_se = std_dev(&total_effects);
+        let direct_se = std_dev(&direct_effects);
+        let indirect_se = std_dev(&indirect_effects);
+
+        let total_z = if total_se > crate::constants::DIVISION_FLOOR {
+            total_effect / total_se
+        } else {
+            0.0
+        };
+        let direct_z = if direct_se > crate::constants::DIVISION_FLOOR {
+            direct_effect / direct_se
+        } else {
+            0.0
+        };
+        let indirect_z = if indirect_se > crate::constants::DIVISION_FLOOR {
+            indirect_effect / indirect_se
+        } else {
+            0.0
+        };
+
+        let total_pvalue = 2.0 * normal_sf(total_z.abs());
+        let direct_pvalue = 2.0 * normal_sf(direct_z.abs());
+        let indirect_pvalue = 2.0 * normal_sf(indirect_z.abs());
+
+        MediationSurvivalResult {
+            total_effect,
+            direct_effect,
+            indirect_effect,
+            proportion_mediated,
+            total_se,
+            direct_se,
+            indirect_se,
+            total_pvalue,
+            direct_pvalue,
+            indirect_pvalue,
+            treatment_to_mediator: alpha,
+            mediator_to_outcome: gamma,
+        }
+    }))
 }
 
 fn std_dev(values: &[f64]) -> f64 {
@@ -215,118 +207,211 @@ fn std_dev(values: &[f64]) -> f64 {
     var.sqrt()
 }
 
-fn fit_mediator_model(
+fn fit_mediator_alpha_weighted(
     treatment: &[f64],
     mediator: &[f64],
-    _covariates: &[f64],
-    n: usize,
-    _p_cov: usize,
-) -> (f64, f64) {
-    let mut alpha = 0.0;
-
-    let treatment_mean = treatment.iter().sum::<f64>() / n as f64;
-    let mediator_mean = mediator.iter().sum::<f64>() / n as f64;
+    counts: &[u32],
+    total_n: usize,
+) -> f64 {
+    if total_n == 0 {
+        return 0.0;
+    }
+    let inv_n = 1.0 / total_n as f64;
+    let mut sum_t = 0.0;
+    let mut sum_m = 0.0;
+    for pos in 0..counts.len() {
+        let c = counts[pos];
+        if c == 0 {
+            continue;
+        }
+        let cf = c as f64;
+        sum_t += cf * treatment[pos];
+        sum_m += cf * mediator[pos];
+    }
+    let mean_t = sum_t * inv_n;
+    let mean_m = sum_m * inv_n;
 
     let mut cov_tm = 0.0;
     let mut var_t = 0.0;
-
-    for i in 0..n {
-        let t_centered = treatment[i] - treatment_mean;
-        let m_centered = mediator[i] - mediator_mean;
-        cov_tm += t_centered * m_centered;
-        var_t += t_centered * t_centered;
+    for pos in 0..counts.len() {
+        let c = counts[pos];
+        if c == 0 {
+            continue;
+        }
+        let cf = c as f64;
+        let tc = treatment[pos] - mean_t;
+        let mc = mediator[pos] - mean_m;
+        cov_tm += cf * tc * mc;
+        var_t += cf * tc * tc;
     }
 
     if var_t > crate::constants::DIVISION_FLOOR {
-        alpha = cov_tm / var_t;
-    }
-
-    let residuals: Vec<f64> = (0..n)
-        .map(|i| mediator[i] - mediator_mean - alpha * (treatment[i] - treatment_mean))
-        .collect();
-
-    let mse = residuals.iter().map(|&r| r * r).sum::<f64>() / n as f64;
-    let alpha_se = if var_t > crate::constants::DIVISION_FLOOR {
-        (mse / var_t).sqrt()
+        cov_tm / var_t
     } else {
-        f64::INFINITY
-    };
-
-    (alpha, alpha_se)
+        0.0
+    }
 }
 
-fn fit_outcome_model(
-    time: &[f64],
-    event: &[i32],
-    treatment: &[f64],
-    _mediator: Option<&[f64]>,
-    _covariates: &[f64],
-    n: usize,
-    _p_cov: usize,
+fn fit_outcome_binary_weighted(
+    event_sorted: &[i32],
+    treatment_sorted: &[f64],
+    counts: &[u32],
     max_iter: usize,
-) -> (f64, f64) {
-    let mut beta = 0.0;
+) -> f64 {
+    // Precompute event-only cumulative treated/control counts so each Newton step uses 1 scalar `exp`.
+    let mut event_terms: Vec<(f64, f64, f64)> = Vec::new();
+    let mut r1 = 0.0;
+    let mut r0 = 0.0;
+    for pos in 0..counts.len() {
+        let c = counts[pos];
+        if c == 0 {
+            continue;
+        }
+        let is_t = treatment_sorted[pos] == 1.0;
+        if event_sorted[pos] == 1 {
+            let ti = treatment_sorted[pos];
+            for _ in 0..c {
+                if is_t {
+                    r1 += 1.0;
+                } else {
+                    r0 += 1.0;
+                }
+                event_terms.push((r1, r0, ti));
+            }
+        } else if is_t {
+            r1 += c as f64;
+        } else {
+            r0 += c as f64;
+        }
+    }
+    if event_terms.is_empty() {
+        return 0.0;
+    }
 
-    let mut sorted_indices: Vec<usize> = (0..n).collect();
-    sorted_indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
+    let mut beta = 0.0_f64;
+    for _ in 0..max_iter {
+        let exp_beta = beta.clamp(-700.0, 700.0).exp();
+        let mut gradient = 0.0;
+        let mut hessian = 0.0;
+        for &(er1, er0, ti) in &event_terms {
+            let w1 = exp_beta * er1;
+            let risk_sum = w1 + er0;
+            if risk_sum > 0.0 {
+                let t_bar = w1 / risk_sum;
+                gradient += ti - t_bar;
+                hessian += t_bar * (1.0 - t_bar);
+            }
+        }
+        if hessian.abs() > crate::constants::DIVISION_FLOOR {
+            let new_beta = (beta + gradient / hessian).clamp(-10.0, 10.0);
+            let change = (new_beta - beta).abs();
+            beta = new_beta;
+            if change < 1e-10 {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    beta
+}
+
+fn fit_outcome_weighted(
+    event_sorted: &[i32],
+    treatment_sorted: &[f64],
+    counts: &[u32],
+    max_iter: usize,
+) -> f64 {
+    let mut last_event = 0usize;
+    let mut any_event = false;
+    for (pos, (&ev, &c)) in event_sorted.iter().zip(counts.iter()).enumerate() {
+        if ev == 1 && c > 0 {
+            last_event = pos;
+            any_event = true;
+        }
+    }
+    if !any_event {
+        return 0.0;
+    }
+    let n_active = last_event + 1;
+    let mut beta = 0.0_f64;
 
     for _ in 0..max_iter {
-        let eta: Vec<f64> = (0..n)
-            .map(|i| (beta * treatment[i]).clamp(-700.0, 700.0))
-            .collect();
-        let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
-
         let mut gradient = 0.0;
         let mut hessian = 0.0;
         let mut risk_sum = 0.0;
         let mut weighted_t = 0.0;
         let mut weighted_tt = 0.0;
 
-        for &i in &sorted_indices {
-            risk_sum += exp_eta[i];
-            weighted_t += exp_eta[i] * treatment[i];
-            weighted_tt += exp_eta[i] * treatment[i] * treatment[i];
+        for pos in 0..n_active {
+            let c = counts[pos];
+            if c == 0 {
+                continue;
+            }
+            let ti = treatment_sorted[pos];
+            let exp_e = (beta * ti).clamp(-700.0, 700.0).exp();
+            let wt = exp_e * ti;
+            let wtt = wt * ti;
 
-            if event[i] == 1 && risk_sum > 0.0 {
-                let t_bar = weighted_t / risk_sum;
-                let tt_bar = weighted_tt / risk_sum;
-                gradient += treatment[i] - t_bar;
-                hessian += tt_bar - t_bar * t_bar;
+            if event_sorted[pos] == 1 {
+                for _ in 0..c {
+                    risk_sum += exp_e;
+                    weighted_t += wt;
+                    weighted_tt += wtt;
+                    if risk_sum > 0.0 {
+                        let inv_risk = 1.0 / risk_sum;
+                        let t_bar = weighted_t * inv_risk;
+                        let tt_bar = weighted_tt * inv_risk;
+                        gradient += ti - t_bar;
+                        hessian += tt_bar - t_bar * t_bar;
+                    }
+                }
+            } else {
+                let cf = c as f64;
+                risk_sum += cf * exp_e;
+                weighted_t += cf * wt;
+                weighted_tt += cf * wtt;
             }
         }
 
         if hessian.abs() > crate::constants::DIVISION_FLOOR {
-            beta += gradient / hessian;
-            beta = beta.clamp(-10.0, 10.0);
+            let new_beta = (beta + gradient / hessian).clamp(-10.0, 10.0);
+            let change = (new_beta - beta).abs();
+            beta = new_beta;
+            if change < 1e-10 {
+                break;
+            }
+        } else {
+            break;
         }
     }
 
-    let se = 0.1;
-    (beta, se)
+    beta
 }
 
-fn fit_outcome_model_with_mediator(
-    time: &[f64],
-    event: &[i32],
-    treatment: &[f64],
-    mediator: &[f64],
-    _covariates: &[f64],
-    n: usize,
-    _p_cov: usize,
+fn fit_outcome_with_mediator_weighted(
+    event_sorted: &[i32],
+    treatment_sorted: &[f64],
+    mediator_sorted: &[f64],
+    counts: &[u32],
     max_iter: usize,
-) -> (f64, f64, f64) {
-    let mut beta = 0.0;
-    let mut gamma = 0.0;
-
-    let mut sorted_indices: Vec<usize> = (0..n).collect();
-    sorted_indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
+) -> (f64, f64) {
+    let mut last_event = 0usize;
+    let mut any_event = false;
+    for (pos, (&ev, &c)) in event_sorted.iter().zip(counts.iter()).enumerate() {
+        if ev == 1 && c > 0 {
+            last_event = pos;
+            any_event = true;
+        }
+    }
+    if !any_event {
+        return (0.0, 0.0);
+    }
+    let n_active = last_event + 1;
+    let mut beta = 0.0_f64;
+    let mut gamma = 0.0_f64;
 
     for _ in 0..max_iter {
-        let eta: Vec<f64> = (0..n)
-            .map(|i| (beta * treatment[i] + gamma * mediator[i]).clamp(-700.0, 700.0))
-            .collect();
-        let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
-
         let mut grad_beta = 0.0;
         let mut grad_gamma = 0.0;
         let mut hess_beta = 0.0;
@@ -338,37 +423,62 @@ fn fit_outcome_model_with_mediator(
         let mut weighted_tt = 0.0;
         let mut weighted_mm = 0.0;
 
-        for &i in &sorted_indices {
-            risk_sum += exp_eta[i];
-            weighted_t += exp_eta[i] * treatment[i];
-            weighted_m += exp_eta[i] * mediator[i];
-            weighted_tt += exp_eta[i] * treatment[i] * treatment[i];
-            weighted_mm += exp_eta[i] * mediator[i] * mediator[i];
+        for pos in 0..n_active {
+            let c = counts[pos];
+            if c == 0 {
+                continue;
+            }
+            let ti = treatment_sorted[pos];
+            let mi = mediator_sorted[pos];
+            let exp_e = (beta * ti + gamma * mi).clamp(-700.0, 700.0).exp();
+            let wt = exp_e * ti;
+            let wm = exp_e * mi;
+            let wtt = wt * ti;
+            let wmm = wm * mi;
 
-            if event[i] == 1 && risk_sum > 0.0 {
-                let t_bar = weighted_t / risk_sum;
-                let m_bar = weighted_m / risk_sum;
-                let tt_bar = weighted_tt / risk_sum;
-                let mm_bar = weighted_mm / risk_sum;
+            if event_sorted[pos] == 1 {
+                for _ in 0..c {
+                    risk_sum += exp_e;
+                    weighted_t += wt;
+                    weighted_m += wm;
+                    weighted_tt += wtt;
+                    weighted_mm += wmm;
+                    if risk_sum > 0.0 {
+                        let inv_risk = 1.0 / risk_sum;
+                        let t_bar = weighted_t * inv_risk;
+                        let m_bar = weighted_m * inv_risk;
+                        let tt_bar = weighted_tt * inv_risk;
+                        let mm_bar = weighted_mm * inv_risk;
 
-                grad_beta += treatment[i] - t_bar;
-                grad_gamma += mediator[i] - m_bar;
-                hess_beta += tt_bar - t_bar * t_bar;
-                hess_gamma += mm_bar - m_bar * m_bar;
+                        grad_beta += ti - t_bar;
+                        grad_gamma += mi - m_bar;
+                        hess_beta += tt_bar - t_bar * t_bar;
+                        hess_gamma += mm_bar - m_bar * m_bar;
+                    }
+                }
+            } else {
+                let cf = c as f64;
+                risk_sum += cf * exp_e;
+                weighted_t += cf * wt;
+                weighted_m += cf * wm;
+                weighted_tt += cf * wtt;
+                weighted_mm += cf * wmm;
             }
         }
 
+        let old_beta = beta;
+        let old_gamma = gamma;
         if hess_beta.abs() > crate::constants::DIVISION_FLOOR {
-            beta += grad_beta / hess_beta;
-            beta = beta.clamp(-10.0, 10.0);
+            beta = (beta + grad_beta / hess_beta).clamp(-10.0, 10.0);
+        }
+        if hess_gamma.abs() > crate::constants::DIVISION_FLOOR {
+            gamma = (gamma + grad_gamma / hess_gamma).clamp(-10.0, 10.0);
         }
 
-        if hess_gamma.abs() > crate::constants::DIVISION_FLOOR {
-            gamma += grad_gamma / hess_gamma;
-            gamma = gamma.clamp(-10.0, 10.0);
+        if (beta - old_beta).abs().max((gamma - old_gamma).abs()) < 1e-10 {
+            break;
         }
     }
 
-    let se = 0.1;
-    (beta, gamma, se)
+    (beta, gamma)
 }

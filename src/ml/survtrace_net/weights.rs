@@ -15,10 +15,6 @@ struct StoredWeights {
 
 #[derive(Clone)]
 struct TransformerLayerWeights {
-    query_w: Vec<f32>,
-    query_b: Vec<f32>,
-    key_w: Vec<f32>,
-    key_b: Vec<f32>,
     value_w: Vec<f32>,
     value_b: Vec<f32>,
     output_w: Vec<f32>,
@@ -33,7 +29,6 @@ struct TransformerLayerWeights {
     ln2_beta: Vec<f32>,
     hidden_size: usize,
     intermediate_size: usize,
-    num_heads: usize,
 }
 
 impl std::fmt::Debug for StoredWeights {
@@ -50,176 +45,55 @@ fn extract_weights(
     config: &SurvTraceConfig,
     cat_cardinalities: &[usize],
 ) -> StoredWeights {
-    let mut cat_embeddings = Vec::new();
-    let mut cat_embedding_dims = Vec::new();
-
+    let mut cat_embeddings = Vec::with_capacity(model.cat_embeddings.len());
+    let mut cat_embedding_dims = Vec::with_capacity(model.cat_embeddings.len());
     for (i, emb) in model.cat_embeddings.iter().enumerate() {
-        let w: Vec<f32> = emb
-            .weight
-            .val()
-            .without_autodiff()
-            .into_data()
-            .try_to_vec()
-            .unwrap_or_default();
-        cat_embeddings.push(w);
+        cat_embeddings.push(param_to_vec_f32(&emb.weight));
         cat_embedding_dims.push((
             cat_cardinalities.get(i).copied().unwrap_or(2),
             config.hidden_size,
         ));
     }
 
-    let num_proj_w: Tensor<2> = model.num_projection.weight.val();
-    let num_projection_weights: Vec<f32> = tensor_to_vec_f32(num_proj_w.without_autodiff());
-    let num_projection_bias: Vec<f32> = model
-        .num_projection
-        .bias
-        .as_ref()
-        .map(|b| {
-            b.val()
-                .without_autodiff()
-                .into_data()
-                .try_to_vec()
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
+    let (num_projection_weights, num_projection_bias) =
+        linear_weight_and_bias_f32(&model.num_projection);
     let num_projection_dims = (model.num_num_features.max(1), config.hidden_size);
 
-    let mut transformer_layers = Vec::new();
-    for layer in &model.transformer_layers {
-        let tlw = TransformerLayerWeights {
-            query_w: tensor_to_vec_f32(layer.attention.query.weight.val().without_autodiff()),
-            query_b: layer
-                .attention
-                .query
-                .bias
-                .as_ref()
-                .map(|b| {
-                    b.val()
-                        .without_autodiff()
-                        .into_data()
-                        .try_to_vec()
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default(),
-            key_w: tensor_to_vec_f32(layer.attention.key.weight.val().without_autodiff()),
-            key_b: layer
-                .attention
-                .key
-                .bias
-                .as_ref()
-                .map(|b| {
-                    b.val()
-                        .without_autodiff()
-                        .into_data()
-                        .try_to_vec()
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default(),
-            value_w: tensor_to_vec_f32(layer.attention.value.weight.val().without_autodiff()),
-            value_b: layer
-                .attention
-                .value
-                .bias
-                .as_ref()
-                .map(|b| {
-                    b.val()
-                        .without_autodiff()
-                        .into_data()
-                        .try_to_vec()
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default(),
-            output_w: tensor_to_vec_f32(layer.attention.output.weight.val().without_autodiff()),
-            output_b: layer
-                .attention
-                .output
-                .bias
-                .as_ref()
-                .map(|b| {
-                    b.val()
-                        .without_autodiff()
-                        .into_data()
-                        .try_to_vec()
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default(),
-            intermediate_w: tensor_to_vec_f32(layer.intermediate.weight.val().without_autodiff()),
-            intermediate_b: layer
-                .intermediate
-                .bias
-                .as_ref()
-                .map(|b| {
-                    b.val()
-                        .without_autodiff()
-                        .into_data()
-                        .try_to_vec()
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default(),
-            output_dense_w: tensor_to_vec_f32(layer.output_dense.weight.val().without_autodiff()),
-            output_dense_b: layer
-                .output_dense
-                .bias
-                .as_ref()
-                .map(|b| {
-                    b.val()
-                        .without_autodiff()
-                        .into_data()
-                        .try_to_vec()
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default(),
-            ln1_gamma: layer
-                .layer_norm1_gamma
-                .val()
-                .without_autodiff()
-                .into_data()
-                .try_to_vec()
-                .unwrap_or_default(),
-            ln1_beta: layer
-                .layer_norm1_beta
-                .val()
-                .without_autodiff()
-                .into_data()
-                .try_to_vec()
-                .unwrap_or_default(),
-            ln2_gamma: layer
-                .layer_norm2_gamma
-                .val()
-                .without_autodiff()
-                .into_data()
-                .try_to_vec()
-                .unwrap_or_default(),
-            ln2_beta: layer
-                .layer_norm2_beta
-                .val()
-                .without_autodiff()
-                .into_data()
-                .try_to_vec()
-                .unwrap_or_default(),
-            hidden_size: config.hidden_size,
-            intermediate_size: config.intermediate_size,
-            num_heads: config.num_attention_heads,
-        };
-        transformer_layers.push(tlw);
-    }
+    let transformer_layers = model
+        .transformer_layers
+        .iter()
+        .map(|layer| {
+            let (value_w, value_b) = linear_weight_and_bias_f32(&layer.attention.value);
+            let (output_w, output_b) = linear_weight_and_bias_f32(&layer.attention.output);
+            let (intermediate_w, intermediate_b) = linear_weight_and_bias_f32(&layer.intermediate);
+            let (output_dense_w, output_dense_b) = linear_weight_and_bias_f32(&layer.output_dense);
+            TransformerLayerWeights {
+                value_w,
+                value_b,
+                output_w,
+                output_b,
+                intermediate_w,
+                intermediate_b,
+                output_dense_w,
+                output_dense_b,
+                ln1_gamma: param_to_vec_f32(&layer.layer_norm1_gamma),
+                ln1_beta: param_to_vec_f32(&layer.layer_norm1_beta),
+                ln2_gamma: param_to_vec_f32(&layer.layer_norm2_gamma),
+                ln2_beta: param_to_vec_f32(&layer.layer_norm2_beta),
+                hidden_size: config.hidden_size,
+                intermediate_size: config.intermediate_size,
+            }
+        })
+        .collect();
 
-    let mut output_heads = Vec::new();
-    for head in &model.output_heads {
-        let w: Vec<f32> = tensor_to_vec_f32(head.weight.val().without_autodiff());
-        let b: Vec<f32> = head
-            .bias
-            .as_ref()
-            .map(|bias| {
-                bias.val()
-                    .without_autodiff()
-                    .into_data()
-                    .try_to_vec()
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
-        output_heads.push((w, b, config.hidden_size, config.num_durations));
-    }
+    let output_heads = model
+        .output_heads
+        .iter()
+        .map(|head| {
+            let (w, b) = linear_weight_and_bias_f32(head);
+            (w, b, config.hidden_size, config.num_durations)
+        })
+        .collect();
 
     StoredWeights {
         cat_embeddings,
@@ -236,6 +110,26 @@ fn extract_weights(
     }
 }
 
+struct SurvTraceCpuScratch {
+    hidden: Vec<f64>,
+    buf_a: Vec<f64>,
+    buf_b: Vec<f64>,
+    residual1: Vec<f64>,
+    intermediate: Vec<f64>,
+}
+
+impl SurvTraceCpuScratch {
+    fn new(hidden_size: usize, intermediate_size: usize) -> Self {
+        Self {
+            hidden: vec![0.0; hidden_size],
+            buf_a: Vec::with_capacity(hidden_size),
+            buf_b: Vec::with_capacity(hidden_size),
+            residual1: Vec::with_capacity(hidden_size),
+            intermediate: Vec::with_capacity(intermediate_size),
+        }
+    }
+}
+
 fn predict_with_weights(
     x_cat: Option<&[i64]>,
     x_num: &[f64],
@@ -246,113 +140,153 @@ fn predict_with_weights(
     let hidden_size = weights.hidden_size;
     let num_num = weights.num_num_features;
     let num_cat = weights.num_cat_features;
+    let num_events = weights.num_events;
+    let max_intermediate = weights
+        .transformer_layers
+        .iter()
+        .map(|l| l.intermediate_size)
+        .max()
+        .unwrap_or(hidden_size);
 
-    let mut all_outputs: Vec<Vec<f64>> = vec![Vec::new(); weights.num_events];
+    let per_sample: Vec<Vec<Vec<f64>>> = (0..n)
+        .into_par_iter()
+        .map_init(
+            || SurvTraceCpuScratch::new(hidden_size, max_intermediate),
+            |scratch, i| {
+                scratch.hidden.fill(0.0);
 
-    for i in 0..n {
-        let mut hidden = vec![0.0f64; hidden_size];
-
-        if let Some(cats) = x_cat {
-            for (feat_idx, emb_weights) in weights.cat_embeddings.iter().enumerate() {
-                let (vocab_size, emb_dim) = weights.cat_embedding_dims[feat_idx];
-                let cat_val = cats[i * num_cat + feat_idx] as usize;
-                let cat_val = cat_val.min(vocab_size - 1);
-                for j in 0..emb_dim {
-                    hidden[j] += emb_weights[cat_val * emb_dim + j] as f64;
+                if let Some(cats) = x_cat {
+                    for (feat_idx, emb_weights) in weights.cat_embeddings.iter().enumerate() {
+                        let (vocab_size, emb_dim) = weights.cat_embedding_dims[feat_idx];
+                        let cat_val = (cats[i * num_cat + feat_idx] as usize).min(vocab_size - 1);
+                        let emb_slice = &emb_weights[cat_val * emb_dim..(cat_val + 1) * emb_dim];
+                        for (dst, &ew) in scratch.hidden.iter_mut().zip(emb_slice.iter()) {
+                            *dst += ew as f64;
+                        }
+                    }
                 }
-            }
-        }
 
-        if num_num > 0 {
-            let (in_dim, out_dim) = weights.num_projection_dims;
-            for (j, hidden_j) in hidden.iter_mut().enumerate().take(out_dim) {
-                let mut sum = if !weights.num_projection_bias.is_empty() {
-                    weights.num_projection_bias[j] as f64
-                } else {
-                    0.0
-                };
-                for k in 0..in_dim.min(num_num) {
-                    sum += x_num[i * num_num + k]
-                        * weights.num_projection_weights[j * in_dim + k] as f64;
+                if num_num > 0 {
+                    let (in_dim, out_dim) = weights.num_projection_dims;
+                    let k_len = in_dim.min(num_num);
+                    let x_row = &x_num[i * num_num..i * num_num + k_len];
+                    for (j, hidden_j) in scratch.hidden.iter_mut().enumerate().take(out_dim) {
+                        let mut sum = if !weights.num_projection_bias.is_empty() {
+                            weights.num_projection_bias[j] as f64
+                        } else {
+                            0.0
+                        };
+                        let w_row = &weights.num_projection_weights[j * in_dim..j * in_dim + k_len];
+                        for (&xv, &wv) in x_row.iter().zip(w_row.iter()) {
+                            sum += xv * wv as f64;
+                        }
+                        *hidden_j += sum;
+                    }
                 }
-                *hidden_j += sum;
-            }
-        }
 
-        for layer in &weights.transformer_layers {
-            hidden = apply_transformer_layer_cpu(&hidden, layer, layer_norm_eps);
-        }
-
-        for (event_idx, (w, b, in_dim, out_dim)) in weights.output_heads.iter().enumerate() {
-            let mut logits = Vec::with_capacity(*out_dim);
-            for j in 0..*out_dim {
-                let mut sum = if !b.is_empty() { b[j] as f64 } else { 0.0 };
-                for k in 0..*in_dim {
-                    sum += hidden[k] * w[j * in_dim + k] as f64;
+                for layer in &weights.transformer_layers {
+                    apply_transformer_layer_cpu_in_place(layer, layer_norm_eps, scratch);
                 }
-                logits.push(sum);
-            }
-            all_outputs[event_idx].extend(logits);
+
+                let mut sample_outputs = Vec::with_capacity(num_events);
+                for (w, b, in_dim, out_dim) in &weights.output_heads {
+                    let mut logits = Vec::with_capacity(*out_dim);
+                    let h_slice = &scratch.hidden[..*in_dim];
+                    for j in 0..*out_dim {
+                        let mut sum = if !b.is_empty() { b[j] as f64 } else { 0.0 };
+                        let w_row = &w[j * *in_dim..(j + 1) * *in_dim];
+                        for (&hv, &wv) in h_slice.iter().zip(w_row.iter()) {
+                            sum += hv * wv as f64;
+                        }
+                        logits.push(sum);
+                    }
+                    sample_outputs.push(logits);
+                }
+                sample_outputs
+            },
+        )
+        .collect();
+
+    let mut all_outputs: Vec<Vec<f64>> = (0..num_events)
+        .map(|e| {
+            let out_dim = weights.output_heads.get(e).map_or(0, |h| h.3);
+            Vec::with_capacity(n * out_dim)
+        })
+        .collect();
+    for sample_out in per_sample {
+        for (e, logits) in sample_out.into_iter().enumerate() {
+            all_outputs[e].extend(logits);
         }
     }
 
     all_outputs
 }
 
-fn apply_transformer_layer_cpu(
-    hidden: &[f64],
+fn apply_transformer_layer_cpu_in_place(
     layer: &TransformerLayerWeights,
     eps: f32,
-) -> Vec<f64> {
+    scratch: &mut SurvTraceCpuScratch,
+) {
     let h = layer.hidden_size;
 
-    let q = linear_forward(hidden, &layer.query_w, &layer.query_b, h, h);
-    let k = linear_forward(hidden, &layer.key_w, &layer.key_b, h, h);
-    let v = linear_forward(hidden, &layer.value_w, &layer.value_b, h, h);
+    // Single-token self-attention has softmax weight = 1.0, so attention output equals `v`.
+    linear_forward_into(
+        &scratch.hidden,
+        &layer.value_w,
+        &layer.value_b,
+        h,
+        h,
+        &mut scratch.buf_a,
+    );
+    linear_forward_into(
+        &scratch.buf_a,
+        &layer.output_w,
+        &layer.output_b,
+        h,
+        h,
+        &mut scratch.buf_b,
+    );
 
-    let head_dim = h / layer.num_heads;
-    let mut attn_output = vec![0.0f64; h];
-
-    for head in 0..layer.num_heads {
-        let start = head * head_dim;
-        let end = start + head_dim;
-
-        let mut _score = 0.0;
-        for i in start..end {
-            _score += q[i] * k[i];
-        }
-        _score /= (head_dim as f64).sqrt();
-        let attn_weight = 1.0;
-
-        for i in start..end {
-            attn_output[i] = attn_weight * v[i];
-        }
+    for (a, &b) in scratch.buf_b.iter_mut().zip(scratch.hidden.iter()) {
+        *a += b;
     }
+    layer_norm_cpu_into(
+        &scratch.buf_b,
+        &layer.ln1_gamma,
+        &layer.ln1_beta,
+        eps,
+        &mut scratch.residual1,
+    );
 
-    let attn_proj = linear_forward(&attn_output, &layer.output_w, &layer.output_b, h, h);
-
-    let mut residual1: Vec<f64> = hidden.iter().zip(&attn_proj).map(|(a, b)| a + b).collect();
-    residual1 = layer_norm_cpu(&residual1, &layer.ln1_gamma, &layer.ln1_beta, eps);
-
-    let intermediate = linear_forward(
-        &residual1,
+    linear_forward_into(
+        &scratch.residual1,
         &layer.intermediate_w,
         &layer.intermediate_b,
         h,
         layer.intermediate_size,
+        &mut scratch.intermediate,
     );
-    let intermediate: Vec<f64> = intermediate.iter().map(|&x| gelu_cpu(x)).collect();
+    for v in &mut scratch.intermediate {
+        *v = gelu_cpu(*v);
+    }
 
-    let output = linear_forward(
-        &intermediate,
+    linear_forward_into(
+        &scratch.intermediate,
         &layer.output_dense_w,
         &layer.output_dense_b,
         layer.intermediate_size,
         h,
+        &mut scratch.buf_a,
     );
 
-    let mut residual2: Vec<f64> = residual1.iter().zip(&output).map(|(a, b)| a + b).collect();
-    residual2 = layer_norm_cpu(&residual2, &layer.ln2_gamma, &layer.ln2_beta, eps);
-
-    residual2
+    for (a, &r) in scratch.buf_a.iter_mut().zip(scratch.residual1.iter()) {
+        *a += r;
+    }
+    layer_norm_cpu_into(
+        &scratch.buf_a,
+        &layer.ln2_gamma,
+        &layer.ln2_beta,
+        eps,
+        &mut scratch.hidden,
+    );
 }

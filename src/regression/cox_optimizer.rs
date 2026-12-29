@@ -1,16 +1,17 @@
 use crate::constants::{COX_CONVERGENCE_TOLERANCE, COX_MAX_ITER, COX_RANK_TOLERANCE};
-use crate::core::risk_sweep::{RecenteredRiskSet, RiskSetSums, spans_a_death};
-use crate::core::time_order::stratum_time_order;
+use crate::core::risk_sweep::{RecenteredRiskSet, RiskSetSums, sort_rows_by_u64_key};
+use crate::core::time_order::{stratum_time_order, total_order_key};
 use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::matrix::{chinv2, cholesky2, chsolve2};
 use ndarray::{Array1, Array2, ArrayView2, CowArray, Ix1, Ix2};
 use pyo3::prelude::*;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::efron_steps::{EfronStepSums, scaled_first};
 use super::exact_ties::{
-    ExactRiskAccumulator, ExactRiskTree, ExactTiedSweep, exact_tied_moments, linear_sweep_shift,
-    sweep_levels,
+    ExactRiskAccumulator, ExactRiskTree, ExactTiedSweep, LinearRiskAccumulator, exact_tied_moments,
+    linear_sweep_shift, sweep_levels,
 };
 
 mod gram;
@@ -240,85 +241,303 @@ impl<'a> CoxFitBuilder<'a> {
         }
 
         let unsorted_time = self.time.as_standard_layout();
+        let unsorted_time_slice = unsorted_time.as_slice().expect("standard layout");
         let strata = self.strata.as_ref().map(|codes| codes.as_standard_layout());
         let codes = strata
             .as_ref()
             .map(|codes| codes.as_slice().expect("standard layout"));
-        let order = stratum_time_order(unsorted_time.as_slice().expect("standard layout"), codes);
-        let mut stratum_end = vec![0i32; n];
-        for (position, &row) in order.iter().enumerate() {
-            let last = position + 1 == n || codes.is_some_and(|c| c[row] != c[order[position + 1]]);
-            if last {
-                stratum_end[position] = 1;
+        let order = if codes.is_none() && u32::try_from(n).is_ok() {
+            let mut keyed: Vec<(u64, u32)> = if n >= 65_536 {
+                unsorted_time_slice
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, &t)| (total_order_key(t), i as u32))
+                    .collect()
+            } else {
+                unsorted_time_slice
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &t)| (total_order_key(t), i as u32))
+                    .collect()
+            };
+            parallel_sort_rows_by_u64_key(&mut keyed);
+            if n >= 65_536 {
+                keyed.into_par_iter().map(|(_, i)| i as usize).collect()
+            } else {
+                keyed.into_iter().map(|(_, i)| i as usize).collect()
             }
-        }
-        let gather =
-            |values: &CowArray<'_, f64, Ix1>| Array1::from_iter(order.iter().map(|&i| values[i]));
-        let time = gather(&self.time);
-        let status = Array1::from_iter(order.iter().map(|&i| self.status[i]));
-        let offset = self
-            .offset
-            .as_ref()
-            .map_or_else(|| Array1::zeros(n), gather);
-        let weights = self
-            .weights
-            .as_ref()
-            .map_or_else(|| Array1::ones(n), gather);
-        let unsorted_covar = self.covar.as_standard_layout();
-        let unsorted_rows = unsorted_covar.as_slice().expect("standard layout");
-        let mut covar = Vec::with_capacity(n * nvar);
-        for &row in &order {
-            covar.extend_from_slice(&unsorted_rows[row * nvar..(row + 1) * nvar]);
-        }
-        let covar = Array2::from_shape_vec((n, nvar), covar).expect("one sorted row per input row");
-        let fitter = match (self.method, self.entry_times.as_ref().map(gather)) {
-            (TieMethod::Exact, None) => Fitter::Coxexact,
-            (TieMethod::Exact, Some(entry)) => Fitter::Agexact {
-                walk: AgWalk::new(
-                    entry.as_slice().expect("contiguous"),
-                    time.as_slice().expect("contiguous"),
-                    status.as_slice().expect("contiguous"),
-                    &stratum_end,
-                ),
-            },
-            (_, None) => Fitter::Coxfit6 {
-                workspace: EvaluationWorkspace::new(n, nvar, false),
-            },
-            (_, Some(entry)) => Fitter::Agfit4 {
-                walk: AgWalk::new(
-                    entry.as_slice().expect("contiguous"),
-                    time.as_slice().expect("contiguous"),
-                    status.as_slice().expect("contiguous"),
-                    &stratum_end,
-                ),
-                risk_set: RecenteredRiskSet::new(nvar),
-                workspace: Box::new(EvaluationWorkspace::new(n, nvar, true)),
-            },
+        } else {
+            stratum_time_order(unsorted_time_slice, codes)
+        };
+        let (stratum_end, stratum_bounds) = if let Some(c) = codes {
+            let mut stratum_end = vec![0i32; n];
+            let mut stratum_bounds = Vec::new();
+            let mut s_start = 0;
+            for (position, &row) in order.iter().enumerate() {
+                let last = position + 1 == n || c[row] != c[order[position + 1]];
+                if last {
+                    stratum_end[position] = 1;
+                    stratum_bounds.push((s_start, position + 1));
+                    s_start = position + 1;
+                }
+            }
+            (stratum_end, stratum_bounds)
+        } else {
+            let mut stratum_end = vec![0i32; n];
+            let mut stratum_bounds = Vec::new();
+            if n > 0 {
+                stratum_end[n - 1] = 1;
+                stratum_bounds.push((0, n));
+            }
+            (stratum_end, stratum_bounds)
         };
 
-        let large_offset = offset
-            .iter()
-            .any(|o| o.abs() > predictors::PREDICTOR_PRECISION_LIMIT);
-        let mut fit = CoxFit {
-            data: CoxData {
-                time,
-                status,
-                covar,
-                stratum_end: Array1::from_vec(stratum_end),
-                offset,
-                weights,
-                efron: self.method == TieMethod::Efron,
-                predictor_bounds: vec![0.0; nvar],
-                large_offset,
-            },
+        let unsorted_status = self.status.as_standard_layout();
+        let unsorted_status_slice = unsorted_status.as_slice().expect("standard layout");
+        let unsorted_covar = self.covar.as_standard_layout();
+        let unsorted_rows = unsorted_covar.as_slice().expect("standard layout");
+        let unsorted_entry_std = self.entry_times.as_ref().map(|e| e.as_standard_layout());
+        let unsorted_entry_slice = unsorted_entry_std
+            .as_ref()
+            .map(|e| e.as_slice().expect("standard layout"));
+        let (time_vec, status_vec, covar_vec, entry_vec) =
+            if n >= 16_384 || (n >= 8_192 && n.saturating_mul(nvar) >= 65_536) {
+                let mut time_vec = vec![0.0_f64; n];
+                let mut status_vec = vec![0i32; n];
+                let mut covar_vec = vec![0.0_f64; n * nvar];
+                let mut entry_vec = unsorted_entry_slice.map(|_| vec![0.0_f64; n]);
+                const CHUNK: usize = 2048;
+                let n_chunks = n.div_ceil(CHUNK);
+                let mut t_chunks: Vec<&mut [f64]> = time_vec.chunks_mut(CHUNK).collect();
+                let mut s_chunks: Vec<&mut [i32]> = status_vec.chunks_mut(CHUNK).collect();
+                let mut x_chunks: Vec<&mut [f64]> = if nvar > 0 {
+                    covar_vec.chunks_mut(CHUNK * nvar).collect()
+                } else {
+                    (0..n_chunks).map(|_| &mut [][..]).collect()
+                };
+                let mut e_chunks: Vec<&mut [f64]> = match entry_vec.as_mut() {
+                    Some(v) => v.chunks_mut(CHUNK).collect(),
+                    None => (0..n_chunks).map(|_| &mut [][..]).collect(),
+                };
+                order
+                    .par_chunks(CHUNK)
+                    .zip(t_chunks.par_iter_mut())
+                    .zip(s_chunks.par_iter_mut())
+                    .zip(x_chunks.par_iter_mut())
+                    .zip(e_chunks.par_iter_mut())
+                    .for_each(|((((ord_c, t_c), s_c), x_c), e_c)| {
+                        for (k, &row) in ord_c.iter().enumerate() {
+                            t_c[k] = unsorted_time_slice[row];
+                            s_c[k] = unsorted_status_slice[row];
+                            if nvar > 0 {
+                                x_c[k * nvar..(k + 1) * nvar]
+                                    .copy_from_slice(&unsorted_rows[row * nvar..(row + 1) * nvar]);
+                            }
+                            if let Some(e_src) = unsorted_entry_slice {
+                                e_c[k] = e_src[row];
+                            }
+                        }
+                    });
+                (time_vec, status_vec, covar_vec, entry_vec)
+            } else {
+                let mut time_vec = Vec::with_capacity(n);
+                let mut status_vec = Vec::with_capacity(n);
+                let mut covar_vec = Vec::with_capacity(n * nvar);
+                let mut entry_vec = unsorted_entry_slice.map(|_| Vec::with_capacity(n));
+                for &row in &order {
+                    time_vec.push(unsorted_time_slice[row]);
+                    status_vec.push(unsorted_status_slice[row]);
+                    if let (Some(e_src), Some(e_dst)) = (unsorted_entry_slice, entry_vec.as_mut()) {
+                        e_dst.push(e_src[row]);
+                    }
+                    covar_vec.extend_from_slice(&unsorted_rows[row * nvar..(row + 1) * nvar]);
+                }
+                (time_vec, status_vec, covar_vec, entry_vec)
+            };
+        let time = Array1::from_vec(time_vec);
+        let status = Array1::from_vec(status_vec);
+        let covar =
+            Array2::from_shape_vec((n, nvar), covar_vec).expect("one sorted row per input row");
+
+        let gather_f64 = |values: &CowArray<'_, f64, Ix1>| -> Array1<f64> {
+            let std = values.as_standard_layout();
+            let src = std.as_slice().expect("standard layout");
+            if n >= 16_384 {
+                let mut dst = vec![0.0_f64; n];
+                order
+                    .par_chunks(2048)
+                    .zip(dst.par_chunks_mut(2048))
+                    .for_each(|(oc, dc)| {
+                        for (&row, out) in oc.iter().zip(dc) {
+                            *out = src[row];
+                        }
+                    });
+                Array1::from_vec(dst)
+            } else {
+                Array1::from_iter(order.iter().map(|&i| src[i]))
+            }
+        };
+
+        let (offset, large_offset, all_zero_offset) = match self.offset.as_ref() {
+            None => (Array1::zeros(n), false, true),
+            Some(off) => {
+                let gathered = gather_f64(off);
+                let s = gathered.as_slice().expect("contiguous");
+                let mut large = false;
+                let mut all_zero = true;
+                for &o in s {
+                    if o != 0.0 {
+                        all_zero = false;
+                        if o.abs() > predictors::PREDICTOR_PRECISION_LIMIT {
+                            large = true;
+                        }
+                    }
+                }
+                (gathered, large, all_zero)
+            }
+        };
+        let (weights, unit_weights) = match self.weights.as_ref() {
+            None => (Array1::ones(n), true),
+            Some(w) => {
+                let gathered = gather_f64(w);
+                let unit = gathered.iter().all(|&v| v == 1.0);
+                (gathered, unit)
+            }
+        };
+        let gathered_entry = entry_vec.map(Array1::from_vec);
+
+        let mut data = CoxData {
+            time,
+            status,
+            covar,
+            stratum_end: Array1::from_vec(stratum_end),
+            stratum_bounds,
+            offset,
+            weights,
+            efron: self.method == TieMethod::Efron,
+            predictor_bounds: vec![0.0; nvar],
+            large_offset,
+            all_zero_offset,
+            unit_weights,
+        };
+        let mut scale = vec![1.0; nvar];
+        let mut means = vec![0.0; nvar];
+        let mut beta = initial_beta;
+
+        let fitter = match (self.method, gathered_entry) {
+            (TieMethod::Exact, None) => {
+                scaling::scale_center_parts(
+                    &mut data,
+                    scaling::ScaleKind::Coxexact,
+                    None,
+                    &doscale,
+                    &mut means,
+                    &mut scale,
+                    &mut beta,
+                );
+                Fitter::Coxexact
+            }
+            (TieMethod::Exact, Some(entry)) => {
+                let walk = AgWalk::new(
+                    entry.as_slice().expect("contiguous"),
+                    data.time.as_slice().expect("contiguous"),
+                    data.status.as_slice().expect("contiguous"),
+                    data.stratum_end.as_slice().expect("contiguous"),
+                );
+                scaling::scale_center_parts(
+                    &mut data,
+                    scaling::ScaleKind::Agexact,
+                    None,
+                    &doscale,
+                    &mut means,
+                    &mut scale,
+                    &mut beta,
+                );
+                Fitter::Agexact { walk }
+            }
+            (_, None) => {
+                scaling::scale_center_parts(
+                    &mut data,
+                    scaling::ScaleKind::Coxfit6,
+                    None,
+                    &doscale,
+                    &mut means,
+                    &mut scale,
+                    &mut beta,
+                );
+                Fitter::Coxfit6 {
+                    workspace: EvaluationWorkspace::new(n, nvar, false),
+                }
+            }
+            (_, Some(entry)) => {
+                let entry_slice = entry.as_slice().expect("contiguous");
+                let head = AgWalk::build_by_stop(
+                    entry_slice,
+                    data.time.as_slice().expect("contiguous"),
+                    data.status.as_slice().expect("contiguous"),
+                    data.stratum_end.as_slice().expect("contiguous"),
+                );
+                let walk = if n >= 12_000 {
+                    let (walk, ()) = rayon::join(
+                        || {
+                            AgWalk::finish_from_by_stop(
+                                &head.by_stop,
+                                &head.bounds,
+                                &head.row_bounds,
+                                entry_slice,
+                                n,
+                            )
+                        },
+                        || {
+                            scaling::scale_center_parts(
+                                &mut data,
+                                scaling::ScaleKind::Agfit4,
+                                Some(&head.by_stop),
+                                &doscale,
+                                &mut means,
+                                &mut scale,
+                                &mut beta,
+                            );
+                        },
+                    );
+                    walk.into_walk(head)
+                } else {
+                    scaling::scale_center_parts(
+                        &mut data,
+                        scaling::ScaleKind::Agfit4,
+                        Some(&head.by_stop),
+                        &doscale,
+                        &mut means,
+                        &mut scale,
+                        &mut beta,
+                    );
+                    AgWalk::finish_from_by_stop(
+                        &head.by_stop,
+                        &head.bounds,
+                        &head.row_bounds,
+                        entry_slice,
+                        n,
+                    )
+                    .into_walk(head)
+                };
+                Fitter::Agfit4 {
+                    walk,
+                    risk_set: RecenteredRiskSet::new(nvar),
+                    workspace: Box::new(EvaluationWorkspace::new(n, nvar, true)),
+                }
+            }
+        };
+
+        Ok(CoxFit {
+            data,
             fitter,
             max_iter: self.max_iter,
             iterate_empty: self.iterate_empty,
             eps: self.eps,
             toler: self.toler,
-            scale: vec![1.0; nvar],
-            means: vec![0.0; nvar],
-            beta: initial_beta,
+            scale,
+            means,
+            beta,
             u: vec![0.0; nvar],
             imat: Array2::zeros((nvar, nvar)),
             loglik: [0.0; 2],
@@ -327,9 +546,84 @@ impl<'a> CoxFitBuilder<'a> {
             iter: 0,
             info: None,
             order,
-        };
-        fit.scale_center(&doscale);
-        Ok(fit)
+        })
+    }
+}
+
+/// Parallel stable sort on `(key, original_index)` pairs.
+/// Because `original_index` increases monotonically in input order, sorting the
+/// full `(u64, u32)` tuple with `par_sort_unstable` / `sort_unstable` is exact
+/// and stable with zero extra buffer allocation.
+fn parallel_sort_rows_by_u64_key(items: &mut [(u64, u32)]) {
+    let n = items.len();
+    if n <= 1 {
+        return;
+    }
+    if items.windows(2).all(|w| w[0].0 <= w[1].0) {
+        return;
+    }
+    if n >= 8_192 {
+        items.par_sort_unstable();
+    } else {
+        sort_rows_by_u64_key(items);
+    }
+}
+
+fn spans_a_death_contiguous(stop: &[f64], entry: &[f64], status: &[i32]) -> Vec<bool> {
+    let m = stop.len();
+    let mut spans = vec![false; m];
+    let mut last_death = f64::NEG_INFINITY;
+    let mut end = 0;
+    while end < m {
+        let start = end;
+        let time = stop[start];
+        while end < m && stop[end] == time {
+            end += 1;
+        }
+        if status[start..end].contains(&1) {
+            last_death = time;
+        }
+        for i in start..end {
+            spans[i] = entry[i] < last_death;
+        }
+    }
+    spans
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DeathBlock {
+    entry_end: usize,
+    stop_end: usize,
+    first_death: usize,
+    ndead: usize,
+}
+
+struct AgWalkHead {
+    by_stop: Vec<Joining>,
+    bounds: Vec<(usize, usize)>,
+    row_bounds: Vec<(usize, usize)>,
+}
+
+struct AgWalkTail {
+    by_entry: Vec<(f64, usize)>,
+    death_blocks: Vec<DeathBlock>,
+    block_bounds: Vec<(usize, usize)>,
+    growing: Vec<bool>,
+    has_empty_reset: Vec<bool>,
+}
+
+impl AgWalkTail {
+    fn into_walk(self, head: AgWalkHead) -> AgWalk {
+        AgWalk {
+            by_stop: head.by_stop,
+            by_entry: self.by_entry,
+            bounds: head.bounds,
+            death_blocks: self.death_blocks,
+            block_bounds: self.block_bounds,
+            row_bounds: head.row_bounds,
+            growing: self.growing,
+            has_empty_reset: self.has_empty_reset,
+        }
     }
 }
 
@@ -337,25 +631,34 @@ struct AgWalk {
     by_stop: Vec<Joining>,
     by_entry: Vec<(f64, usize)>,
     bounds: Vec<(usize, usize)>,
+    death_blocks: Vec<DeathBlock>,
+    block_bounds: Vec<(usize, usize)>,
     row_bounds: Vec<(usize, usize)>,
     growing: Vec<bool>,
+    has_empty_reset: Vec<bool>,
 }
 
 impl AgWalk {
-    fn new(entry: &[f64], time: &[f64], status: &[i32], stratum_end: &[i32]) -> Self {
+    fn build_by_stop(
+        entry: &[f64],
+        time: &[f64],
+        status: &[i32],
+        stratum_end: &[i32],
+    ) -> AgWalkHead {
         let n = time.len();
-        let positions: Vec<usize> = (0..n).collect();
         let mut by_stop = Vec::with_capacity(n);
-        let mut by_entry = Vec::with_capacity(n);
         let mut bounds = Vec::new();
         let mut row_bounds = Vec::new();
-        let mut growing = Vec::new();
         let mut start = 0;
         for end in 0..n {
             if stratum_end[end] != 1 {
                 continue;
             }
-            let spans = spans_a_death(&positions[start..=end], time, entry, status);
+            let spans = spans_a_death_contiguous(
+                &time[start..=end],
+                &entry[start..=end],
+                &status[start..=end],
+            );
             let first = by_stop.len();
             let mut block_end = end + 1;
             while block_end > start {
@@ -363,33 +666,118 @@ impl AgWalk {
                 while block_start > start && time[block_start - 1] == time[block_end - 1] {
                     block_start -= 1;
                 }
-                by_stop.extend(
-                    (block_start..block_end)
-                        .filter(|&p| spans[p - start])
-                        .map(|row| Joining {
+                for row in block_start..block_end {
+                    if spans[row - start] {
+                        by_stop.push(Joining {
                             row,
                             time: time[row],
                             death: status[row] == 1,
-                        }),
-                );
+                        });
+                    }
+                }
                 block_end = block_start;
             }
-            let leaving = by_entry.len();
-            by_entry.extend(by_stop[first..].iter().map(|j| (entry[j.row], j.row)));
-            by_entry[leaving..].sort_by(|l, r| r.0.total_cmp(&l.0));
             bounds.push((first, by_stop.len()));
             row_bounds.push((start, end + 1));
-            let first_death = by_stop[first..].iter().rev().find(|row| row.death);
-            growing.push(first_death.is_none_or(|death| by_entry[leaving].0 < death.time));
             start = end + 1;
         }
-        Self {
+        AgWalkHead {
             by_stop,
-            by_entry,
             bounds,
             row_bounds,
-            growing,
         }
+    }
+
+    fn finish_from_by_stop(
+        by_stop: &[Joining],
+        bounds: &[(usize, usize)],
+        _row_bounds: &[(usize, usize)],
+        entry: &[f64],
+        n: usize,
+    ) -> AgWalkTail {
+        let mut by_entry = Vec::with_capacity(by_stop.len());
+        let mut death_blocks = Vec::new();
+        let mut block_bounds = Vec::new();
+        let mut growing = Vec::with_capacity(bounds.len());
+        let mut has_empty_reset = Vec::with_capacity(bounds.len());
+        for &(first, last) in bounds {
+            let s_stop = &by_stop[first..last];
+            let leaving = by_entry.len();
+            if u32::try_from(n).is_ok() {
+                let mut keyed: Vec<(u64, u32)> = if s_stop.len() >= 65_536 {
+                    s_stop
+                        .par_iter()
+                        .enumerate()
+                        .map(|(pos, j)| (!total_order_key(entry[j.row]), pos as u32))
+                        .collect()
+                } else {
+                    s_stop
+                        .iter()
+                        .enumerate()
+                        .map(|(pos, j)| (!total_order_key(entry[j.row]), pos as u32))
+                        .collect()
+                };
+                parallel_sort_rows_by_u64_key(&mut keyed);
+                by_entry.extend(keyed.into_iter().map(|(_, pos)| {
+                    let r = s_stop[pos as usize].row;
+                    (entry[r], r)
+                }));
+            } else {
+                by_entry.extend(s_stop.iter().map(|j| (entry[j.row], j.row)));
+                by_entry[leaving..].sort_by(|l, r| r.0.total_cmp(&l.0));
+            }
+            let s_entry = &by_entry[leaving..];
+            let b_first = death_blocks.len();
+            let (mut joined, mut left) = (0usize, 0usize);
+            let mut empty_reset = false;
+            while let Some(next) = s_stop[joined..].iter().position(|j| j.death) {
+                let first_death = joined + next;
+                let t = s_stop[first_death].time;
+                let prev_joined = joined;
+                while left < s_entry.len() && s_entry[left].0 >= t {
+                    left += 1;
+                }
+                if prev_joined > 0 && prev_joined == left {
+                    empty_reset = true;
+                }
+                let mut ndead = 0usize;
+                while joined < s_stop.len() && s_stop[joined].time >= t {
+                    if s_stop[joined].death {
+                        ndead += 1;
+                    }
+                    joined += 1;
+                }
+                death_blocks.push(DeathBlock {
+                    entry_end: left,
+                    stop_end: joined,
+                    first_death,
+                    ndead,
+                });
+            }
+            block_bounds.push((b_first, death_blocks.len()));
+            let first_death = s_stop.iter().rev().find(|row| row.death);
+            growing.push(first_death.is_none_or(|death| s_entry[0].0 < death.time));
+            has_empty_reset.push(empty_reset);
+        }
+        AgWalkTail {
+            by_entry,
+            death_blocks,
+            block_bounds,
+            growing,
+            has_empty_reset,
+        }
+    }
+
+    fn new(entry: &[f64], time: &[f64], status: &[i32], stratum_end: &[i32]) -> Self {
+        let head = Self::build_by_stop(entry, time, status, stratum_end);
+        let tail = Self::finish_from_by_stop(
+            &head.by_stop,
+            &head.bounds,
+            &head.row_bounds,
+            entry,
+            time.len(),
+        );
+        tail.into_walk(head)
     }
 }
 
@@ -429,11 +817,14 @@ struct CoxData {
     status: Array1<i32>,
     covar: Array2<f64>,
     stratum_end: Array1<i32>,
+    stratum_bounds: Vec<(usize, usize)>,
     offset: Array1<f64>,
     weights: Array1<f64>,
     efron: bool,
     predictor_bounds: Vec<f64>,
     large_offset: bool,
+    all_zero_offset: bool,
+    unit_weights: bool,
 }
 
 pub(crate) struct CoxFit {
@@ -536,6 +927,95 @@ fn add_scaled(u: &mut [f64], w: f64, x: &[f64]) {
     }
 }
 
+pub(super) fn efron_step_totals(
+    steps: usize,
+    wtave: f64,
+    total: f64,
+    tied_denom: f64,
+    step_sums: &mut EfronStepSums,
+) -> (f64, f64, f64, f64, f64) {
+    let steps_f = steps as f64;
+    let batch_log =
+        steps >= 4 && total > 0.0 && total.is_finite() && tied_denom >= 0.0 && tied_denom <= total;
+    let e_ratio = if batch_log { tied_denom / total } else { 0.0 };
+    let mut prod = 1.0_f64;
+    let mut log_prod = 0.0_f64;
+    let mut loglik = 0.0;
+    let (mut sum_r, mut sum_sr, mut alpha, mut gamma) = (0.0, 0.0, 0.0, 0.0);
+    for j in 0..steps {
+        let fraction = j as f64 / steps_f;
+        let share = 1.0 - fraction;
+        let denom = if j == 0 {
+            total
+        } else {
+            total - fraction * tied_denom
+        };
+        if batch_log {
+            if j > 0 {
+                prod *= 1.0 - fraction * e_ratio;
+                if prod < 1e-100 {
+                    log_prod += prod.ln();
+                    prod = 1.0;
+                }
+            }
+        } else {
+            loglik -= wtave * denom.ln();
+        }
+        let r = total / denom;
+        sum_r += r;
+        sum_sr += share * r;
+        step_sums.add(share, denom, total);
+        let inv = wtave / denom;
+        alpha += inv;
+        gamma += share * inv;
+    }
+    if batch_log {
+        log_prod += prod.ln();
+        loglik = -wtave * (steps_f * total.ln() + log_prod);
+    }
+    (loglik, sum_r, sum_sr, alpha, gamma)
+}
+
+pub(super) fn subtract_efron_score(
+    risk_set: &RiskSetSums,
+    tied: &RiskSetSums,
+    steps: usize,
+    wtave: f64,
+    sum_r: f64,
+    sum_sr: f64,
+    step_sums: &EfronStepSums,
+    u: &mut [f64],
+) {
+    let total = risk_set.denom;
+    let tied_denom = tied.denom;
+    let a_finite = steps >= 4 && risk_set.a.iter().chain(&tied.a).all(|v| v.is_finite());
+    if a_finite && step_sums.is_usable() && sum_r.is_finite() && sum_sr.is_finite() {
+        let scale = 1.0 / total;
+        for (i, score) in u.iter_mut().enumerate() {
+            let (survivors, deaths) = scaled_first(risk_set.a[i], tied.a[i], scale);
+            *score -= wtave * (survivors * sum_r + deaths * sum_sr);
+        }
+    } else {
+        let steps_f = steps as f64;
+        for j in 0..steps {
+            let fraction = j as f64 / steps_f;
+            let denom = if j == 0 {
+                total
+            } else {
+                total - fraction * tied_denom
+            };
+            for (i, score) in u.iter_mut().enumerate() {
+                let first = if j == 0 {
+                    risk_set.a[i]
+                } else {
+                    risk_set.a[i] - fraction * tied.a[i]
+                };
+                *score -= wtave * (first / denom);
+            }
+        }
+    }
+}
+
 /// Adds the score and information terms of the `ndead` deaths at one time,
 /// whose case weights total `death_weight`, and returns their log-likelihood
 /// term. Only Efron's steps after the first read the deaths' own
@@ -559,20 +1039,28 @@ fn death_time_update(
     let nvar = u.len();
     let steps = if efron { ndead } else { 1 };
     let wtave = death_weight / steps as f64;
-    let mut loglik = 0.0;
-    let mut step_sums = EfronStepSums::default();
-    for j in 0..steps {
-        let fraction = j as f64 / ndead as f64;
-        let sum = |all: f64, deaths: f64| if j == 0 { all } else { all - fraction * deaths };
-        let denom = sum(risk_set.denom, tied.denom);
-        loglik -= wtave * denom.ln();
-        for (i, score) in u.iter_mut().enumerate() {
-            *score -= wtave * (sum(risk_set.a[i], tied.a[i]) / denom);
+    if steps == 1 {
+        let denom = risk_set.denom;
+        let loglik = 0.0 - wtave * denom.ln();
+        let imat = imat.as_slice_mut().expect("standard layout");
+        let cmat = &risk_set.cmat;
+        for i in 0..nvar {
+            let mean = risk_set.a[i] / denom;
+            u[i] -= wtave * mean;
+            for k in 0..=i {
+                imat[k * nvar + i] += wtave * ((cmat[i * nvar + k] - mean * risk_set.a[k]) / denom);
+            }
         }
-        step_sums.add(1.0 - fraction, denom, risk_set.denom);
+        return loglik;
     }
+
+    let mut step_sums = EfronStepSums::default();
+    let (loglik, sum_r, sum_sr, _, _) =
+        efron_step_totals(steps, wtave, risk_set.denom, tied.denom, &mut step_sums);
+    subtract_efron_score(risk_set, tied, steps, wtave, sum_r, sum_sr, &step_sums, u);
+
     let imat = imat.as_slice_mut().expect("standard layout");
-    if steps > 1 && step_sums.is_usable() && lower_sums_finite(risk_set, tied, nvar) {
+    if step_sums.is_usable() && lower_sums_finite(risk_set, tied, nvar) {
         add_collapsed_information(&step_sums, risk_set, tied, wtave, imat);
     } else {
         add_step_information(risk_set, ndead, steps, wtave, tied, imat);
@@ -697,6 +1185,335 @@ fn add_exact_event_contribution(
     )
 }
 
+/// Splits `time[s_start..s_end]` (sorted ascending) into tie-boundary-aligned
+/// chunks so no tied time ever straddles a chunk boundary.
+pub(super) fn tie_aligned_chunks(
+    time: &[f64],
+    s_start: usize,
+    s_end: usize,
+    max_chunk_rows: usize,
+    min_chunk_rows: usize,
+) -> Vec<(usize, usize)> {
+    let m = s_end - s_start;
+    if m < 2 * min_chunk_rows {
+        return vec![(s_start, s_end)];
+    }
+    let threads = rayon::current_num_threads().max(1);
+    let target = threads
+        .max(m.div_ceil(max_chunk_rows))
+        .min(m / min_chunk_rows)
+        .clamp(1, 32);
+    if target <= 1 {
+        return vec![(s_start, s_end)];
+    }
+    let mut chunks = Vec::with_capacity(target);
+    let mut prev = s_start;
+    for k in 1..target {
+        let raw = s_start + (m * k) / target;
+        let mut cut = raw.max(prev);
+        while cut < s_end && cut > s_start && time[cut - 1] == time[cut] {
+            cut += 1;
+        }
+        if cut > prev && cut < s_end {
+            chunks.push((prev, cut));
+            prev = cut;
+        }
+    }
+    if prev < s_end {
+        chunks.push((prev, s_end));
+    }
+    chunks
+}
+
+/// Splits `slice` (representing indices `base..base + slice.len()`) into
+/// disjoint mutable sub-slices matching contiguous `ranges`.
+pub(super) fn split_mut_by_ranges<'a, T>(
+    mut slice: &'a mut [T],
+    base: usize,
+    ranges: &[(usize, usize)],
+) -> Vec<&'a mut [T]> {
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut cursor = base;
+    for &(start, end) in ranges {
+        debug_assert_eq!(start, cursor);
+        let len = end - start;
+        let (head, tail) = slice.split_at_mut(len);
+        out.push(head);
+        slice = tail;
+        cursor = end;
+    }
+    out
+}
+
+/// Computes `risk = exp(eta) * weight` for a slice (optionally parallelized in
+/// chunks), returning `false` if any risk falls outside `1e-100..=1e100`.
+pub(super) fn fill_risk_from_eta(
+    eta: &[f64],
+    weights: &[f64],
+    zero_eta: bool,
+    unit_weights: bool,
+    parallel: bool,
+    risk: &mut [f64],
+) -> bool {
+    if zero_eta {
+        if unit_weights {
+            risk.fill(1.0);
+            return true;
+        }
+        risk.copy_from_slice(weights);
+        return risk.iter().all(|&r| (1e-100..=1e100).contains(&r));
+    }
+    let fill_chunk = |rc: &mut [f64], ec: &[f64], wc: &[f64]| {
+        crate::internal::simd::exp_slice_into(ec, rc);
+        let mut ok = true;
+        if unit_weights {
+            for &r in rc.iter() {
+                ok &= (1e-100..=1e100).contains(&r);
+            }
+        } else {
+            for (r, &w) in rc.iter_mut().zip(wc) {
+                let v = *r * w;
+                *r = v;
+                ok &= (1e-100..=1e100).contains(&v);
+            }
+        }
+        ok
+    };
+    if parallel {
+        const CHUNK: usize = 4096;
+        risk.par_chunks_mut(CHUNK)
+            .zip(eta.par_chunks(CHUNK))
+            .zip(weights.par_chunks(CHUNK))
+            .all(|((rc, ec), wc)| fill_chunk(rc, ec, wc))
+    } else {
+        fill_chunk(risk, eta, weights)
+    }
+}
+
+/// Computes `eta` and `risk = exp(eta) * weight` for one row chunk using SIMD
+/// `exp_slice_into`. Returns `false` if any risk falls outside `1e-100..=1e100`.
+pub(super) fn compute_eta_and_risk_chunk(
+    covar_chunk: &[f64],
+    offset_chunk: &[f64],
+    weights_chunk: &[f64],
+    beta: &[f64],
+    zero_eta: bool,
+    unit_weights: bool,
+    all_zero_offset: bool,
+    nvar: usize,
+    eta_chunk: &mut [f64],
+    risk_chunk: &mut [f64],
+) -> bool {
+    if zero_eta {
+        eta_chunk.fill(0.0);
+    } else {
+        fill_eta_chunk(
+            eta_chunk,
+            offset_chunk,
+            covar_chunk,
+            beta,
+            nvar,
+            all_zero_offset,
+        );
+    }
+    fill_risk_from_eta(
+        eta_chunk,
+        weights_chunk,
+        zero_eta,
+        unit_weights,
+        false,
+        risk_chunk,
+    )
+}
+
+#[inline(always)]
+fn fill_eta_fixed<const P: usize, const ZERO_OFF: bool>(
+    eta_chunk: &mut [f64],
+    off_chunk: &[f64],
+    x_chunk: &[f64],
+    beta: &[f64],
+) {
+    let mut b = [0.0; P];
+    b.copy_from_slice(&beta[..P]);
+    if ZERO_OFF {
+        for (dst, xr) in eta_chunk.iter_mut().zip(x_chunk.chunks_exact(P)) {
+            let mut sum = 0.0;
+            for j in 0..P {
+                sum += b[j] * xr[j];
+            }
+            *dst = sum;
+        }
+    } else {
+        for ((dst, &off), xr) in eta_chunk
+            .iter_mut()
+            .zip(off_chunk)
+            .zip(x_chunk.chunks_exact(P))
+        {
+            let mut sum = 0.0;
+            for j in 0..P {
+                sum += b[j] * xr[j];
+            }
+            *dst = off + sum;
+        }
+    }
+}
+
+#[inline]
+fn fill_eta_chunk(
+    eta_chunk: &mut [f64],
+    off_chunk: &[f64],
+    x_chunk: &[f64],
+    beta: &[f64],
+    nvar: usize,
+    all_zero_offset: bool,
+) {
+    match (nvar, all_zero_offset) {
+        (0, true) => eta_chunk.fill(0.0),
+        (0, false) => eta_chunk.copy_from_slice(off_chunk),
+        (1, true) => fill_eta_fixed::<1, true>(eta_chunk, off_chunk, x_chunk, beta),
+        (2, true) => fill_eta_fixed::<2, true>(eta_chunk, off_chunk, x_chunk, beta),
+        (3, true) => fill_eta_fixed::<3, true>(eta_chunk, off_chunk, x_chunk, beta),
+        (4, true) => fill_eta_fixed::<4, true>(eta_chunk, off_chunk, x_chunk, beta),
+        (1, false) => fill_eta_fixed::<1, false>(eta_chunk, off_chunk, x_chunk, beta),
+        (2, false) => fill_eta_fixed::<2, false>(eta_chunk, off_chunk, x_chunk, beta),
+        (3, false) => fill_eta_fixed::<3, false>(eta_chunk, off_chunk, x_chunk, beta),
+        (4, false) => fill_eta_fixed::<4, false>(eta_chunk, off_chunk, x_chunk, beta),
+        (_, true) => {
+            for (dst, xr) in eta_chunk.iter_mut().zip(x_chunk.chunks_exact(nvar)) {
+                *dst = beta.iter().zip(xr).fold(0.0, |sum, (&b, &x)| sum + b * x);
+            }
+        }
+        (_, false) => {
+            for ((dst, &off), xr) in eta_chunk
+                .iter_mut()
+                .zip(off_chunk)
+                .zip(x_chunk.chunks_exact(nvar))
+            {
+                *dst = off + beta.iter().zip(xr).fold(0.0, |sum, (&b, &x)| sum + b * x);
+            }
+        }
+    }
+}
+
+fn reduce_fit_parts(
+    parts: impl IntoIterator<Item = (f64, Vec<f64>, Array2<f64>)>,
+    u: &mut [f64],
+    imat: &mut Array2<f64>,
+) -> f64 {
+    let mut loglik = 0.0;
+    for (ll, lu, limat) in parts {
+        loglik += ll;
+        for (dst, src) in u.iter_mut().zip(lu) {
+            *dst += src;
+        }
+        *imat += &limat;
+    }
+    loglik
+}
+
+#[inline(always)]
+fn add_fixed_moments<const P: usize>(
+    denom: &mut f64,
+    a: &mut [f64; P],
+    cmat: &mut [f64; 16],
+    risk: f64,
+    x: &[f64],
+) {
+    *denom += risk;
+    for i in 0..P {
+        let xi = x[i];
+        let rxi = risk * xi;
+        a[i] += rxi;
+        for k in 0..=i {
+            cmat[i * P + k] += rxi * x[k];
+        }
+    }
+}
+
+fn accumulate_chunk_risk_set(risk_chunk: &[f64], covar_chunk: &[f64], nvar: usize) -> RiskSetSums {
+    let mut sums = RiskSetSums::zeros(nvar, true);
+    match nvar {
+        0 => {
+            sums.denom = crate::internal::simd::sum_f64(risk_chunk);
+        }
+        1 => accumulate_chunk_risk_set_fixed::<1>(risk_chunk, covar_chunk, &mut sums),
+        2 => accumulate_chunk_risk_set_fixed::<2>(risk_chunk, covar_chunk, &mut sums),
+        3 => accumulate_chunk_risk_set_fixed::<3>(risk_chunk, covar_chunk, &mut sums),
+        4 => accumulate_chunk_risk_set_fixed::<4>(risk_chunk, covar_chunk, &mut sums),
+        _ => {
+            for (&r, xr) in risk_chunk.iter().zip(covar_chunk.chunks_exact(nvar)) {
+                sums.add(0.0, r, xr);
+            }
+        }
+    }
+    sums
+}
+
+fn accumulate_chunk_risk_set_fixed<const P: usize>(
+    risk_chunk: &[f64],
+    covar_chunk: &[f64],
+    sums: &mut RiskSetSums,
+) {
+    let mut denom = 0.0;
+    let mut a = [0.0; P];
+    let mut cmat = [0.0; 16];
+    for (&r, xr) in risk_chunk.iter().zip(covar_chunk.chunks_exact(P)) {
+        add_fixed_moments::<P>(&mut denom, &mut a, &mut cmat, r, xr);
+    }
+    sums.denom = denom;
+    sums.a[..P].copy_from_slice(&a);
+    sums.cmat[..P * P].copy_from_slice(&cmat[..P * P]);
+}
+
+#[inline]
+fn add_risk_set_sums(dst: &mut RiskSetSums, src: &RiskSetSums) {
+    dst.count += src.count;
+    dst.weight += src.weight;
+    dst.denom += src.denom;
+    for (d, &s) in dst.a.iter_mut().zip(&src.a) {
+        *d += s;
+    }
+    for (d, &s) in dst.cmat.iter_mut().zip(&src.cmat) {
+        *d += s;
+    }
+}
+
+/// Fast single-step inverse-denom variant of [`death_time_update`] used on
+/// paths where NEON / parallel reassociation is already enabled.
+fn death_time_update_fast(
+    efron: bool,
+    risk_set: &RiskSetSums,
+    ndead: usize,
+    death_weight: f64,
+    tied: &RiskSetSums,
+    u: &mut [f64],
+    imat: &mut Array2<f64>,
+) -> f64 {
+    let nvar = u.len();
+    let steps = if efron { ndead } else { 1 };
+    if steps == 1 {
+        let denom = risk_set.denom;
+        let inv_denom = 1.0 / denom;
+        let wtave = death_weight;
+        if (1e-100..=1e100).contains(&wtave) && (1e-100..=1e100).contains(&inv_denom) {
+            let loglik = -wtave * denom.ln();
+            let imat_s = imat.as_slice_mut().expect("standard layout");
+            let cmat = &risk_set.cmat;
+            let a = &risk_set.a;
+            let wt_inv = wtave * inv_denom;
+            for i in 0..nvar {
+                let mean = a[i] * inv_denom;
+                u[i] -= wtave * mean;
+                for k in 0..=i {
+                    imat_s[k * nvar + i] += wt_inv * (cmat[i * nvar + k] - mean * a[k]);
+                }
+            }
+            return loglik;
+        }
+    }
+    death_time_update(efron, risk_set, ndead, death_weight, tied, u, imat)
+}
+
 impl CoxData {
     fn rows<'a>(&'a self) -> impl Fn(usize) -> &'a [f64] + 'a {
         let nvar = self.covar.ncols();
@@ -704,6 +1521,7 @@ impl CoxData {
         move |person| &covar[person * nvar..(person + 1) * nvar]
     }
 
+    #[cfg(test)]
     fn linear_predictors(&self, beta: &[f64]) -> Vec<f64> {
         let row = self.rows();
         (0..self.covar.nrows())
@@ -718,62 +1536,67 @@ impl CoxData {
     }
 
     fn fill_linear_predictors(&self, beta: &[f64], eta: &mut [f64]) {
-        let row = self.rows();
-        for (person, value) in eta.iter_mut().enumerate() {
-            *value = self.offset[person]
-                + beta
-                    .iter()
-                    .zip(row(person))
-                    .fold(0.0, |sum, (&b, &x)| sum + b * x);
+        let n = eta.len();
+        let nvar = self.covar.ncols();
+        let offset = self.offset.as_slice().expect("contiguous");
+        if beta.iter().all(|&b| b == 0.0) {
+            if self.all_zero_offset {
+                eta.fill(0.0);
+            } else {
+                eta.copy_from_slice(offset);
+            }
+            return;
+        }
+        let covar = self.covar.as_slice().expect("row-major covariates");
+        if n >= 8_192 && n.saturating_mul(nvar) >= 65_536 && nvar > 0 {
+            const CHUNK: usize = 4096;
+            eta.par_chunks_mut(CHUNK)
+                .zip(offset.par_chunks(CHUNK))
+                .zip(covar.par_chunks(CHUNK * nvar))
+                .for_each(|((ec, oc), xc)| {
+                    fill_eta_chunk(ec, oc, xc, beta, nvar, self.all_zero_offset);
+                });
+        } else if nvar > 0 {
+            fill_eta_chunk(eta, offset, covar, beta, nvar, self.all_zero_offset);
+        } else {
+            eta.copy_from_slice(offset);
         }
     }
 
     fn exact_predictors(&self, beta: &[f64]) -> (Vec<f64>, Vec<f64>) {
-        let eta = self.linear_predictors(beta);
-        let log_risk = eta
-            .iter()
-            .zip(self.weights.iter())
-            .map(|(&e, &w)| e + w.ln())
-            .collect();
+        let mut eta = vec![0.0; self.covar.nrows()];
+        self.fill_linear_predictors(beta, &mut eta);
+        let weights = self.weights.as_slice().expect("contiguous");
+        let log_risk = if weights.iter().all(|&w| w == 1.0) {
+            eta.clone()
+        } else {
+            eta.iter()
+                .zip(weights.iter())
+                .map(|(&e, &w)| e + w.ln())
+                .collect()
+        };
         (eta, log_risk)
     }
 
-    fn coxfit6(
+    fn coxfit6_stratum(
         &self,
-        beta: &[f64],
-        workspace: &mut EvaluationWorkspace,
+        stratum_start: usize,
+        stratum_end: usize,
+        eta: &[f64],
+        zero_eta: bool,
+        risk_set: &mut RiskSetSums,
+        tied: &mut RiskSetSums,
+        loglik: &mut f64,
         u: &mut [f64],
         imat: &mut Array2<f64>,
-    ) -> f64 {
-        if self.needs_paired_predictors(beta) {
-            return self.coxfit6_log(beta, u, imat);
-        }
+    ) -> Option<()> {
         let row = self.rows();
-        let EvaluationWorkspace {
-            eta,
-            risk_set,
-            tied,
-            gram,
-            ..
-        } = workspace;
-        if let Some(gram) = gram {
-            if let Some(loglik) = self.coxfit6_gram(beta, eta, gram, u, imat) {
-                return loglik;
-            }
-            u.fill(0.0);
-            imat.fill(0.0);
-        }
-        self.fill_linear_predictors(beta, eta);
         risk_set.clear();
-        let mut loglik = 0.0;
-        let mut end = self.time.len();
-        while end > 0 {
-            if self.stratum_end[end - 1] == 1 {
-                risk_set.clear();
-            }
+        let mut end = stratum_end;
+        while end > stratum_start {
             let time = self.time[end - 1];
             let mut start = end - 1;
-            while start > 0 && self.stratum_end[start - 1] != 1 && self.time[start - 1] == time {
+            while start > stratum_start && self.time[start - 1] == time {
                 start -= 1;
             }
             let ndead = (start..end)
@@ -786,13 +1609,13 @@ impl CoxData {
             let mut death_weight = 0.0;
             for person in (start..end).rev() {
                 let (weight, x) = (self.weights[person], row(person));
-                let risk = eta[person].exp() * weight;
+                let risk = if zero_eta {
+                    weight
+                } else {
+                    eta[person].exp() * weight
+                };
                 if !(1e-100..=1e100).contains(&risk) {
-                    // Keep the ordinary sweep bit-for-bit unchanged. Restart in
-                    // log space before an extreme risk spoils its running sums.
-                    u.fill(0.0);
-                    imat.fill(0.0);
-                    return self.coxfit6_log(beta, u, imat);
+                    return None;
                 }
                 risk_set.add(weight, risk, x);
                 if self.status[person] != 0 {
@@ -800,17 +1623,801 @@ impl CoxData {
                         tied.add(weight, risk, x);
                     }
                     death_weight += weight;
-                    loglik += weight * eta[person];
+                    if !zero_eta {
+                        *loglik += weight * eta[person];
+                    }
                     add_scaled(u, weight, x);
                 }
             }
             if ndead > 0 {
-                loglik +=
+                *loglik +=
                     death_time_update(self.efron, risk_set, ndead, death_weight, tied, u, imat);
             }
             end = start;
         }
+        Some(())
+    }
+
+    fn coxfit6_chunk_precomputed_fixed<const P: usize>(
+        &self,
+        c_start: usize,
+        c_end: usize,
+        eta: &[f64],
+        risk: &[f64],
+        zero_eta: bool,
+        risk_set: &mut RiskSetSums,
+        tied: &mut RiskSetSums,
+        loglik: &mut f64,
+        u: &mut [f64],
+        imat: &mut Array2<f64>,
+    ) {
+        let time = self.time.as_slice().expect("contiguous");
+        let status = self.status.as_slice().expect("contiguous");
+        let weights = self.weights.as_slice().expect("contiguous");
+        let covar = self.covar.as_slice().expect("row-major covariates");
+
+        let mut rs_denom = risk_set.denom;
+        let mut rs_a = [0.0; P];
+        let mut rs_c = [0.0; 16];
+        rs_a.copy_from_slice(&risk_set.a[..P]);
+        rs_c[..P * P].copy_from_slice(&risk_set.cmat[..P * P]);
+        let mut local_ll = *loglik;
+        let mut local_u = [0.0; P];
+        local_u.copy_from_slice(&u[..P]);
+
+        let mut end = c_end;
+        while end > c_start {
+            let t = time[end - 1];
+            let mut start = end - 1;
+            while start > c_start && time[start - 1] == t {
+                start -= 1;
+            }
+            let ndead = if end - start == 1 {
+                usize::from(status[start] != 0)
+            } else {
+                status[start..end].iter().filter(|&&s| s != 0).count()
+            };
+            if ndead == 0 {
+                for person in (start..end).rev() {
+                    let x = &covar[person * P..(person + 1) * P];
+                    add_fixed_moments::<P>(&mut rs_denom, &mut rs_a, &mut rs_c, risk[person], x);
+                }
+                end = start;
+                continue;
+            }
+            let tied_sums = self.efron && ndead > 1;
+            let mut t_denom = 0.0;
+            let mut t_a = [0.0; P];
+            let mut t_c = [0.0; 16];
+            let mut death_weight = 0.0;
+            for person in (start..end).rev() {
+                let r = risk[person];
+                let x = &covar[person * P..(person + 1) * P];
+                add_fixed_moments::<P>(&mut rs_denom, &mut rs_a, &mut rs_c, r, x);
+                if status[person] != 0 {
+                    let w = if self.unit_weights {
+                        1.0
+                    } else {
+                        weights[person]
+                    };
+                    if tied_sums {
+                        add_fixed_moments::<P>(&mut t_denom, &mut t_a, &mut t_c, r, x);
+                    }
+                    death_weight += w;
+                    if !zero_eta {
+                        local_ll += w * eta[person];
+                    }
+                    for j in 0..P {
+                        local_u[j] += w * x[j];
+                    }
+                }
+            }
+            risk_set.denom = rs_denom;
+            risk_set.a[..P].copy_from_slice(&rs_a);
+            risk_set.cmat[..P * P].copy_from_slice(&rs_c[..P * P]);
+            if tied_sums {
+                tied.denom = t_denom;
+                tied.a[..P].copy_from_slice(&t_a);
+                tied.cmat[..P * P].copy_from_slice(&t_c[..P * P]);
+            }
+            local_ll += death_time_update_fast(
+                self.efron,
+                risk_set,
+                ndead,
+                death_weight,
+                tied,
+                &mut local_u,
+                imat,
+            );
+            end = start;
+        }
+        risk_set.denom = rs_denom;
+        risk_set.a[..P].copy_from_slice(&rs_a);
+        risk_set.cmat[..P * P].copy_from_slice(&rs_c[..P * P]);
+        *loglik = local_ll;
+        u[..P].copy_from_slice(&local_u);
+    }
+
+    fn coxfit6_chunk_precomputed(
+        &self,
+        c_start: usize,
+        c_end: usize,
+        eta: &[f64],
+        risk: &[f64],
+        zero_eta: bool,
+        risk_set: &mut RiskSetSums,
+        tied: &mut RiskSetSums,
+        loglik: &mut f64,
+        u: &mut [f64],
+        imat: &mut Array2<f64>,
+    ) {
+        let nvar = u.len();
+        match nvar {
+            1 => self.coxfit6_chunk_precomputed_fixed::<1>(
+                c_start, c_end, eta, risk, zero_eta, risk_set, tied, loglik, u, imat,
+            ),
+            2 => self.coxfit6_chunk_precomputed_fixed::<2>(
+                c_start, c_end, eta, risk, zero_eta, risk_set, tied, loglik, u, imat,
+            ),
+            3 => self.coxfit6_chunk_precomputed_fixed::<3>(
+                c_start, c_end, eta, risk, zero_eta, risk_set, tied, loglik, u, imat,
+            ),
+            4 => self.coxfit6_chunk_precomputed_fixed::<4>(
+                c_start, c_end, eta, risk, zero_eta, risk_set, tied, loglik, u, imat,
+            ),
+            _ => {
+                let time = self.time.as_slice().expect("contiguous");
+                let status = self.status.as_slice().expect("contiguous");
+                let weights = self.weights.as_slice().expect("contiguous");
+                let covar = self.covar.as_slice().expect("row-major covariates");
+                let mut end = c_end;
+                while end > c_start {
+                    let t = time[end - 1];
+                    let mut start = end - 1;
+                    while start > c_start && time[start - 1] == t {
+                        start -= 1;
+                    }
+                    let ndead = if end - start == 1 {
+                        usize::from(status[start] != 0)
+                    } else {
+                        status[start..end].iter().filter(|&&s| s != 0).count()
+                    };
+                    let tied_sums = self.efron && ndead > 1;
+                    if tied_sums {
+                        tied.clear();
+                    }
+                    let mut death_weight = 0.0;
+                    for person in (start..end).rev() {
+                        let w = if self.unit_weights {
+                            1.0
+                        } else {
+                            weights[person]
+                        };
+                        let r = risk[person];
+                        let x = &covar[person * nvar..(person + 1) * nvar];
+                        risk_set.add(w, r, x);
+                        if status[person] != 0 {
+                            if tied_sums {
+                                tied.add(w, r, x);
+                            }
+                            death_weight += w;
+                            if !zero_eta {
+                                *loglik += w * eta[person];
+                            }
+                            add_scaled(u, w, x);
+                        }
+                    }
+                    if ndead > 0 {
+                        *loglik += death_time_update_fast(
+                            self.efron,
+                            risk_set,
+                            ndead,
+                            death_weight,
+                            tied,
+                            u,
+                            imat,
+                        );
+                    }
+                    end = start;
+                }
+            }
+        }
+    }
+
+    /// Parallel tie-boundary-aligned single-stratum sweep for [`Self::coxfit6`].
+    fn coxfit6_parallel_single(
+        &self,
+        beta: &[f64],
+        zero_eta: bool,
+        eta: &mut [f64],
+        risk: &mut Vec<f64>,
+        u: &mut [f64],
+        imat: &mut Array2<f64>,
+    ) -> Option<f64> {
+        let n = self.time.len();
+        let nvar = u.len();
+        let time = self.time.as_slice().expect("contiguous");
+        let weights = self.weights.as_slice().expect("contiguous");
+        let offset = self.offset.as_slice().expect("contiguous");
+        let covar = self.covar.as_slice().expect("row-major covariates");
+
+        let chunks = tie_aligned_chunks(time, 0, n, 16_384, 1024);
+        if chunks.len() < 2 {
+            return None;
+        }
+        let n_chunks = chunks.len();
+        risk.resize(n, 0.0);
+
+        // Pass 1: fused eta + SIMD exp + range check across all chunks, plus
+        // chunk RiskSetSums totals for c > 0 (balanced — no straggler chunk).
+        let eta_slices = split_mut_by_ranges(eta, 0, &chunks);
+        let risk_slices = split_mut_by_ranges(risk.as_mut_slice(), 0, &chunks);
+        let pass1: Vec<Option<RiskSetSums>> = chunks
+            .par_iter()
+            .enumerate()
+            .zip(eta_slices.into_par_iter())
+            .zip(risk_slices.into_par_iter())
+            .map(|(((c, &(c_start, c_end)), eta_c), risk_c)| {
+                let x_c = &covar[c_start * nvar..c_end * nvar];
+                let ok = compute_eta_and_risk_chunk(
+                    x_c,
+                    &offset[c_start..c_end],
+                    &weights[c_start..c_end],
+                    beta,
+                    zero_eta,
+                    self.unit_weights,
+                    self.all_zero_offset,
+                    nvar,
+                    eta_c,
+                    risk_c,
+                );
+                if !ok {
+                    return None;
+                }
+                if c > 0 {
+                    Some(accumulate_chunk_risk_set(risk_c, x_c, nvar))
+                } else {
+                    Some(RiskSetSums::zeros(0, false))
+                }
+            })
+            .collect();
+
+        let mut chunk_totals = Vec::with_capacity(n_chunks);
+        for item in pass1 {
+            chunk_totals.push(item?);
+        }
+
+        // Pass 2: suffix-sum chunk totals into starting risk-set bases for all C chunks.
+        let mut bases: Vec<RiskSetSums> = (0..n_chunks)
+            .map(|_| RiskSetSums::zeros(nvar, true))
+            .collect();
+        for c in (0..n_chunks - 1).rev() {
+            let mut b = bases[c + 1].clone();
+            add_risk_set_sums(&mut b, &chunk_totals[c + 1]);
+            bases[c] = b;
+        }
+
+        // Pass 3: parallel sweep across all C chunks from their exact suffix bases.
+        let eta_ref: &[f64] = eta;
+        let risk_ref: &[f64] = risk;
+        let parts: Vec<(f64, Vec<f64>, Array2<f64>)> = chunks
+            .par_iter()
+            .zip(bases.into_par_iter())
+            .map(|(&(c_start, c_end), mut base)| {
+                let mut local_tied = RiskSetSums::zeros(nvar, true);
+                let mut local_ll = 0.0;
+                let mut local_u = vec![0.0; nvar];
+                let mut local_imat = Array2::zeros((nvar, nvar));
+                self.coxfit6_chunk_precomputed(
+                    c_start,
+                    c_end,
+                    eta_ref,
+                    risk_ref,
+                    zero_eta,
+                    &mut base,
+                    &mut local_tied,
+                    &mut local_ll,
+                    &mut local_u,
+                    &mut local_imat,
+                );
+                (local_ll, local_u, local_imat)
+            })
+            .collect();
+
+        Some(reduce_fit_parts(parts.into_iter().rev(), u, imat))
+    }
+
+    fn coxfit6(
+        &self,
+        beta: &[f64],
+        workspace: &mut EvaluationWorkspace,
+        u: &mut [f64],
+        imat: &mut Array2<f64>,
+    ) -> f64 {
+        if self.needs_paired_predictors(beta) {
+            return self.coxfit6_log(beta, u, imat);
+        }
+        let EvaluationWorkspace {
+            eta,
+            risk,
+            risk_set,
+            tied,
+            gram,
+        } = workspace;
+        if let Some(gram) = gram {
+            if let Some(loglik) = self.coxfit6_gram(beta, eta, gram, u, imat) {
+                return loglik;
+            }
+            u.fill(0.0);
+            imat.fill(0.0);
+        }
+        let zero_eta = self.all_zero_offset && beta.iter().all(|&b| b == 0.0);
+        let n = self.time.len();
+        let nvar = u.len();
+        let allow_fast_exp = (self.efron && n >= 256) || (!self.efron && n >= 48_000);
+        let allow_parallel_single = (self.efron && n >= 12_000) || (!self.efron && n >= 48_000);
+        let allow_parallel_strata = (self.efron && n >= 4_096) || (!self.efron && n >= 48_000);
+
+        if allow_parallel_single && self.stratum_bounds.len() == 1 {
+            if let Some(loglik) = self.coxfit6_parallel_single(beta, zero_eta, eta, risk, u, imat) {
+                return loglik;
+            }
+            // Retry via log-space or single-chunk fallback cleanly.
+            u.fill(0.0);
+            imat.fill(0.0);
+        }
+
+        if zero_eta {
+            eta.fill(0.0);
+        } else {
+            self.fill_linear_predictors(beta, eta);
+        }
+
+        if self.stratum_bounds.len() >= 2 && (allow_parallel_strata || n >= 16_384) {
+            if allow_fast_exp {
+                risk.resize(n, 0.0);
+                let weights = self.weights.as_slice().expect("contiguous");
+                if !fill_risk_from_eta(eta, weights, zero_eta, self.unit_weights, true, risk) {
+                    u.fill(0.0);
+                    imat.fill(0.0);
+                    return self.coxfit6_log(beta, u, imat);
+                }
+            }
+            let risk_ref: &[f64] = risk;
+            let eta_ref: &[f64] = eta;
+            type FitPart = (f64, Vec<f64>, Array2<f64>);
+            let results: Option<Vec<FitPart>> = self
+                .stratum_bounds
+                .par_iter()
+                .map(|&(s_start, s_end)| {
+                    let mut local_risk = RiskSetSums::zeros(nvar, true);
+                    let mut local_tied = RiskSetSums::zeros(nvar, true);
+                    let mut local_ll = 0.0;
+                    let mut local_u = vec![0.0; nvar];
+                    let mut local_imat = Array2::zeros((nvar, nvar));
+                    if allow_fast_exp {
+                        self.coxfit6_chunk_precomputed(
+                            s_start,
+                            s_end,
+                            eta_ref,
+                            risk_ref,
+                            zero_eta,
+                            &mut local_risk,
+                            &mut local_tied,
+                            &mut local_ll,
+                            &mut local_u,
+                            &mut local_imat,
+                        );
+                    } else {
+                        self.coxfit6_stratum(
+                            s_start,
+                            s_end,
+                            eta_ref,
+                            zero_eta,
+                            &mut local_risk,
+                            &mut local_tied,
+                            &mut local_ll,
+                            &mut local_u,
+                            &mut local_imat,
+                        )?;
+                    }
+                    Some((local_ll, local_u, local_imat))
+                })
+                .collect();
+            let Some(results) = results else {
+                u.fill(0.0);
+                imat.fill(0.0);
+                return self.coxfit6_log(beta, u, imat);
+            };
+            return reduce_fit_parts(results.into_iter().rev(), u, imat);
+        }
+
+        if allow_fast_exp {
+            risk.resize(n, 0.0);
+            let weights = self.weights.as_slice().expect("contiguous");
+            if !fill_risk_from_eta(eta, weights, zero_eta, self.unit_weights, false, risk) {
+                u.fill(0.0);
+                imat.fill(0.0);
+                return self.coxfit6_log(beta, u, imat);
+            }
+            let mut loglik = 0.0;
+            for &(s_start, s_end) in self.stratum_bounds.iter().rev() {
+                risk_set.clear();
+                self.coxfit6_chunk_precomputed(
+                    s_start,
+                    s_end,
+                    eta,
+                    risk,
+                    zero_eta,
+                    risk_set,
+                    tied,
+                    &mut loglik,
+                    u,
+                    imat,
+                );
+            }
+            return loglik;
+        }
+
+        let mut loglik = 0.0;
+        for &(s_start, s_end) in self.stratum_bounds.iter().rev() {
+            if self
+                .coxfit6_stratum(
+                    s_start,
+                    s_end,
+                    eta,
+                    zero_eta,
+                    risk_set,
+                    tied,
+                    &mut loglik,
+                    u,
+                    imat,
+                )
+                .is_none()
+            {
+                // Keep the ordinary sweep bit-for-bit unchanged. Restart in
+                // log space before an extreme risk spoils its running sums.
+                u.fill(0.0);
+                imat.fill(0.0);
+                return self.coxfit6_log(beta, u, imat);
+            }
+        }
         loglik
+    }
+
+    fn agfit4_chunk_centred_fixed<const P: usize>(
+        &self,
+        by_stop: &[Joining],
+        by_entry: &[(f64, usize)],
+        blocks: &[DeathBlock],
+        mut joined: usize,
+        mut left: usize,
+        eta: &[f64],
+        risk: &[f64],
+        risk_set: &mut RiskSetSums,
+        tied: &mut RiskSetSums,
+        loglik: &mut f64,
+        u: &mut [f64],
+        imat: &mut Array2<f64>,
+    ) {
+        let weights = self.weights.as_slice().expect("contiguous");
+        let covar = self.covar.as_slice().expect("row-major covariates");
+
+        let mut rs_count = risk_set.count;
+        let mut rs_denom = risk_set.denom;
+        let mut rs_a = [0.0; P];
+        let mut rs_c = [0.0; 16];
+        rs_a.copy_from_slice(&risk_set.a[..P]);
+        rs_c[..P * P].copy_from_slice(&risk_set.cmat[..P * P]);
+        let mut local_ll = *loglik;
+        let mut local_u = [0.0; P];
+        local_u.copy_from_slice(&u[..P]);
+
+        for &block in blocks {
+            while left < block.entry_end {
+                let person = by_entry[left].1;
+                rs_count -= 1;
+                if rs_count == 0 {
+                    rs_denom = 0.0;
+                    rs_a = [0.0; P];
+                    rs_c = [0.0; 16];
+                } else {
+                    let x = &covar[person * P..(person + 1) * P];
+                    add_fixed_moments::<P>(&mut rs_denom, &mut rs_a, &mut rs_c, -risk[person], x);
+                }
+                left += 1;
+            }
+            while joined < block.stop_end {
+                let person = by_stop[joined].row;
+                let x = &covar[person * P..(person + 1) * P];
+                add_fixed_moments::<P>(&mut rs_denom, &mut rs_a, &mut rs_c, risk[person], x);
+                rs_count += 1;
+                joined += 1;
+            }
+            let ndead = block.ndead;
+            let tied_sums = self.efron && ndead > 1;
+            let mut t_denom = 0.0;
+            let mut t_a = [0.0; P];
+            let mut t_c = [0.0; 16];
+            let mut death_weight = 0.0;
+            for joining in &by_stop[block.first_death..block.stop_end] {
+                if !joining.death {
+                    continue;
+                }
+                let person = joining.row;
+                let w = if self.unit_weights {
+                    1.0
+                } else {
+                    weights[person]
+                };
+                let x = &covar[person * P..(person + 1) * P];
+                if tied_sums {
+                    add_fixed_moments::<P>(&mut t_denom, &mut t_a, &mut t_c, risk[person], x);
+                }
+                death_weight += w;
+                local_ll += w * eta[person];
+                for j in 0..P {
+                    local_u[j] += w * x[j];
+                }
+            }
+            risk_set.count = rs_count;
+            risk_set.denom = rs_denom;
+            risk_set.a[..P].copy_from_slice(&rs_a);
+            risk_set.cmat[..P * P].copy_from_slice(&rs_c[..P * P]);
+            if tied_sums {
+                tied.denom = t_denom;
+                tied.a[..P].copy_from_slice(&t_a);
+                tied.cmat[..P * P].copy_from_slice(&t_c[..P * P]);
+            }
+            local_ll += death_time_update_fast(
+                self.efron,
+                risk_set,
+                ndead,
+                death_weight,
+                tied,
+                &mut local_u,
+                imat,
+            );
+        }
+        risk_set.count = rs_count;
+        risk_set.denom = rs_denom;
+        risk_set.a[..P].copy_from_slice(&rs_a);
+        risk_set.cmat[..P * P].copy_from_slice(&rs_c[..P * P]);
+        *loglik = local_ll;
+        u[..P].copy_from_slice(&local_u);
+    }
+
+    fn agfit4_chunk_centred(
+        &self,
+        by_stop: &[Joining],
+        by_entry: &[(f64, usize)],
+        blocks: &[DeathBlock],
+        joined: usize,
+        left: usize,
+        eta: &[f64],
+        risk: &[f64],
+        risk_set: &mut RiskSetSums,
+        tied: &mut RiskSetSums,
+        loglik: &mut f64,
+        u: &mut [f64],
+        imat: &mut Array2<f64>,
+    ) {
+        let nvar = u.len();
+        match nvar {
+            1 => self.agfit4_chunk_centred_fixed::<1>(
+                by_stop, by_entry, blocks, joined, left, eta, risk, risk_set, tied, loglik, u, imat,
+            ),
+            2 => self.agfit4_chunk_centred_fixed::<2>(
+                by_stop, by_entry, blocks, joined, left, eta, risk, risk_set, tied, loglik, u, imat,
+            ),
+            3 => self.agfit4_chunk_centred_fixed::<3>(
+                by_stop, by_entry, blocks, joined, left, eta, risk, risk_set, tied, loglik, u, imat,
+            ),
+            4 => self.agfit4_chunk_centred_fixed::<4>(
+                by_stop, by_entry, blocks, joined, left, eta, risk, risk_set, tied, loglik, u, imat,
+            ),
+            _ => {
+                let row = self.rows();
+                let mut j = joined;
+                let mut l = left;
+                for &block in blocks {
+                    while l < block.entry_end {
+                        let person = by_entry[l].1;
+                        risk_set.remove(self.weights[person], risk[person], row(person));
+                        l += 1;
+                    }
+                    while j < block.stop_end {
+                        let person = by_stop[j].row;
+                        risk_set.add(self.weights[person], risk[person], row(person));
+                        j += 1;
+                    }
+                    let ndead = block.ndead;
+                    let tied_sums = self.efron && ndead > 1;
+                    if tied_sums {
+                        tied.clear();
+                    }
+                    let mut death_weight = 0.0;
+                    for joining in &by_stop[block.first_death..block.stop_end] {
+                        if !joining.death {
+                            continue;
+                        }
+                        let person = joining.row;
+                        let (weight, x) = (self.weights[person], row(person));
+                        if tied_sums {
+                            tied.add(weight, risk[person], x);
+                        }
+                        death_weight += weight;
+                        *loglik += weight * eta[person];
+                        add_scaled(u, weight, x);
+                    }
+                    *loglik += death_time_update_fast(
+                        self.efron,
+                        risk_set,
+                        ndead,
+                        death_weight,
+                        tied,
+                        u,
+                        imat,
+                    );
+                }
+            }
+        }
+    }
+
+    fn agfit4_delta_fixed<const P: usize>(
+        &self,
+        by_stop_slice: &[Joining],
+        by_entry_slice: &[(f64, usize)],
+        risk: &[f64],
+    ) -> RiskSetSums {
+        let covar = self.covar.as_slice().expect("row-major covariates");
+        let mut denom = 0.0;
+        let mut a = [0.0; P];
+        let mut cmat = [0.0; 16];
+        for j in by_stop_slice {
+            let person = j.row;
+            let x = &covar[person * P..(person + 1) * P];
+            add_fixed_moments::<P>(&mut denom, &mut a, &mut cmat, risk[person], x);
+        }
+        for &(_, person) in by_entry_slice {
+            let x = &covar[person * P..(person + 1) * P];
+            add_fixed_moments::<P>(&mut denom, &mut a, &mut cmat, -risk[person], x);
+        }
+        let mut sums = RiskSetSums::zeros(P, true);
+        sums.denom = denom;
+        sums.a[..P].copy_from_slice(&a);
+        sums.cmat[..P * P].copy_from_slice(&cmat[..P * P]);
+        sums
+    }
+
+    fn agfit4_delta(
+        &self,
+        by_stop_slice: &[Joining],
+        by_entry_slice: &[(f64, usize)],
+        risk: &[f64],
+        nvar: usize,
+    ) -> RiskSetSums {
+        match nvar {
+            1 => self.agfit4_delta_fixed::<1>(by_stop_slice, by_entry_slice, risk),
+            2 => self.agfit4_delta_fixed::<2>(by_stop_slice, by_entry_slice, risk),
+            3 => self.agfit4_delta_fixed::<3>(by_stop_slice, by_entry_slice, risk),
+            4 => self.agfit4_delta_fixed::<4>(by_stop_slice, by_entry_slice, risk),
+            _ => {
+                let row = self.rows();
+                let mut sums = RiskSetSums::zeros(nvar, true);
+                for j in by_stop_slice {
+                    let person = j.row;
+                    sums.add(0.0, risk[person], row(person));
+                }
+                for &(_, person) in by_entry_slice {
+                    sums.add(0.0, -risk[person], row(person));
+                }
+                sums
+            }
+        }
+    }
+
+    /// Parallel block-chunked single-stratum sweep for centred [`Self::agfit4`].
+    fn agfit4_parallel_single(
+        &self,
+        by_stop: &[Joining],
+        by_entry: &[(f64, usize)],
+        blocks: &[DeathBlock],
+        eta: &[f64],
+        risk: &[f64],
+        u: &mut [f64],
+        imat: &mut Array2<f64>,
+    ) -> f64 {
+        let n_blocks = blocks.len();
+        let nvar = u.len();
+        let total_work = by_stop.len() + by_entry.len();
+        let target = rayon::current_num_threads()
+            .min(by_stop.len() / 1024)
+            .clamp(2, 12);
+        let mut cuts = Vec::with_capacity(target + 1);
+        cuts.push(0usize);
+        let mut prev_b = 0usize;
+        for k in 1..target {
+            let goal = (total_work * k) / target;
+            let b = blocks[prev_b..n_blocks]
+                .partition_point(|blk| blk.stop_end + blk.entry_end < goal)
+                + prev_b;
+            if b > prev_b && b < n_blocks {
+                cuts.push(b);
+                prev_b = b;
+            }
+        }
+        cuts.push(n_blocks);
+        let n_chunks = cuts.len() - 1;
+        if n_chunks < 2 {
+            let mut sums = RiskSetSums::zeros(nvar, true);
+            let mut tied = RiskSetSums::zeros(nvar, true);
+            let mut ll = 0.0;
+            self.agfit4_chunk_centred(
+                by_stop, by_entry, blocks, 0, 0, eta, risk, &mut sums, &mut tied, &mut ll, u, imat,
+            );
+            return ll;
+        }
+
+        // Chunk ranges: `(b_start, b_end, joined_0, left_0, joined_1, left_1)`.
+        let mut ranges = Vec::with_capacity(n_chunks);
+        for c in 0..n_chunks {
+            let (b_start, b_end) = (cuts[c], cuts[c + 1]);
+            let (j0, l0) = if b_start == 0 {
+                (0, 0)
+            } else {
+                (blocks[b_start - 1].stop_end, blocks[b_start - 1].entry_end)
+            };
+            let (j1, l1) = (blocks[b_end - 1].stop_end, blocks[b_end - 1].entry_end);
+            ranges.push((b_start, b_end, j0, l0, j1, l1));
+        }
+
+        // Pass 1: balanced net risk-set deltas across chunks 0..C-1.
+        let deltas: Vec<RiskSetSums> = ranges[..n_chunks - 1]
+            .par_iter()
+            .map(|&(_, _, j0, l0, j1, l1)| {
+                self.agfit4_delta(&by_stop[j0..j1], &by_entry[l0..l1], risk, nvar)
+            })
+            .collect();
+
+        // Pass 2: prefix-sum chunk deltas into exact starting risk-set bases.
+        let mut bases = Vec::with_capacity(n_chunks);
+        bases.push(RiskSetSums::zeros(nvar, true));
+        for c in 0..n_chunks - 1 {
+            let mut next_base = bases[c].clone();
+            add_risk_set_sums(&mut next_base, &deltas[c]);
+            next_base.count = ranges[c + 1].2 - ranges[c + 1].3;
+            bases.push(next_base);
+        }
+
+        // Pass 3: all C chunks run their sweeps in parallel from their prefix bases.
+        let parts: Vec<(f64, Vec<f64>, Array2<f64>)> = ranges
+            .par_iter()
+            .zip(bases.into_par_iter())
+            .map(|(&(b_start, b_end, j0, l0, _, _), mut base)| {
+                let mut tied = RiskSetSums::zeros(nvar, true);
+                let mut ll = 0.0;
+                let mut lu = vec![0.0; nvar];
+                let mut limat = Array2::zeros((nvar, nvar));
+                self.agfit4_chunk_centred(
+                    by_stop,
+                    by_entry,
+                    &blocks[b_start..b_end],
+                    j0,
+                    l0,
+                    eta,
+                    risk,
+                    &mut base,
+                    &mut tied,
+                    &mut ll,
+                    &mut lu,
+                    &mut limat,
+                );
+                (ll, lu, limat)
+            })
+            .collect();
+
+        reduce_fit_parts(parts, u, imat)
     }
 
     fn agfit4(
@@ -832,19 +2439,195 @@ impl CoxData {
             gram,
             ..
         } = workspace;
-        self.fill_linear_predictors(beta, eta);
-        if eta.iter().all(|eta| eta.abs() < 199.0) {
-            risk.resize(eta.len(), 0.0);
-            risk_set.sums.clear();
-            for ((value, eta), weight) in risk.iter_mut().zip(eta.iter()).zip(self.weights.iter()) {
-                *value = eta.exp() * weight;
+        let zero_eta = self.all_zero_offset && beta.iter().all(|&b| b == 0.0);
+        let n = eta.len();
+        let nvar = u.len();
+        let allow_fast_exp = (self.efron && n >= 256) || (!self.efron && n >= 48_000);
+        let allow_parallel_single = (self.efron && n >= 12_000) || (!self.efron && n >= 48_000);
+        let allow_parallel_strata = (self.efron && n >= 4_096) || (!self.efron && n >= 48_000);
+
+        let weights = self.weights.as_slice().expect("contiguous");
+        let scale_and_bounds = |rc: &mut [f64], wc: &[f64]| -> (f64, f64) {
+            let (mut lo, mut hi) = (f64::INFINITY, 0.0_f64);
+            if self.unit_weights {
+                for &v in rc.iter() {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+            } else {
+                for (v, &w) in rc.iter_mut().zip(wc) {
+                    let r = *v * w;
+                    *v = r;
+                    lo = lo.min(r);
+                    hi = hi.max(r);
+                }
             }
+            (lo, hi)
+        };
+        let (in_range, min_risk, max_risk) = if zero_eta {
+            eta.fill(0.0);
+            risk.resize(n, 0.0);
+            if self.unit_weights {
+                risk.fill(1.0);
+                (true, 1.0, 1.0)
+            } else {
+                risk.copy_from_slice(weights);
+                let (lo, hi) = weights
+                    .iter()
+                    .fold((f64::INFINITY, 0.0_f64), |(lo, hi), &w| {
+                        (lo.min(w), hi.max(w))
+                    });
+                (true, lo, hi)
+            }
+        } else if allow_fast_exp && n >= 12_000 && nvar > 0 {
+            // Fused single-pass parallel eta + |eta| < 199 check + SIMD exp + (min, max) risk.
+            risk.resize(n, 0.0);
+            let offset = self.offset.as_slice().expect("contiguous");
+            let covar = self.covar.as_slice().expect("row-major covariates");
+            const CHUNK: usize = 2048;
+            eta.par_chunks_mut(CHUNK)
+                .zip(risk.par_chunks_mut(CHUNK))
+                .zip(offset.par_chunks(CHUNK))
+                .zip(weights.par_chunks(CHUNK))
+                .zip(covar.par_chunks(CHUNK * nvar))
+                .map(|((((ec, rc), oc), wc), xc)| {
+                    fill_eta_chunk(ec, oc, xc, beta, nvar, self.all_zero_offset);
+                    if !ec.iter().all(|&e| e.abs() < 199.0) {
+                        return (false, f64::INFINITY, 0.0);
+                    }
+                    crate::internal::simd::exp_slice_into(ec, rc);
+                    let (lo, hi) = scale_and_bounds(rc, wc);
+                    (true, lo, hi)
+                })
+                .reduce(
+                    || (true, f64::INFINITY, 0.0),
+                    |(ok0, a0, b0), (ok1, a1, b1)| (ok0 & ok1, a0.min(a1), b0.max(b1)),
+                )
+        } else {
+            self.fill_linear_predictors(beta, eta);
+            if eta.iter().all(|e| e.abs() < 199.0) {
+                risk.resize(n, 0.0);
+                if allow_fast_exp {
+                    crate::internal::simd::exp_slice_into(eta, risk);
+                    let (lo, hi) = scale_and_bounds(risk, weights);
+                    (true, lo, hi)
+                } else {
+                    for ((value, &e), &w) in risk.iter_mut().zip(eta.iter()).zip(weights.iter()) {
+                        *value = if self.unit_weights {
+                            e.exp()
+                        } else {
+                            e.exp() * w
+                        };
+                    }
+                    (true, 0.0, f64::INFINITY)
+                }
+            } else {
+                (false, 0.0, f64::INFINITY)
+            }
+        };
+
+        if in_range {
+            risk_set.sums.clear();
             if let Some(gram) = gram {
                 if let Some(loglik) = self.agfit4_gram(walk, eta, risk, gram, u, imat) {
                     return Ok(loglik);
                 }
                 u.fill(0.0);
                 imat.fill(0.0);
+            }
+            let nvar = u.len();
+            if walk.bounds.len() == 1 && allow_parallel_single {
+                let (start, end) = walk.bounds[0];
+                let (b_start, b_end) = walk.block_bounds[0];
+                let blocks = &walk.death_blocks[b_start..b_end];
+                if blocks.len() >= 16
+                    && !walk.has_empty_reset[0]
+                    && min_risk >= 1e-100
+                    && max_risk <= 1e100
+                    && max_risk <= min_risk * 1e5
+                {
+                    return Ok(self.agfit4_parallel_single(
+                        &walk.by_stop[start..end],
+                        &walk.by_entry[start..end],
+                        blocks,
+                        eta,
+                        risk,
+                        u,
+                        imat,
+                    ));
+                }
+            }
+            if walk.bounds.len() >= 2 && (allow_parallel_strata || n >= 16_384) {
+                let parts: Vec<(f64, Vec<f64>, Array2<f64>)> = walk
+                    .bounds
+                    .par_iter()
+                    .zip(&walk.block_bounds)
+                    .map(|(&(start, end), &(b_start, b_end))| {
+                        let mut local_sums = RiskSetSums::zeros(nvar, true);
+                        let mut local_tied = RiskSetSums::zeros(nvar, true);
+                        let mut local_ll = 0.0;
+                        let mut local_u = vec![0.0; nvar];
+                        let mut local_imat = Array2::zeros((nvar, nvar));
+                        if allow_fast_exp {
+                            self.agfit4_chunk_centred(
+                                &walk.by_stop[start..end],
+                                &walk.by_entry[start..end],
+                                &walk.death_blocks[b_start..b_end],
+                                0,
+                                0,
+                                eta,
+                                risk,
+                                &mut local_sums,
+                                &mut local_tied,
+                                &mut local_ll,
+                                &mut local_u,
+                                &mut local_imat,
+                            );
+                        } else {
+                            let mut centred = CentredAtZero {
+                                sums: &mut local_sums,
+                                risk,
+                                weights: &self.weights,
+                            };
+                            self.agfit4_stratum(
+                                &walk.by_stop[start..end],
+                                &walk.by_entry[start..end],
+                                &walk.death_blocks[b_start..b_end],
+                                eta,
+                                &mut centred,
+                                &mut local_tied,
+                                &mut local_ll,
+                                &mut local_u,
+                                &mut local_imat,
+                            )
+                            .expect("centred risk set cannot overflow");
+                        }
+                        (local_ll, local_u, local_imat)
+                    })
+                    .collect();
+                return Ok(reduce_fit_parts(parts, u, imat));
+            }
+            if allow_fast_exp {
+                let mut loglik = 0.0;
+                for (&(start, end), &(b_start, b_end)) in walk.bounds.iter().zip(&walk.block_bounds)
+                {
+                    risk_set.sums.clear();
+                    self.agfit4_chunk_centred(
+                        &walk.by_stop[start..end],
+                        &walk.by_entry[start..end],
+                        &walk.death_blocks[b_start..b_end],
+                        0,
+                        0,
+                        eta,
+                        risk,
+                        &mut risk_set.sums,
+                        tied,
+                        &mut loglik,
+                        u,
+                        imat,
+                    );
+                }
+                return Ok(loglik);
             }
             let centred = CentredAtZero {
                 sums: &mut risk_set.sums,
@@ -863,6 +2646,64 @@ impl CoxData {
         }
     }
 
+    fn agfit4_stratum(
+        &self,
+        by_stop: &[Joining],
+        by_entry: &[(f64, usize)],
+        blocks: &[DeathBlock],
+        eta: &[f64],
+        risk_set: &mut impl AgRiskSet,
+        tied: &mut RiskSetSums,
+        loglik: &mut f64,
+        u: &mut [f64],
+        imat: &mut Array2<f64>,
+    ) -> SurvivalResult<()> {
+        let row = self.rows();
+        risk_set.clear();
+        let (mut joined, mut left) = (0, 0);
+        for &block in blocks {
+            while left < block.entry_end {
+                let person = by_entry[left].1;
+                risk_set.remove(person, row(person));
+                left += 1;
+            }
+            while joined < block.stop_end {
+                let person = by_stop[joined].row;
+                risk_set.add(person, row(person))?;
+                joined += 1;
+            }
+            let ndead = block.ndead;
+            let tied_sums = self.efron && ndead > 1;
+            if tied_sums {
+                tied.clear();
+            }
+            let mut death_weight = 0.0;
+            for joining in &by_stop[block.first_death..block.stop_end] {
+                if !joining.death {
+                    continue;
+                }
+                let person = joining.row;
+                let (weight, x) = (self.weights[person], row(person));
+                if tied_sums {
+                    tied.add(weight, risk_set.risk(person), x);
+                }
+                death_weight += weight;
+                *loglik += weight * (eta[person] - risk_set.recenter());
+                add_scaled(u, weight, x);
+            }
+            *loglik += death_time_update(
+                self.efron,
+                risk_set.sums(),
+                ndead,
+                death_weight,
+                tied,
+                u,
+                imat,
+            );
+        }
+        Ok(())
+    }
+
     fn agfit4_walk(
         &self,
         walk: &AgWalk,
@@ -872,52 +2713,19 @@ impl CoxData {
         u: &mut [f64],
         imat: &mut Array2<f64>,
     ) -> SurvivalResult<f64> {
-        let row = self.rows();
         let mut loglik = 0.0;
-        for &(start, end) in &walk.bounds {
-            risk_set.clear();
-            let (by_stop, by_entry) = (&walk.by_stop[start..end], &walk.by_entry[start..end]);
-            let (mut joined, mut left) = (0, 0);
-            while let Some(next) = by_stop[joined..].iter().position(|j| j.death) {
-                let first_death = joined + next;
-                let time = by_stop[first_death].time;
-                while left < by_entry.len() && by_entry[left].0 >= time {
-                    let person = by_entry[left].1;
-                    risk_set.remove(person, row(person));
-                    left += 1;
-                }
-                while joined < by_stop.len() && by_stop[joined].time >= time {
-                    let person = by_stop[joined].row;
-                    risk_set.add(person, row(person))?;
-                    joined += 1;
-                }
-                let deaths = || by_stop[first_death..joined].iter().filter(|j| j.death);
-                let ndead = deaths().count();
-                let tied_sums = self.efron && ndead > 1;
-                if tied_sums {
-                    tied.clear();
-                }
-                let mut death_weight = 0.0;
-                for joining in deaths() {
-                    let person = joining.row;
-                    let (weight, x) = (self.weights[person], row(person));
-                    if tied_sums {
-                        tied.add(weight, risk_set.risk(person), x);
-                    }
-                    death_weight += weight;
-                    loglik += weight * (eta[person] - risk_set.recenter());
-                    add_scaled(u, weight, x);
-                }
-                loglik += death_time_update(
-                    self.efron,
-                    risk_set.sums(),
-                    ndead,
-                    death_weight,
-                    tied,
-                    u,
-                    imat,
-                );
-            }
+        for (&(start, end), &(b_start, b_end)) in walk.bounds.iter().zip(&walk.block_bounds) {
+            self.agfit4_stratum(
+                &walk.by_stop[start..end],
+                &walk.by_entry[start..end],
+                &walk.death_blocks[b_start..b_end],
+                eta,
+                &mut risk_set,
+                tied,
+                &mut loglik,
+                u,
+                imat,
+            )?;
         }
         Ok(loglik)
     }
@@ -976,7 +2784,12 @@ impl CoxData {
             }
             let mut risk_indices = Vec::with_capacity(stratum_end - stratum_start + 1);
             let mut death_indices = Vec::new();
-            let mut singleton_moments = ExactRiskAccumulator::new(self.covar.ncols());
+            let linear_shift = linear_sweep_shift(&log_risk[stratum_start..=stratum_end]);
+            let mut linear_singleton =
+                linear_shift.map(|shift| LinearRiskAccumulator::new(self.covar.ncols(), shift));
+            let mut singleton_moments = linear_singleton
+                .is_none()
+                .then(|| ExactRiskAccumulator::new(self.covar.ncols()));
             let mut sweep = self.exact_sweep(
                 &log_risk[stratum_start..=stratum_end],
                 (stratum_start..=stratum_end)
@@ -997,7 +2810,11 @@ impl CoxData {
                     .take(time_end + 1)
                     .skip(time_start)
                 {
-                    singleton_moments.add(person, log_weight, &self.covar);
+                    if let Some(linear) = linear_singleton.as_mut() {
+                        linear.add(log_weight, row(person));
+                    } else if let Some(moments) = singleton_moments.as_mut() {
+                        moments.add(person, log_weight, &self.covar);
+                    }
                     if let Some(sweep) = sweep.as_mut() {
                         sweep.add(log_weight, row(person));
                     }
@@ -1007,17 +2824,32 @@ impl CoxData {
                     .extend((time_start..=time_end).filter(|&person| self.status[person] != 0));
                 if !death_indices.is_empty() {
                     loglik += if death_indices.len() == 1 && risk_indices.len() > 1 {
-                        apply_exact_event_moments(
-                            &self.covar,
-                            &self.weights,
-                            u,
-                            imat,
-                            &death_indices,
-                            &linear_predictors,
-                            singleton_moments.log_denom,
-                            &singleton_moments.mean,
-                            singleton_moments.covariance.view(),
-                        )
+                        if let Some(linear) = linear_singleton.as_ref() {
+                            apply_exact_event_moments(
+                                &self.covar,
+                                &self.weights,
+                                u,
+                                imat,
+                                &death_indices,
+                                &linear_predictors,
+                                linear.log_denom(),
+                                &linear.mean,
+                                linear.covariance.view(),
+                            )
+                        } else {
+                            let moments = singleton_moments.as_ref().expect("log singleton");
+                            apply_exact_event_moments(
+                                &self.covar,
+                                &self.weights,
+                                u,
+                                imat,
+                                &death_indices,
+                                &linear_predictors,
+                                moments.log_denom,
+                                &moments.mean,
+                                moments.covariance.view(),
+                            )
+                        }
                     } else {
                         add_exact_event_contribution(
                             &self.covar,
@@ -1068,7 +2900,13 @@ impl CoxData {
             } else {
                 None
             };
-            let mut singleton = growing.then(|| ExactRiskAccumulator::new(self.covar.ncols()));
+            let linear_shift = growing
+                .then(|| linear_sweep_shift(&log_risk[first..last]))
+                .flatten();
+            let mut linear_singleton =
+                linear_shift.map(|shift| LinearRiskAccumulator::new(self.covar.ncols(), shift));
+            let mut singleton = (growing && linear_singleton.is_none())
+                .then(|| ExactRiskAccumulator::new(self.covar.ncols()));
             let mut singleton_rows = 0;
             let mut tree =
                 (!growing).then(|| ExactRiskTree::new(first, last - first, self.covar.ncols()));
@@ -1118,6 +2956,22 @@ impl CoxData {
                             tree.log_denom(),
                             tree.mean(),
                             tree.covariance(),
+                        )
+                    } else if let Some(linear) = linear_singleton.as_mut() {
+                        for &row in &risk_indices[singleton_rows..] {
+                            linear.add(log_risk[row], covariates(row));
+                        }
+                        singleton_rows = risk_indices.len();
+                        apply_exact_event_moments(
+                            &self.covar,
+                            &self.weights,
+                            u,
+                            imat,
+                            &death_indices,
+                            &linear_predictors,
+                            linear.log_denom(),
+                            &linear.mean,
+                            linear.covariance.view(),
                         )
                     } else {
                         let moments = singleton.as_mut().expect("growing risk set");
@@ -2001,6 +3855,283 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn parallel_radix_sort_matches_serial_and_is_stable() {
+        let n = 20_000usize;
+        let mut serial: Vec<(u64, u32)> = (0..n)
+            .map(|i| {
+                let t = ((i.wrapping_mul(2654435761) % 300) as f64) * 0.25 - 10.0;
+                (total_order_key(t), i as u32)
+            })
+            .collect();
+        let mut parallel = serial.clone();
+        sort_rows_by_u64_key(&mut serial);
+        parallel_sort_rows_by_u64_key(&mut parallel);
+        assert_eq!(parallel, serial);
+    }
+
+    fn assert_eval_matches(
+        actual: (f64, &[f64], &Array2<f64>),
+        expected: (f64, &[f64], &Array2<f64>),
+        tol: f64,
+        label: &str,
+    ) {
+        let ((actual_ll, actual_u, actual_imat), (ref_ll, ref_u, ref_imat)) = (actual, expected);
+        assert!(
+            actual_ll.is_finite() && (actual_ll - ref_ll).abs() <= tol * ref_ll.abs().max(1.0),
+            "{label} ll: {actual_ll:e} vs {ref_ll:e}"
+        );
+        for j in 0..ref_u.len() {
+            assert!(
+                actual_u[j].is_finite()
+                    && (actual_u[j] - ref_u[j]).abs() <= tol * ref_u[j].abs().max(1.0),
+                "{label} u[{j}]: {:e} vs {:e}",
+                actual_u[j],
+                ref_u[j]
+            );
+            for k in j..ref_u.len() {
+                let scale = (ref_imat[(j, j)] * ref_imat[(k, k)]).sqrt().max(1.0);
+                assert!(
+                    actual_imat[(j, k)].is_finite()
+                        && (actual_imat[(j, k)] - ref_imat[(j, k)]).abs() <= tol * scale,
+                    "{label} imat[{j},{k}]: {:e} vs {:e}",
+                    actual_imat[(j, k)],
+                    ref_imat[(j, k)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn large_single_stratum_parallel_coxfit6_matches_serial_sweep() {
+        let n = 16_384usize;
+        let time: Vec<f64> = (0..n).map(|i| ((i % 200) + 1) as f64 * 0.5).collect();
+        let status: Vec<i32> = (0..n).map(|i| i32::from(i % 3 != 0)).collect();
+        let weights: Vec<f64> = (0..n).map(|i| 0.5 + (i % 5) as f64 * 0.25).collect();
+        for nvar in [3usize, 10usize] {
+            let covar =
+                Array2::from_shape_fn((n, nvar), |(i, j)| ((i * (j + 3)) % 29) as f64 * 0.05 - 0.7);
+            let mut fit = CoxFitBuilder::new(
+                Array1::from_vec(time.clone()),
+                Array1::from_vec(status.clone()),
+                covar,
+            )
+            .weights(Array1::from_vec(weights.clone()))
+            .method(TieMethod::Efron)
+            .build()
+            .unwrap();
+            let beta: Vec<f64> = (0..nvar)
+                .map(|j| 0.15 * if j % 2 == 0 { 1.0 } else { -1.0 })
+                .collect();
+            let actual_ll = fit.evaluate(&beta).unwrap();
+            let mut eta = vec![0.0; n];
+            fit.data.fill_linear_predictors(&beta, &mut eta);
+            let (mut risk_set, mut tied) = (
+                RiskSetSums::zeros(nvar, true),
+                RiskSetSums::zeros(nvar, true),
+            );
+            let (mut ref_ll, mut ref_u, mut ref_imat) =
+                (0.0, vec![0.0; nvar], Array2::zeros((nvar, nvar)));
+            fit.data
+                .coxfit6_stratum(
+                    0,
+                    n,
+                    &eta,
+                    false,
+                    &mut risk_set,
+                    &mut tied,
+                    &mut ref_ll,
+                    &mut ref_u,
+                    &mut ref_imat,
+                )
+                .unwrap();
+            assert_eval_matches(
+                (actual_ll, &fit.u, &fit.imat),
+                (ref_ll, &ref_u, &ref_imat),
+                1e-10,
+                &format!("coxfit6 nvar={nvar}"),
+            );
+        }
+    }
+
+    #[test]
+    fn large_single_stratum_parallel_agfit4_matches_serial_walk() {
+        let n = 16_384usize;
+        let nvar = 4usize;
+        let time: Vec<f64> = (0..n).map(|i| ((i % 250) + 1) as f64 * 0.5).collect();
+        let entry: Vec<f64> = time
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| (t - ((i % 7) as f64 * 0.25 + 0.1)).max(0.0).min(t - 0.05))
+            .collect();
+        let status: Vec<i32> = (0..n).map(|i| i32::from(i % 4 != 0)).collect();
+        let covar =
+            Array2::from_shape_fn((n, nvar), |(i, j)| ((i * (j + 5)) % 23) as f64 * 0.04 - 0.4);
+        let mut fit = CoxFitBuilder::new(Array1::from_vec(time), Array1::from_vec(status), covar)
+            .entry_times(Array1::from_vec(entry))
+            .method(TieMethod::Efron)
+            .build()
+            .unwrap();
+        let beta = [0.2, -0.15, 0.1, -0.05];
+        let actual_ll = fit.evaluate(&beta).unwrap();
+        let Fitter::Agfit4 { walk, .. } = &fit.fitter else {
+            panic!("expected Agfit4");
+        };
+        let mut eta = vec![0.0; n];
+        fit.data.fill_linear_predictors(&beta, &mut eta);
+        let risk: Vec<f64> = eta
+            .iter()
+            .zip(fit.data.weights.iter())
+            .map(|(&e, &w)| e.exp() * w)
+            .collect();
+        let (mut sums, mut tied) = (
+            RiskSetSums::zeros(nvar, true),
+            RiskSetSums::zeros(nvar, true),
+        );
+        let (mut ref_u, mut ref_imat) = (vec![0.0; nvar], Array2::zeros((nvar, nvar)));
+        let centred = CentredAtZero {
+            sums: &mut sums,
+            risk: &risk,
+            weights: &fit.data.weights,
+        };
+        let ref_ll = fit
+            .data
+            .agfit4_walk(walk, &eta, centred, &mut tied, &mut ref_u, &mut ref_imat)
+            .unwrap();
+        assert_eval_matches(
+            (actual_ll, &fit.u, &fit.imat),
+            (ref_ll, &ref_u, &ref_imat),
+            1e-10,
+            "agfit4",
+        );
+    }
+
+    #[test]
+    fn death_time_update_fast_handles_extreme_weights_and_offsets_at_large_n() {
+        let assert_matches_log_ref = |mut fit: CoxFit, beta: &[f64], label: &str| {
+            let nvar = beta.len();
+            let actual_ll = fit.evaluate(beta).unwrap();
+            let (actual_u, actual_imat) = (fit.u.clone(), fit.imat.clone());
+            let (mut ref_u, mut ref_imat) = (vec![0.0; nvar], Array2::zeros((nvar, nvar)));
+            let ref_ll = match &fit.fitter {
+                Fitter::Coxfit6 { .. } => fit.data.coxfit6_log(beta, &mut ref_u, &mut ref_imat),
+                Fitter::Agfit4 { walk, .. } => fit
+                    .data
+                    .agfit4_scales(beta, walk, &mut ref_u, &mut ref_imat)
+                    .unwrap(),
+                _ => unreachable!(),
+            };
+            assert!(
+                actual_ll.is_finite() && (actual_ll - ref_ll).abs() <= 1e-9 * ref_ll.abs(),
+                "{label} ll: {actual_ll:e} vs {ref_ll:e}"
+            );
+            for j in 0..nvar {
+                assert!(
+                    actual_u[j].is_finite()
+                        && (actual_u[j] - ref_u[j]).abs() <= 1e-9 * ref_u[j].abs().max(1e-300),
+                    "{label} u[{j}]: {:e} vs {:e}",
+                    actual_u[j],
+                    ref_u[j]
+                );
+                for k in j..nvar {
+                    let scale = ref_imat[(j, j)].sqrt() * ref_imat[(k, k)].sqrt();
+                    assert!(
+                        actual_imat[(j, k)].is_finite()
+                            && scale > 0.0
+                            && actual_imat[(j, j)] > 0.0
+                            && (actual_imat[(j, k)] - ref_imat[(j, k)]).abs() <= 1e-9 * scale,
+                        "{label} imat[{j},{k}]: {:e} vs {:e}",
+                        actual_imat[(j, k)],
+                        ref_imat[(j, k)]
+                    );
+                }
+            }
+        };
+
+        let make_case =
+            |n: usize, status_fn: fn(usize) -> i32, w: Vec<f64>, o: Vec<f64>, counting: bool| {
+                let time: Vec<f64> = (1..=n).map(|i| i as f64).collect();
+                let status: Vec<i32> = (0..n).map(status_fn).collect();
+                let covar = Array2::from_shape_fn((n, 2), |(i, j)| {
+                    ((i * (j + 3)) % 17) as f64 * 0.05 - 0.4
+                });
+                let mut b = CoxFitBuilder::new(
+                    Array1::from_vec(time.clone()),
+                    Array1::from_vec(status),
+                    covar,
+                )
+                .weights(Array1::from_vec(w))
+                .offset(Array1::from_vec(o))
+                .method(TieMethod::Efron);
+                if counting {
+                    b = b.entry_times(Array1::from_vec(
+                        time.iter().map(|&t| (t - 25.0).max(0.0)).collect(),
+                    ));
+                }
+                b.build().unwrap()
+            };
+
+        // Case 1: overflow -> NaN without guard (w = 1e250, offset = -715).
+        assert_matches_log_ref(
+            make_case(
+                512,
+                |i| i32::from(i % 2 == 1),
+                vec![1e250; 512],
+                vec![-715.0; 512],
+                false,
+            ),
+            &[0.2, -0.15],
+            "overflow",
+        );
+        // Case 2: uniform underflow (w = 1e-250, offset = +700).
+        assert_matches_log_ref(
+            make_case(
+                1024,
+                |i| i32::from(i % 3 != 0),
+                vec![1e-250; 1024],
+                vec![700.0; 1024],
+                false,
+            ),
+            &[0.1, -0.2],
+            "uniform_underflow",
+        );
+        // Case 3: heterogeneous underflow in both coxfit6 and agfit4.
+        for counting in [false, true] {
+            let (w, o): (Vec<f64>, Vec<f64>) = (0..512)
+                .map(|i| match (counting, i % 2 == 0) {
+                    (true, true) => (1e-250, 100.0),
+                    (true, false) => (1e10, 190.0),
+                    (false, true) => (1e-250, 500.0),
+                    (false, false) => (1e-100, 400.0),
+                })
+                .unzip();
+            assert_matches_log_ref(
+                make_case(512, |i| i32::from(i % 2 == 0), w, o, counting),
+                &[0.15, -0.1],
+                if counting {
+                    "het_agfit4"
+                } else {
+                    "het_coxfit6"
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn covariate_anchor_needed_handles_subnormal_beta_with_infinite_x() {
+        let x_inf = Array2::from_shape_vec((2, 1), vec![1.0, f64::INFINITY]).unwrap();
+        let x_fin = Array2::from_shape_vec((2, 1), vec![1.0, -2.0]).unwrap();
+        let subnormal_beta = [1e-310];
+        assert!(predictors::covariate_anchor_needed(
+            x_inf.view(),
+            &subnormal_beta
+        ));
+        assert!(!predictors::covariate_anchor_needed(
+            x_fin.view(),
+            &subnormal_beta
+        ));
     }
 }
 

@@ -828,15 +828,19 @@ pub fn advanced_calibration_metrics(
         .collect();
 
     let ici = errors.iter().sum::<f64>() / n as f64;
+    let emax = errors.iter().copied().fold(0.0_f64, f64::max);
 
-    errors.sort_by(f64::total_cmp);
+    let e50_idx = ((n as f64 * 0.5).floor() as usize).min(n - 1);
+    let e90_idx = ((n as f64 * 0.9).floor() as usize).min(n - 1);
 
-    let e50_idx = (n as f64 * 0.5).floor() as usize;
-    let e90_idx = (n as f64 * 0.9).floor() as usize;
-
-    let e50 = errors[e50_idx.min(n - 1)];
-    let e90 = errors[e90_idx.min(n - 1)];
-    let emax = errors.last().cloned().unwrap_or(0.0);
+    let (_, e90_ref, _) = errors.select_nth_unstable_by(e90_idx, f64::total_cmp);
+    let e90 = *e90_ref;
+    let e50 = if e50_idx == e90_idx {
+        e90
+    } else {
+        let (_, e50_ref, _) = errors[..e90_idx].select_nth_unstable_by(e50_idx, f64::total_cmp);
+        *e50_ref
+    };
 
     let (spiegelhalter_z, spiegelhalter_p) = spiegelhalter_test(&predicted_risk, &observed_outcome);
 
@@ -878,36 +882,88 @@ fn loess_smooth(x: &[f64], y: &[f64], n_points: usize) -> Vec<f64> {
     }
 
     let span = (n_points as f64 / n as f64).clamp(0.1, 1.0);
-    let window = (span * n as f64).ceil() as usize;
-
-    let mut smoothed = vec![0.0; n];
+    let w = ((span * n as f64).ceil() as usize).clamp(1, n);
 
     let mut indices: Vec<usize> = (0..n).collect();
     indices.sort_by(|&a, &b| x[a].total_cmp(&x[b]));
 
-    for i in 0..n {
-        let xi = x[i];
+    let mut sx = Vec::with_capacity(n);
+    let mut sy = Vec::with_capacity(n);
+    for &idx in &indices {
+        sx.push(x[idx]);
+        sy.push(y[idx]);
+    }
 
-        let mut distances: Vec<(usize, f64)> = (0..n).map(|j| (j, (x[j] - xi).abs())).collect();
-        distances.sort_by(|a, b| a.1.total_cmp(&b.1));
-
-        let max_dist = distances[window.min(n) - 1].1.max(1e-10);
+    let max_left = n - w;
+    let eval_point = |pos: usize, left: usize| -> f64 {
+        let xi = sx[pos];
+        let max_dist = (xi - sx[left]).max(sx[left + w - 1] - xi).max(1e-10);
+        let inv_max_dist = 1.0 / max_dist;
 
         let mut sum_w = 0.0;
         let mut sum_wy = 0.0;
-
-        for &(j, dist) in distances.iter().take(window) {
-            let u = dist / max_dist;
-            let w = if u < 1.0 {
-                (1.0 - u.powi(3)).powi(3)
-            } else {
-                0.0
-            };
-            sum_w += w;
-            sum_wy += w * y[j];
+        let x_win = &sx[left..left + w];
+        let y_win = &sy[left..left + w];
+        for j in 0..w {
+            let u = (x_win[j] - xi).abs() * inv_max_dist;
+            if u < 1.0 {
+                let t = 1.0 - u * u * u;
+                let weight = t * t * t;
+                sum_w += weight;
+                sum_wy += weight * y_win[j];
+            }
         }
+        if sum_w > 0.0 { sum_wy / sum_w } else { sy[pos] }
+    };
 
-        smoothed[i] = if sum_w > 0.0 { sum_wy / sum_w } else { y[i] };
+    let mut smoothed = vec![0.0; n];
+    if n.saturating_mul(w) >= 65_536 && n >= 256 {
+        let sorted_smoothed: Vec<f64> = (0..n)
+            .into_par_iter()
+            .chunks(64)
+            .flat_map_iter(|chunk| {
+                let first = chunk[0];
+                let xi0 = sx[first];
+                let mut left = if max_left == 0 {
+                    0
+                } else {
+                    let two_xi0 = 2.0 * xi0;
+                    // Find smallest left in 0..=max_left with sx[left] + sx[left + w] >= 2 * xi0.
+                    let mut lo = 0usize;
+                    let mut hi = max_left;
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if sx[mid] + sx[mid + w] < two_xi0 {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    lo
+                };
+                let mut out = Vec::with_capacity(chunk.len());
+                for pos in chunk {
+                    let xi = sx[pos];
+                    while left < max_left && (sx[left + w] - xi) < (xi - sx[left]) {
+                        left += 1;
+                    }
+                    out.push(eval_point(pos, left));
+                }
+                out
+            })
+            .collect();
+        for (pos, &orig_idx) in indices.iter().enumerate() {
+            smoothed[orig_idx] = sorted_smoothed[pos];
+        }
+    } else {
+        let mut left = 0usize;
+        for pos in 0..n {
+            let xi = sx[pos];
+            while left < max_left && (sx[left + w] - xi) < (xi - sx[left]) {
+                left += 1;
+            }
+            smoothed[indices[pos]] = eval_point(pos, left);
+        }
     }
 
     smoothed
@@ -993,15 +1049,9 @@ pub fn time_dependent_calibration(
     let n = time.len();
     let n_times = eval_times.len();
 
-    let mut ici_vec = vec![0.0; n_times];
-    let mut e50_vec = vec![0.0; n_times];
-    let mut e90_vec = vec![0.0; n_times];
-    let mut slope_vec = vec![1.0; n_times];
-    let mut intercept_vec = vec![0.0; n_times];
-
-    for (t_idx, &eval_t) in eval_times.iter().enumerate() {
-        let mut pred_at_t = Vec::new();
-        let mut obs_at_t = Vec::new();
+    let eval_one = |t_idx: usize, eval_t: f64| -> PyResult<(f64, f64, f64, f64, f64)> {
+        let mut pred_at_t = Vec::with_capacity(n);
+        let mut obs_at_t = Vec::with_capacity(n);
 
         for i in 0..n {
             let pred = predicted_survival[i][t_idx];
@@ -1019,12 +1069,44 @@ pub fn time_dependent_calibration(
 
         if !pred_at_t.is_empty() {
             let result = advanced_calibration_metrics(pred_at_t, obs_at_t, Some(5))?;
-            ici_vec[t_idx] = result.ici;
-            e50_vec[t_idx] = result.e50;
-            e90_vec[t_idx] = result.e90;
-            slope_vec[t_idx] = result.calibration_slope;
-            intercept_vec[t_idx] = result.calibration_intercept;
+            Ok((
+                result.ici,
+                result.e50,
+                result.e90,
+                result.calibration_slope,
+                result.calibration_intercept,
+            ))
+        } else {
+            Ok((0.0, 0.0, 0.0, 1.0, 0.0))
         }
+    };
+
+    let rows: Vec<(f64, f64, f64, f64, f64)> = if n_times >= 2 && n.saturating_mul(n_times) >= 1024
+    {
+        eval_times
+            .par_iter()
+            .enumerate()
+            .map(|(t_idx, &eval_t)| eval_one(t_idx, eval_t))
+            .collect::<PyResult<Vec<_>>>()?
+    } else {
+        eval_times
+            .iter()
+            .enumerate()
+            .map(|(t_idx, &eval_t)| eval_one(t_idx, eval_t))
+            .collect::<PyResult<Vec<_>>>()?
+    };
+
+    let mut ici_vec = Vec::with_capacity(n_times);
+    let mut e50_vec = Vec::with_capacity(n_times);
+    let mut e90_vec = Vec::with_capacity(n_times);
+    let mut slope_vec = Vec::with_capacity(n_times);
+    let mut intercept_vec = Vec::with_capacity(n_times);
+    for (ici, e50, e90, slope, intercept) in rows {
+        ici_vec.push(ici);
+        e50_vec.push(e50);
+        e90_vec.push(e90);
+        slope_vec.push(slope);
+        intercept_vec.push(intercept);
     }
 
     Ok(TimeDependentCalibrationResult {

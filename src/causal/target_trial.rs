@@ -76,23 +76,23 @@ impl TrialEmulationConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct ClonedObservation {
-    clone_type: i32,
     followup_time: f64,
+    weight: f64,
+    clone_type: i32,
     event: i32,
     censored_by_protocol: bool,
-    weight: f64,
 }
 
-fn create_clones(
+#[inline]
+fn create_clone_pair(
     obs_time: f64,
     obs_status: i32,
     treatment_time: Option<f64>,
     config: &TrialEmulationConfig,
-) -> [ClonedObservation; 2] {
+) -> (ClonedObservation, ClonedObservation) {
     let treated_clone = ClonedObservation {
-        clone_type: 1,
         followup_time: match treatment_time {
             Some(t_time) if t_time <= config.grace_period => {
                 (obs_time - t_time).min(config.max_followup)
@@ -100,6 +100,8 @@ fn create_clones(
             Some(t_time) => t_time.min(config.max_followup),
             None => obs_time.min(config.max_followup),
         },
+        weight: 1.0,
+        clone_type: 1,
         event: match treatment_time {
             Some(t_time) if t_time <= config.grace_period => obs_status,
             Some(_) => 0,
@@ -108,25 +110,24 @@ fn create_clones(
         censored_by_protocol: treatment_time
             .map(|t| t > config.grace_period)
             .unwrap_or(true),
-        weight: 1.0,
     };
 
     let control_clone = ClonedObservation {
-        clone_type: 0,
         followup_time: match treatment_time {
             Some(t_time) => t_time.min(obs_time).min(config.max_followup),
             None => obs_time.min(config.max_followup),
         },
+        weight: 1.0,
+        clone_type: 0,
         event: match treatment_time {
             Some(t_time) if t_time >= obs_time => obs_status,
             Some(_) => 0,
             None => obs_status,
         },
         censored_by_protocol: treatment_time.map(|t| t < obs_time).unwrap_or(false),
-        weight: 1.0,
     };
 
-    [treated_clone, control_clone]
+    (treated_clone, control_clone)
 }
 
 fn compute_censoring_weights(clones: &mut [ClonedObservation], config: &TrialEmulationConfig) {
@@ -134,72 +135,151 @@ fn compute_censoring_weights(clones: &mut [ClonedObservation], config: &TrialEmu
         return;
     }
 
+    let proto_weight = 1.0 / config.trim_weights.max(0.1);
     for clone in clones.iter_mut() {
         if clone.censored_by_protocol {
-            clone.weight = 1.0 / config.trim_weights.max(0.1);
+            clone.weight = proto_weight;
         }
     }
 
     if config.stabilized_weights {
         let total_weight: f64 = clones.iter().map(|c| c.weight).sum();
-        let n = clones.len() as f64;
+        let scale = clones.len() as f64 / total_weight;
         for clone in clones.iter_mut() {
-            clone.weight *= n / total_weight;
+            clone.weight *= scale;
         }
     }
 }
 
-fn weighted_kaplan_meier(
-    clones: &[ClonedObservation],
-    treatment_arm: i32,
+/// Computes weighted Kaplan-Meier curves for both treated (arm=1) and control (arm=0)
+/// in a single linear pass over clones already sorted descending by `followup_time`.
+fn weighted_km_both_from_sorted_desc(
+    sorted_desc: &[ClonedObservation],
     time_points: &[f64],
-) -> Vec<f64> {
-    let arm_clones: Vec<&ClonedObservation> = clones
-        .iter()
-        .filter(|c| c.clone_type == treatment_arm)
-        .collect();
+) -> (Vec<f64>, Vec<f64>) {
+    let m = time_points.len();
+    let mut at_risk_t = 0.0;
+    let mut at_risk_c = 0.0;
+    let mut has_t = false;
+    let mut has_c = false;
 
-    if arm_clones.is_empty() {
-        return vec![1.0; time_points.len()];
-    }
-
-    let mut events: std::collections::BTreeMap<i64, (f64, f64)> = std::collections::BTreeMap::new();
-
-    for clone in &arm_clones {
-        let key = (clone.followup_time * 1e6) as i64;
-        let entry = events.entry(key).or_insert((0.0, 0.0));
-        entry.1 += clone.weight;
-        if clone.event == 1 {
-            entry.0 += clone.weight;
+    for c in sorted_desc {
+        if c.clone_type == 1 {
+            at_risk_t += c.weight;
+            has_t = true;
+        } else {
+            at_risk_c += c.weight;
+            has_c = true;
         }
     }
 
-    let total_weight: f64 = arm_clones.iter().map(|c| c.weight).sum();
-    let mut at_risk = total_weight;
-    let mut cum_surv = 1.0;
+    let mut surv_t = Vec::with_capacity(m);
+    let mut surv_c = Vec::with_capacity(m);
+    let mut cum_t = 1.0;
+    let mut cum_c = 1.0;
 
-    let mut survival = Vec::with_capacity(time_points.len());
-    let event_times: Vec<i64> = events.keys().copied().collect();
-    let mut event_idx = 0;
+    // Reverse iteration walks `followup_time` (and thus `(followup_time * 1e6) as i64`) ascending.
+    let len = sorted_desc.len();
+    let mut rev_idx = 0usize;
 
-    for &t in time_points {
-        let t_key = (t * 1e6) as i64;
-
-        while event_idx < event_times.len() && event_times[event_idx] <= t_key {
-            let key = event_times[event_idx];
-            if let Some(&(d, n)) = events.get(&key) {
-                if at_risk > 0.0 {
-                    cum_surv *= 1.0 - d / at_risk;
-                }
-                at_risk -= n;
+    for &tp in time_points {
+        let t_key = (tp * 1e6) as i64;
+        while rev_idx < len {
+            let key = (sorted_desc[len - 1 - rev_idx].followup_time * 1e6) as i64;
+            if key > t_key {
+                break;
             }
-            event_idx += 1;
+            let mut d_t = 0.0;
+            let mut n_t = 0.0;
+            let mut d_c = 0.0;
+            let mut n_c = 0.0;
+            while rev_idx < len {
+                let c = &sorted_desc[len - 1 - rev_idx];
+                if (c.followup_time * 1e6) as i64 != key {
+                    break;
+                }
+                if c.clone_type == 1 {
+                    n_t += c.weight;
+                    if c.event == 1 {
+                        d_t += c.weight;
+                    }
+                } else {
+                    n_c += c.weight;
+                    if c.event == 1 {
+                        d_c += c.weight;
+                    }
+                }
+                rev_idx += 1;
+            }
+            if n_t > 0.0 {
+                if at_risk_t > 0.0 {
+                    cum_t *= 1.0 - d_t / at_risk_t;
+                }
+                at_risk_t -= n_t;
+            }
+            if n_c > 0.0 {
+                if at_risk_c > 0.0 {
+                    cum_c *= 1.0 - d_c / at_risk_c;
+                }
+                at_risk_c -= n_c;
+            }
         }
-
-        survival.push(cum_surv);
+        surv_t.push(if has_t { cum_t } else { 1.0 });
+        surv_c.push(if has_c { cum_c } else { 1.0 });
     }
 
-    survival
+    (surv_t, surv_c)
+}
+
+fn estimate_hazard_ratio_sorted_desc(sorted_desc: &[ClonedObservation]) -> f64 {
+    // Precompute cumulative treated/control risk-set weights for event rows only.
+    let mut event_terms: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let mut r1 = 0.0;
+    let mut r0 = 0.0;
+
+    for c in sorted_desc {
+        if c.clone_type == 1 {
+            r1 += c.weight;
+        } else {
+            r0 += c.weight;
+        }
+        if c.event == 1 {
+            event_terms.push((r1, r0, c.weight, c.clone_type as f64));
+        }
+    }
+
+    if event_terms.is_empty() {
+        return 1.0;
+    }
+
+    let mut beta = 0.0_f64;
+    for _ in 0..50 {
+        let exp_beta = beta.exp();
+        let mut gradient = 0.0;
+        let mut hessian = 0.0;
+
+        for &(er1, er0, w, trt) in &event_terms {
+            let w1 = exp_beta * er1;
+            let risk_sum = w1 + er0;
+            if risk_sum > 0.0 {
+                let trt_bar = w1 / risk_sum;
+                gradient += w * (trt - trt_bar);
+                hessian += w * trt_bar * (1.0 - trt_bar);
+            }
+        }
+
+        if hessian.abs() > crate::constants::DIVISION_FLOOR {
+            let step = gradient / hessian;
+            beta += step;
+            if step.abs() < 1e-12 {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    beta.exp()
 }
 
 #[pyfunction]
@@ -222,16 +302,36 @@ pub fn target_trial_emulation(
     }
 
     let _ = (&x_baseline, &x_censoring, n_vars_baseline, n_vars_censoring);
-    let mut all_clones: Vec<ClonedObservation> = (0..n_obs)
-        .into_par_iter()
-        .flat_map_iter(|i| create_clones(time[i], status[i], treatment_time[i], config))
+    let config = config.clone();
+
+    Ok(crate::causal::detach_gil(move || {
+        target_trial_emulation_core(&time, &status, &treatment_time, n_obs, &config)
+    }))
+}
+
+fn target_trial_emulation_core(
+    time: &[f64],
+    status: &[i32],
+    treatment_time: &[Option<f64>],
+    n_obs: usize,
+    config: &TrialEmulationConfig,
+) -> TargetTrialResult {
+    let base_pairs: Vec<(ClonedObservation, ClonedObservation)> = (0..n_obs)
+        .map(|i| create_clone_pair(time[i], status[i], treatment_time[i], config))
         .collect();
+
+    let mut all_clones = Vec::with_capacity(2 * n_obs);
+    for &(t_clone, c_clone) in &base_pairs {
+        all_clones.push(t_clone);
+        all_clones.push(c_clone);
+    }
 
     compute_censoring_weights(&mut all_clones, config);
 
     let n_clones = all_clones.len();
-    let n_treated: usize = all_clones.iter().filter(|c| c.clone_type == 1).count();
-    let n_control = n_clones - n_treated;
+    let n_treated = n_obs;
+    let n_control = n_obs;
+    let weights: Vec<f64> = all_clones.iter().map(|c| c.weight).collect();
 
     let max_time = all_clones
         .iter()
@@ -241,24 +341,24 @@ pub fn target_trial_emulation(
         .map(|i| max_time * (i as f64 + 1.0) / 100.0)
         .collect();
 
-    let survival_treated = weighted_kaplan_meier(&all_clones, 1, &time_points);
-    let survival_control = weighted_kaplan_meier(&all_clones, 0, &time_points);
+    all_clones.sort_by(|a, b| b.followup_time.total_cmp(&a.followup_time));
+
+    let (survival_treated, survival_control) =
+        weighted_km_both_from_sorted_desc(&all_clones, &time_points);
 
     let tau = max_time;
     let rmst_treated = compute_rmst(&time_points, &survival_treated, tau);
     let rmst_control = compute_rmst(&time_points, &survival_control, tau);
     let risk_difference = rmst_treated - rmst_control;
 
-    let hazard_ratio = estimate_hazard_ratio(&all_clones);
+    let hazard_ratio = estimate_hazard_ratio_sorted_desc(&all_clones);
 
-    let (hr_se, rd_se) = bootstrap_standard_errors(&time, &status, &treatment_time, n_obs, config);
+    let (hr_se, rd_se) = bootstrap_standard_errors(&base_pairs, config);
 
     let (hr_ci_lower, hr_ci_upper) = exp_ci_95(hazard_ratio.ln(), hr_se);
     let (rd_ci_lower, rd_ci_upper) = normal_ci_95(risk_difference, rd_se);
 
-    let weights: Vec<f64> = all_clones.iter().map(|c| c.weight).collect();
-
-    Ok(TargetTrialResult {
+    TargetTrialResult {
         hazard_ratio,
         hr_ci_lower,
         hr_ci_upper,
@@ -273,7 +373,7 @@ pub fn target_trial_emulation(
         n_control,
         n_clones,
         weights,
-    })
+    }
 }
 
 fn compute_rmst(time_points: &[f64], survival: &[f64], tau: f64) -> f64 {
@@ -298,81 +398,58 @@ fn compute_rmst(time_points: &[f64], survival: &[f64], tau: f64) -> f64 {
     rmst
 }
 
-fn estimate_hazard_ratio(clones: &[ClonedObservation]) -> f64 {
-    let mut beta = 0.0;
-
-    for _ in 0..50 {
-        let mut gradient = 0.0;
-        let mut hessian = 0.0;
-
-        let mut sorted_clones: Vec<&ClonedObservation> = clones.iter().collect();
-        sorted_clones.sort_by(|a, b| b.followup_time.total_cmp(&a.followup_time));
-
-        let mut risk_sum = 0.0;
-        let mut weighted_trt = 0.0;
-
-        for clone in &sorted_clones {
-            let exp_eta = (beta * clone.clone_type as f64).exp() * clone.weight;
-            risk_sum += exp_eta;
-            weighted_trt += exp_eta * clone.clone_type as f64;
-
-            if clone.event == 1 && risk_sum > 0.0 {
-                let trt_bar = weighted_trt / risk_sum;
-                gradient += clone.weight * (clone.clone_type as f64 - trt_bar);
-                hessian += clone.weight * trt_bar * (1.0 - trt_bar);
-            }
-        }
-
-        if hessian.abs() > crate::constants::DIVISION_FLOOR {
-            beta += gradient / hessian;
-        }
-    }
-
-    beta.exp()
-}
-
 fn bootstrap_standard_errors(
-    time: &[f64],
-    status: &[i32],
-    treatment_time: &[Option<f64>],
-    n_obs: usize,
+    base_pairs: &[(ClonedObservation, ClonedObservation)],
     config: &TrialEmulationConfig,
 ) -> (f64, f64) {
-    let results: Vec<(f64, f64)> = (0..config.n_bootstrap)
-        .into_par_iter()
-        .filter_map(|b| {
-            let mut rng = crate::internal::rng::Rng::with_seed(b as u64 + 54321);
-            let indices: Vec<usize> = (0..n_obs).map(|_| rng.usize(0..n_obs)).collect();
+    let n_obs = base_pairs.len();
+    if n_obs == 0 || config.n_bootstrap < 2 {
+        return (0.5, 0.5);
+    }
 
-            let mut all_clones: Vec<ClonedObservation> = Vec::with_capacity(n_obs * 2);
-            for &i in &indices {
-                all_clones.extend(create_clones(time[i], status[i], treatment_time[i], config));
-            }
+    let run_boot = |b: usize| -> Option<(f64, f64)> {
+        let mut rng = crate::internal::rng::Rng::with_seed(b as u64 + 54321);
+        let mut boot_clones = Vec::with_capacity(2 * n_obs);
+        let mut max_time = 0.0_f64;
 
-            if all_clones.is_empty() {
-                return None;
-            }
+        for _ in 0..n_obs {
+            let i = rng.usize(0..n_obs);
+            let (t_clone, c_clone) = base_pairs[i];
+            max_time = max_time
+                .max(t_clone.followup_time)
+                .max(c_clone.followup_time);
+            boot_clones.push(t_clone);
+            boot_clones.push(c_clone);
+        }
 
-            let hr = estimate_hazard_ratio(&all_clones);
+        if boot_clones.is_empty() {
+            return None;
+        }
 
-            let max_time = all_clones
-                .iter()
-                .map(|c| c.followup_time)
-                .fold(0.0, f64::max);
-            let time_points: Vec<f64> = (0..50)
-                .map(|i| max_time * (i as f64 + 1.0) / 50.0)
-                .collect();
+        boot_clones.sort_by(|a, b| b.followup_time.total_cmp(&a.followup_time));
 
-            let surv_t = weighted_kaplan_meier(&all_clones, 1, &time_points);
-            let surv_c = weighted_kaplan_meier(&all_clones, 0, &time_points);
+        let hr = estimate_hazard_ratio_sorted_desc(&boot_clones);
 
-            let rmst_t = compute_rmst(&time_points, &surv_t, max_time);
-            let rmst_c = compute_rmst(&time_points, &surv_c, max_time);
-            let rd = rmst_t - rmst_c;
+        let time_points: [f64; 50] = std::array::from_fn(|i| max_time * (i as f64 + 1.0) / 50.0);
 
-            Some((hr.ln(), rd))
-        })
-        .collect();
+        let (surv_t, surv_c) = weighted_km_both_from_sorted_desc(&boot_clones, &time_points);
+
+        let rmst_t = compute_rmst(&time_points, &surv_t, max_time);
+        let rmst_c = compute_rmst(&time_points, &surv_c, max_time);
+        let rd = rmst_t - rmst_c;
+
+        Some((hr.ln(), rd))
+    };
+
+    let results: Vec<(f64, f64)> = if config.n_bootstrap >= 8 && config.n_bootstrap * n_obs >= 2048
+    {
+        (0..config.n_bootstrap)
+            .into_par_iter()
+            .filter_map(run_boot)
+            .collect()
+    } else {
+        (0..config.n_bootstrap).filter_map(run_boot).collect()
+    };
 
     if results.len() < 2 {
         return (0.5, 0.5);
@@ -407,58 +484,45 @@ pub fn sequential_trial_emulation(
     n_vars: usize,
     trial_starts: Vec<f64>,
 ) -> PyResult<Vec<TargetTrialResult>> {
-    let mut results = Vec::new();
-
-    for &trial_start in &trial_starts {
-        let eligible: Vec<usize> = (0..n_obs)
-            .filter(|&i| {
-                enrollment_times[i] <= trial_start
-                    && event_times[i] > trial_start
-                    && treatment_times[i].map(|t| t >= trial_start).unwrap_or(true)
-            })
-            .collect();
-
-        if eligible.len() < 10 {
-            continue;
-        }
-
-        let time: Vec<f64> = eligible
-            .iter()
-            .map(|&i| event_times[i] - trial_start)
-            .collect();
-        let status: Vec<i32> = eligible.iter().map(|&i| event_status[i]).collect();
-        let treatment_time: Vec<Option<f64>> = eligible
-            .iter()
-            .map(|&i| treatment_times[i].map(|t| t - trial_start))
-            .collect();
-        let x: Vec<f64> = {
-            let mut result = Vec::with_capacity(eligible.len() * n_vars);
-            for &i in &eligible {
-                for j in 0..n_vars {
-                    result.push(x_baseline[i * n_vars + j]);
-                }
-            }
-            result
-        };
-
+    let _ = (&x_baseline, n_vars);
+    Ok(crate::causal::detach_gil(move || {
+        let mut results = Vec::new();
         let config = TrialEmulationConfig::new(0.0, None, true, true, 0.01, 50);
 
-        if let Ok(result) = target_trial_emulation(
-            time,
-            status,
-            treatment_time,
-            x.clone(),
-            x,
-            eligible.len(),
-            n_vars,
-            n_vars,
-            &config,
-        ) {
-            results.push(result);
-        }
-    }
+        for &trial_start in &trial_starts {
+            let eligible: Vec<usize> = (0..n_obs)
+                .filter(|&i| {
+                    enrollment_times[i] <= trial_start
+                        && event_times[i] > trial_start
+                        && treatment_times[i].map(|t| t >= trial_start).unwrap_or(true)
+                })
+                .collect();
 
-    Ok(results)
+            if eligible.len() < 10 {
+                continue;
+            }
+
+            let time: Vec<f64> = eligible
+                .iter()
+                .map(|&i| event_times[i] - trial_start)
+                .collect();
+            let status: Vec<i32> = eligible.iter().map(|&i| event_status[i]).collect();
+            let treatment_time: Vec<Option<f64>> = eligible
+                .iter()
+                .map(|&i| treatment_times[i].map(|t| t - trial_start))
+                .collect();
+
+            results.push(target_trial_emulation_core(
+                &time,
+                &status,
+                &treatment_time,
+                eligible.len(),
+                &config,
+            ));
+        }
+
+        results
+    }))
 }
 
 #[cfg(test)]

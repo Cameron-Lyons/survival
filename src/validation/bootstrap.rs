@@ -250,34 +250,41 @@ pub(crate) fn bootstrap_cox(
     original_fit.fit()?;
     let original_beta = original_fit.results().coefficients;
     let seed = config.seed.unwrap_or(crate::constants::DEFAULT_RANDOM_SEED);
+    let sorted_cov_slice = sorted_covariates.as_slice().unwrap();
     let bootstrap_coefs: Vec<Vec<f64>> = (0..config.n_bootstrap)
         .into_par_iter()
         .filter_map(|b| {
             let indices = bootstrap_sample_indices(n, seed, b);
-            let boot_time: Vec<f64> = indices.iter().map(|&i| sorted_time[i]).collect();
-            let boot_status: Vec<i32> = indices.iter().map(|&i| sorted_status[i]).collect();
-            let boot_weights: Option<Vec<f64>> = sorted_weights
-                .as_ref()
-                .map(|weights| indices.iter().map(|&i| weights[i]).collect());
-            let mut boot_covariates = Array2::zeros((n, nvar));
-            for (new_idx, &orig_idx) in indices.iter().enumerate() {
-                for var in 0..nvar {
-                    boot_covariates[[new_idx, var]] = sorted_covariates[[orig_idx, var]];
+            // sorted_time is already descending, so counting sort over 0..n yields
+            // descending bootstrap order directly in O(n) with a single copy.
+            let mut counts = vec![0usize; n];
+            for &idx in &indices {
+                counts[idx] += 1;
+            }
+            let mut resorted_time = Vec::with_capacity(n);
+            let mut resorted_status = Vec::with_capacity(n);
+            let mut resorted_weights = sorted_weights.as_ref().map(|_| Vec::with_capacity(n));
+            let mut resorted_cov_flat = Vec::with_capacity(n * nvar);
+            for orig_idx in 0..n {
+                let c = counts[orig_idx];
+                if c == 0 {
+                    continue;
+                }
+                let t = sorted_time[orig_idx];
+                let s = sorted_status[orig_idx];
+                let cov_row = &sorted_cov_slice[orig_idx * nvar..(orig_idx + 1) * nvar];
+                for _ in 0..c {
+                    resorted_time.push(t);
+                    resorted_status.push(s);
+                    if let (Some(sw), Some(rw)) =
+                        (sorted_weights.as_ref(), resorted_weights.as_mut())
+                    {
+                        rw.push(sw[orig_idx]);
+                    }
+                    resorted_cov_flat.extend_from_slice(cov_row);
                 }
             }
-            let mut boot_indices: Vec<usize> = (0..n).collect();
-            boot_indices.sort_by(|&a, &b| boot_time[b].total_cmp(&boot_time[a]));
-            let resorted_time: Vec<f64> = boot_indices.iter().map(|&i| boot_time[i]).collect();
-            let resorted_status: Vec<i32> = boot_indices.iter().map(|&i| boot_status[i]).collect();
-            let resorted_weights: Option<Vec<f64>> = boot_weights
-                .as_ref()
-                .map(|weights| boot_indices.iter().map(|&i| weights[i]).collect());
-            let mut resorted_covariates = Array2::zeros((n, nvar));
-            for (new_idx, &orig_idx) in boot_indices.iter().enumerate() {
-                for var in 0..nvar {
-                    resorted_covariates[[new_idx, var]] = boot_covariates[[orig_idx, var]];
-                }
-            }
+            let resorted_covariates = Array2::from_shape_vec((n, nvar), resorted_cov_flat).ok()?;
             let time_arr = Array1::from_vec(resorted_time);
             let status_arr = Array1::from_vec(resorted_status);
             let mut builder = CoxFitBuilder::new(time_arr, status_arr, resorted_covariates)

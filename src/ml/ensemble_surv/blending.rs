@@ -1,4 +1,3 @@
-
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct BlendingResult {
@@ -48,34 +47,21 @@ pub fn blending_survival(
         ));
     }
 
-    let outcomes: Vec<f64> = val_event.iter().map(|&e| e as f64).collect();
-    let blend_weights = nnls_weights(&val_predictions, &outcomes, n_models);
+    Ok(detach_gil(|| {
+        let outcomes: Vec<f64> = val_event.iter().map(|&e| e as f64).collect();
+        let blend_weights = nnls_weights(&val_predictions, &outcomes, n_models);
 
-    let n_test = test_predictions[0].len();
-    let blended_predictions: Vec<f64> = (0..n_test)
-        .into_par_iter()
-        .map(|i| {
-            (0..n_models)
-                .map(|m| blend_weights[m] * test_predictions[m][i])
-                .sum()
-        })
-        .collect();
+        let n_test = test_predictions[0].len();
+        let blended_predictions =
+            blend_weighted_predictions(&test_predictions, &blend_weights, n_test);
+        let val_blended = blend_weighted_predictions(&val_predictions, &blend_weights, n_val);
 
-    let val_blended: Vec<f64> = (0..n_val)
-        .into_par_iter()
-        .map(|i| {
-            (0..n_models)
-                .map(|m| blend_weights[m] * val_predictions[m][i])
-                .sum()
-        })
-        .collect();
+        let validation_c_index = compute_c_index(&val_time, &val_event, &val_blended);
 
-    let validation_c_index = compute_c_index(&val_time, &val_event, &val_blended);
-
-    Ok(BlendingResult {
-        blend_weights,
-        blended_predictions,
-        validation_c_index,
-    })
+        BlendingResult {
+            blend_weights,
+            blended_predictions,
+            validation_c_index,
+        }
+    }))
 }
-

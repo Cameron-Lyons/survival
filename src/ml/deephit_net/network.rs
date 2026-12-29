@@ -168,23 +168,34 @@ fn softmax_pmf(
 ) -> Vec<f32> {
     let total_outputs = num_risks * num_durations;
     let mut pmf = vec![0.0f32; batch_size * total_outputs];
+    if batch_size == 0 || total_outputs == 0 {
+        return pmf;
+    }
 
-    for i in 0..batch_size {
-        let start = i * total_outputs;
-        let end = start + total_outputs;
-
-        let max_val = logits[start..end]
-            .iter()
-            .fold(f32::NEG_INFINITY, |a, &b| a.max(b));
-
+    let process_row = |(row_logits, row_pmf): (&[f32], &mut [f32])| {
+        let max_val = row_logits.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
         let mut exp_sum = 0.0f32;
-        for &logit in logits.iter().take(end).skip(start) {
-            exp_sum += (logit - max_val).exp();
+        for (&logit, dst) in row_logits.iter().zip(row_pmf.iter_mut()) {
+            let e = (logit - max_val).exp();
+            *dst = e;
+            exp_sum += e;
         }
+        let inv_sum = 1.0 / exp_sum;
+        for dst in row_pmf.iter_mut() {
+            *dst *= inv_sum;
+        }
+    };
 
-        for j in start..end {
-            pmf[j] = (logits[j] - max_val).exp() / exp_sum;
-        }
+    if batch_size * total_outputs >= 4096 {
+        logits
+            .par_chunks(total_outputs)
+            .zip(pmf.par_chunks_mut(total_outputs))
+            .for_each(process_row);
+    } else {
+        logits
+            .chunks(total_outputs)
+            .zip(pmf.chunks_mut(total_outputs))
+            .for_each(process_row);
     }
 
     pmf
@@ -244,48 +255,51 @@ fn compute_ranking_loss(
     }
 
     let total_outputs = num_risks * num_durations;
+    let mut cif = vec![0.0f32; batch_size * total_outputs];
+    for i in 0..batch_size {
+        let base = i * total_outputs;
+        for risk in 0..num_risks {
+            let r_base = base + risk * num_durations;
+            let mut acc = 0.0f32;
+            for t in 0..num_durations {
+                acc += pmf[r_base + t];
+                cif[r_base + t] = acc;
+            }
+        }
+    }
+
+    let batch_durations: Vec<usize> = batch_indices
+        .iter()
+        .map(|&idx| durations[idx].min(num_durations - 1))
+        .collect();
+
+    let inv_sigma = 1.0 / sigma;
     let mut total_loss = 0.0f64;
-    let mut n_pairs = 0;
+    let mut n_pairs = 0usize;
 
     for (i, &idx_i) in batch_indices.iter().enumerate() {
         let event_i = events[idx_i];
-        if event_i == 0 {
+        if event_i <= 0 {
             continue;
         }
 
-        let duration_i = durations[idx_i].min(num_durations - 1);
         let risk_i = (event_i - 1) as usize;
         if risk_i >= num_risks {
             continue;
         }
 
-        for (j, &idx_j) in batch_indices.iter().enumerate() {
-            if i == j {
+        let duration_i = batch_durations[i];
+        let risk_offset = risk_i * num_durations + duration_i;
+        let cif_i = cif[i * total_outputs + risk_offset];
+
+        for (j, &duration_j) in batch_durations.iter().enumerate() {
+            if i == j || duration_i >= duration_j {
                 continue;
             }
 
-            let duration_j = durations[idx_j].min(num_durations - 1);
-
-            if duration_i >= duration_j {
-                continue;
-            }
-
-            let pmf_start_i = i * total_outputs;
-            let pmf_start_j = j * total_outputs;
-
-            let mut cif_i = 0.0f32;
-            for t in 0..=duration_i {
-                cif_i += pmf[pmf_start_i + risk_i * num_durations + t];
-            }
-
-            let mut cif_j = 0.0f32;
-            for t in 0..=duration_i {
-                cif_j += pmf[pmf_start_j + risk_i * num_durations + t];
-            }
-
+            let cif_j = cif[j * total_outputs + risk_offset];
             let diff = cif_j - cif_i;
-            let exp_term = (diff as f64 / sigma).exp();
-            total_loss += exp_term;
+            total_loss += (diff as f64 * inv_sigma).exp();
             n_pairs += 1;
         }
     }

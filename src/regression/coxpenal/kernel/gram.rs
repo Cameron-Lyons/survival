@@ -96,39 +96,55 @@ impl Kernel {
         before_step: impl Fn(usize, &mut f64),
     ) -> Option<(f64, f64)> {
         let ndead = deaths as f64;
+        if deaths == 1 {
+            before_step(0, newlk);
+            let mut mean_row = gram.mean_row();
+            for ((mean, score), &a) in mean_row.iter_mut().zip(u.iter_mut()).zip(&self.a) {
+                let temp2 = a / denom;
+                *mean = temp2;
+                *score -= meanwt * temp2;
+            }
+            *newlk += -meanwt * denom.ln();
+            gram.push_mean(meanwt);
+            let alpha = meanwt / denom;
+            return Some((alpha, alpha));
+        }
+
         let (mut alpha, mut gamma) = (0.0, 0.0);
         let mut steps = EfronStepSums::default();
+        let mut sum_r = 0.0;
+        let mut sum_sr = 0.0;
         for k in 0..deaths {
             before_step(k, newlk);
             let temp = k as f64 * self.method / ndead;
+            let share = 1.0 - temp;
             let d2 = denom - temp * efron_wt;
-            if deaths == 1 {
-                let mut mean_row = gram.mean_row();
-                for (((mean, score), &a), &a2) in mean_row
-                    .iter_mut()
-                    .zip(u.iter_mut())
-                    .zip(&self.a)
-                    .zip(&self.a2)
-                {
-                    let temp2 = (a - temp * a2) / d2;
-                    *mean = temp2;
-                    *score -= meanwt * temp2;
-                }
-            } else {
+            let r = denom / d2;
+            sum_r += r;
+            sum_sr += share * r;
+            steps.add(share, d2, denom);
+            *newlk += -meanwt * d2.ln();
+            let inv = meanwt / d2;
+            alpha += inv;
+            gamma += share * inv;
+        }
+        let a_finite = self.a.iter().chain(&self.a2).all(|v| v.is_finite());
+        if steps.is_usable() && sum_r.is_finite() && sum_sr.is_finite() && a_finite {
+            let scale = 1.0 / denom;
+            for ((score, &a), &a2) in u.iter_mut().zip(&self.a).zip(&self.a2) {
+                let (survivors, tied_d) = scaled_first(a, a2, scale);
+                *score -= meanwt * (survivors * sum_r + tied_d * sum_sr);
+            }
+        } else {
+            for k in 0..deaths {
+                let temp = k as f64 * self.method / ndead;
+                let d2 = denom - temp * efron_wt;
                 for ((score, &a), &a2) in u.iter_mut().zip(&self.a).zip(&self.a2) {
                     *score -= meanwt * ((a - temp * a2) / d2);
                 }
-                steps.add(1.0 - temp, d2, denom);
             }
-            *newlk += -meanwt * d2.ln();
-            alpha += meanwt / d2;
-            gamma += meanwt * (1.0 - temp) / d2;
         }
-        if deaths == 1 {
-            gram.push_mean(meanwt);
-        } else {
-            gram.push_tie_set(&steps, &self.a, &self.a2, denom, meanwt)?;
-        }
+        gram.push_tie_set(&steps, &self.a, &self.a2, denom, meanwt)?;
         Some((alpha, gamma))
     }
 
@@ -145,7 +161,9 @@ impl Kernel {
         work.gram.clear();
         work.death_times.clear();
         for p in 0..self.n {
-            self.score[p] = self.eta(p, beta, fbeta);
+            let z = self.eta(p, beta, fbeta);
+            self.score[p] = z;
+            self.risk[p] = z.exp() * self.weights[p];
         }
         let mut newlk = 0.0;
         let mut istrat = 0;
@@ -156,7 +174,7 @@ impl Kernel {
         let mut person = 0;
         while person < self.n {
             if self.status[person] == 0 {
-                let risk = self.score[person].exp() * self.weights[person];
+                let risk = self.risk[person];
                 denom += risk;
                 self.accumulate_first(person, risk, 1.0, false);
                 person += 1;
@@ -167,7 +185,7 @@ impl Kernel {
                     if self.start.as_ref().expect("counting-process data")[q] < time {
                         break;
                     }
-                    let risk = self.score[q].exp() * self.weights[q];
+                    let risk = self.risk[q];
                     denom -= risk;
                     self.accumulate_first(q, risk, -1.0, false);
                     indx2 += 1;
@@ -181,7 +199,7 @@ impl Kernel {
                     if self.stop[k] < time {
                         break;
                     }
-                    let risk = self.score[k].exp() * self.weights[k];
+                    let risk = self.risk[k];
                     denom += risk;
                     self.accumulate_first(k, risk, 1.0, false);
                     if self.status[k] == 1 {
@@ -246,12 +264,12 @@ impl Kernel {
                 .iter()
                 .zip(&self.stop[begin..end])
                 .zip(&self.status[begin..end])
-                .zip(self.score[begin..end].iter().zip(&self.weights[begin..end]));
-            for ((((&entry, &stop), &status), (&score, &weight)), target) in
+                .zip(&self.risk[begin..end]);
+            for ((((&entry, &stop), &status), &risk), target) in
                 rows.zip(&mut work.weight[begin..end])
             {
                 let share = work.intervals.share(entry, stop, status == 1);
-                let omega = score.exp() * weight * share;
+                let omega = risk * share;
                 if !omega.is_finite() {
                     return None;
                 }
@@ -321,41 +339,17 @@ impl Kernel {
             }
             if self.mark[p] > 0 {
                 let deaths = self.mark[p];
-                let ndead = deaths as f64;
                 let wtave = self.wtave[p];
-                let (mut alpha, mut gamma) = (0.0, 0.0);
-                let mut steps = EfronStepSums::default();
-                for k in 0..deaths {
-                    let temp = k as f64 * self.method / ndead;
-                    let d2 = denom - temp * efron_wt;
-                    if deaths == 1 {
-                        let mut mean_row = work.gram.mean_row();
-                        for (((mean, score), &a), &a2) in mean_row
-                            .iter_mut()
-                            .zip(u.iter_mut())
-                            .zip(&self.a)
-                            .zip(&self.a2)
-                        {
-                            let temp2 = (a - temp * a2) / d2;
-                            *mean = temp2;
-                            *score -= wtave * temp2;
-                        }
-                    } else {
-                        for ((score, &a), &a2) in u.iter_mut().zip(&self.a).zip(&self.a2) {
-                            *score -= wtave * ((a - temp * a2) / d2);
-                        }
-                        steps.add(1.0 - temp, d2, denom);
-                    }
-                    newlk += -wtave * d2.ln();
-                    alpha += wtave / d2;
-                    gamma += wtave * (1.0 - temp) / d2;
-                }
-                if deaths == 1 {
-                    work.gram.push_mean(wtave);
-                } else {
-                    work.gram
-                        .push_tie_set(&steps, &self.a, &self.a2, denom, wtave)?;
-                }
+                let (alpha, gamma) = self.gram_death_steps(
+                    &mut work.gram,
+                    denom,
+                    efron_wt,
+                    deaths,
+                    wtave,
+                    u,
+                    &mut newlk,
+                    |_, _| {},
+                )?;
                 work.sets.push((p, alpha, gamma));
                 efron_wt = 0.0;
                 self.a2.fill(0.0);

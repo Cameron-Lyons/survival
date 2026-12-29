@@ -1,4 +1,3 @@
-
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct DeepSurv {
@@ -43,30 +42,29 @@ impl DeepSurv {
     pub fn predict_risk(&self, x_new: Vec<f64>, n_new: usize) -> PyResult<Vec<f64>> {
         validate_prediction_input(&x_new, n_new, self.n_vars)?;
 
-        Ok(predict_with_weights(
-            &x_new,
-            n_new,
-            self.n_vars,
-            &self.weights,
-            self.activation,
-        ))
+        Ok(detach_gil(|| {
+            predict_with_weights(&x_new, n_new, self.n_vars, &self.weights, self.activation)
+        }))
     }
 
     #[pyo3(signature = (x_new, n_new))]
     pub fn predict_survival(&self, x_new: Vec<f64>, n_new: usize) -> PyResult<Vec<Vec<f64>>> {
-        let risk_scores = self.predict_risk(x_new, n_new)?;
+        validate_prediction_input(&x_new, n_new, self.n_vars)?;
 
-        let survival: Vec<Vec<f64>> = risk_scores
-            .par_iter()
-            .map(|&risk| {
-                self.baseline_hazard
-                    .iter()
-                    .map(|&h| (-h * risk.exp()).exp())
-                    .collect()
-            })
-            .collect();
-
-        Ok(survival)
+        Ok(detach_gil(|| {
+            let risk_scores =
+                predict_with_weights(&x_new, n_new, self.n_vars, &self.weights, self.activation);
+            risk_scores
+                .par_iter()
+                .map(|&risk| {
+                    let neg_exp_risk = -risk.exp();
+                    self.baseline_hazard
+                        .iter()
+                        .map(|&h| (h * neg_exp_risk).exp())
+                        .collect()
+                })
+                .collect()
+        }))
     }
 
     #[pyo3(signature = (x_new, n_new))]
@@ -75,19 +73,19 @@ impl DeepSurv {
         x_new: Vec<f64>,
         n_new: usize,
     ) -> PyResult<Vec<Vec<f64>>> {
-        let risk_scores = self.predict_risk(x_new, n_new)?;
+        validate_prediction_input(&x_new, n_new, self.n_vars)?;
 
-        let cumhaz: Vec<Vec<f64>> = risk_scores
-            .par_iter()
-            .map(|&risk| {
-                self.baseline_hazard
-                    .iter()
-                    .map(|&h| h * risk.exp())
-                    .collect()
-            })
-            .collect();
-
-        Ok(cumhaz)
+        Ok(detach_gil(|| {
+            let risk_scores =
+                predict_with_weights(&x_new, n_new, self.n_vars, &self.weights, self.activation);
+            risk_scores
+                .par_iter()
+                .map(|&risk| {
+                    let exp_risk = risk.exp();
+                    self.baseline_hazard.iter().map(|&h| h * exp_risk).collect()
+                })
+                .collect()
+        }))
     }
 
     #[pyo3(signature = (x_new, n_new, percentile=0.5))]
@@ -102,22 +100,25 @@ impl DeepSurv {
                 "percentile must be between 0 and 1",
             ));
         }
+        validate_prediction_input(&x_new, n_new, self.n_vars)?;
 
-        let survival = self.predict_survival(x_new, n_new)?;
-
-        let times: Vec<Option<f64>> = survival
-            .par_iter()
-            .map(|surv| {
-                for (i, &s) in surv.iter().enumerate() {
-                    if s <= percentile && i < self.unique_times.len() {
-                        return Some(self.unique_times[i]);
+        let n_times = self.baseline_hazard.len().min(self.unique_times.len());
+        Ok(detach_gil(|| {
+            let risk_scores =
+                predict_with_weights(&x_new, n_new, self.n_vars, &self.weights, self.activation);
+            risk_scores
+                .par_iter()
+                .map(|&risk| {
+                    let neg_exp_risk = -risk.exp();
+                    for i in 0..n_times {
+                        if (self.baseline_hazard[i] * neg_exp_risk).exp() <= percentile {
+                            return Some(self.unique_times[i]);
+                        }
                     }
-                }
-                None
-            })
-            .collect();
-
-        Ok(times)
+                    None
+                })
+                .collect()
+        }))
     }
 
     #[pyo3(signature = (x_new, n_new))]

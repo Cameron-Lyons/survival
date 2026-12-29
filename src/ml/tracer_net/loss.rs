@@ -29,26 +29,30 @@ fn multinomial_hazard_normalization(
     num_durations: usize,
     batch_size: usize,
 ) -> Vec<f32> {
-    let mut hazards = vec![0.0f32; batch_size * num_events * num_durations];
+    let total_per_sample = num_events * num_durations;
+    let mut hazards = vec![0.0f32; batch_size * total_per_sample];
 
     for i in 0..batch_size {
+        let base = i * total_per_sample;
         for t in 0..num_durations {
-            let mut max_logit = f32::NEG_INFINITY;
+            let mut max_logit = 0.0f32;
             for k in 0..num_events {
-                let idx = i * num_events * num_durations + k * num_durations + t;
+                let idx = base + k * num_durations + t;
                 max_logit = max_logit.max(logits[idx]);
             }
-            max_logit = max_logit.max(0.0);
 
             let mut denom = (-max_logit).exp();
             for k in 0..num_events {
-                let idx = i * num_events * num_durations + k * num_durations + t;
-                denom += (logits[idx] - max_logit).exp();
+                let idx = base + k * num_durations + t;
+                let e = (logits[idx] - max_logit).exp();
+                hazards[idx] = e;
+                denom += e;
             }
 
+            let inv_denom = 1.0 / denom;
             for k in 0..num_events {
-                let idx = i * num_events * num_durations + k * num_durations + t;
-                hazards[idx] = (logits[idx] - max_logit).exp() / denom;
+                let idx = base + k * num_durations + t;
+                hazards[idx] *= inv_denom;
             }
         }
     }
@@ -96,7 +100,7 @@ fn compute_weighted_competing_risk_loss(
     total_loss / batch_size.max(1) as f64
 }
 
-fn compute_competing_risk_gradient(
+fn compute_competing_risk_gradient_head0(
     hazards: &[f32],
     durations: &[usize],
     events: &[i32],
@@ -104,35 +108,28 @@ fn compute_competing_risk_gradient(
     num_durations: usize,
     batch_indices: &[usize],
     event_weights: &[f64],
-) -> Vec<Vec<f32>> {
+) -> Vec<f32> {
     let batch_size = batch_indices.len();
-    let mut gradients: Vec<Vec<f32>> = vec![vec![0.0f32; batch_size * num_durations]; num_events];
+    let mut grad0 = vec![0.0f32; batch_size * num_durations];
+    let w0 = event_weights.first().copied().unwrap_or(1.0) as f32;
+    let scale = w0 / batch_size.max(1) as f32;
+    let total_per_sample = num_events * num_durations;
 
     for (local_idx, &global_idx) in batch_indices.iter().enumerate() {
         let duration_bin = durations[global_idx].min(num_durations - 1);
         let event = events[global_idx];
+        let h_base = local_idx * total_per_sample;
+        let g_base = local_idx * num_durations;
 
         for t in 0..=duration_bin {
-            for k in 0..num_events {
-                let h_idx = local_idx * num_events * num_durations + k * num_durations + t;
-                let h = hazards[h_idx];
-                let g_idx = local_idx * num_durations + t;
-
-                if event > 0 && t == duration_bin && (event - 1) as usize == k {
-                    gradients[k][g_idx] = (h - 1.0) * event_weights[k] as f32;
-                } else {
-                    gradients[k][g_idx] = h * event_weights.get(k).copied().unwrap_or(1.0) as f32;
-                }
-            }
+            let h = hazards[h_base + t];
+            grad0[g_base + t] = if event == 1 && t == duration_bin {
+                (h - 1.0) * scale
+            } else {
+                h * scale
+            };
         }
     }
 
-    let divisor = batch_size.max(1) as f32;
-    for grad in &mut gradients {
-        for g in grad.iter_mut() {
-            *g /= divisor;
-        }
-    }
-
-    gradients
+    grad0
 }

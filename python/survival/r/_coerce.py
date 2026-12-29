@@ -1061,41 +1061,115 @@ def _present_values(values: Any, materialized: Sequence[Any]) -> set[Any]:
     return {value for value, missing in zip(materialized, flags, strict=True) if not missing}
 
 
-def _numeric_factor_array(array: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-    """``factor(x)`` of a numeric or logical array as an ``int64`` code array (``-1`` where NaN),
-    the sorted distinct values, and per-level counts when there are no missing values."""
+_BINCOUNT_SPAN_LIMIT = 65536
 
-    present = ~np.isnan(array) if array.dtype.kind == "f" else None
-    if present is None or present.all():
+
+def _numeric_factor_arrays(array: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    """``factor(x)`` of a numeric or logical array as ``(codes_i32, levels, counts, has_na)``.
+
+    Missing values (``NaN``) receive code ``-1``. Uses O(n) bincount for booleans and
+    bounded-range integers instead of O(n log n) ``np.unique`` sorting.
+    """
+
+    n = len(array)
+    if n == 0:
+        return (
+            np.empty(0, dtype=np.int32),
+            np.empty(0, dtype=array.dtype),
+            np.empty(0, dtype=np.int64),
+            False,
+        )
+    kind = array.dtype.kind
+    if kind == "b":
+        n_true = int(np.count_nonzero(array))
+        if n_true == 0 or n_true == n:
+            return (
+                np.zeros(n, dtype=np.int32),
+                np.array([n_true == n], dtype=np.bool_),
+                np.array([n], dtype=np.int64),
+                False,
+            )
+        return (
+            array.astype(np.int32),
+            np.array([False, True], dtype=np.bool_),
+            np.array([n - n_true, n_true], dtype=np.int64),
+            False,
+        )
+    if kind in "iu":
+        lo = int(array.min())
+        hi = int(array.max())
+        span = hi - lo
+        if span == 0:
+            return (
+                np.zeros(n, dtype=np.int32),
+                np.array([lo], dtype=array.dtype),
+                np.array([n], dtype=np.int64),
+                False,
+            )
+        if span <= _BINCOUNT_SPAN_LIMIT:
+            if lo == 0:
+                shifted = array if array.dtype == np.intp else array.astype(np.intp)
+            elif kind == "u":
+                shifted = (array - array.dtype.type(lo)).astype(np.intp)
+            else:
+                shifted = array.astype(np.intp) - lo
+            bc = np.bincount(shifted)
+            nz = np.flatnonzero(bc)
+            counts = bc[nz].astype(np.int64, copy=False)
+            levels = (
+                (nz.astype(array.dtype) + array.dtype.type(lo))
+                if kind == "u"
+                else (nz + lo).astype(array.dtype)
+            )
+            if len(nz) == len(bc):
+                codes = shifted.astype(np.int32, copy=False)
+            else:
+                lut = np.empty(len(bc), dtype=np.int32)
+                lut[nz] = np.arange(len(nz), dtype=np.int32)
+                codes = lut[shifted]
+            return codes, levels, counts, False
         levels, inverse, counts = np.unique(array, return_inverse=True, return_counts=True)
-        if levels.dtype.kind == "f":
-            levels = levels + 0.0
-        return np.asarray(inverse, dtype=np.int64), levels, np.asarray(counts, dtype=np.int64)
-    levels, inverse = np.unique(array[present], return_inverse=True)
+        return (
+            inverse.astype(np.int32, copy=False),
+            levels,
+            counts.astype(np.int64, copy=False),
+            False,
+        )
+
+    nan_mask = np.isnan(array)
+    has_na = bool(nan_mask.any())
+    observed = array[~nan_mask] if has_na else array
+    levels, inverse, counts = np.unique(observed, return_inverse=True, return_counts=True)
     if levels.dtype.kind == "f":
         levels = levels + 0.0
-    full = np.full(len(array), -1, dtype=np.int64)
-    full[present] = inverse
-    return full, levels, None
+    if not has_na:
+        return (
+            inverse.astype(np.int32, copy=False),
+            levels,
+            counts.astype(np.int64, copy=False),
+            False,
+        )
+    codes = np.full(n, -1, dtype=np.int32)
+    codes[~nan_mask] = inverse.astype(np.int32, copy=False)
+    return codes, levels, counts.astype(np.int64, copy=False), True
 
 
 def _numeric_factor(array: np.ndarray) -> tuple[list[int | None], np.ndarray]:
     """``factor(x)`` of a numeric or logical array: codes (``None`` where NaN) and the
     sorted distinct values, which is R's ``sort(unique(x))`` level order."""
 
-    codes_arr, levels, counts = _numeric_factor_array(array)
-    if counts is not None:
-        return codes_arr.tolist(), levels
+    codes_arr, levels, _counts, has_na = _numeric_factor_arrays(array)
     codes = cast(list[int | None], codes_arr.tolist())
-    for row in np.flatnonzero(codes_arr < 0).tolist():
-        codes[row] = None
+    if has_na:
+        for row in np.flatnonzero(codes_arr < 0).tolist():
+            codes[row] = None
     return codes, levels
 
 
 def _factor_codes(
     values: Any, name: str = "values"
 ) -> tuple[np.ndarray | list[int | None], list[str]]:
-    """Like :func:`_factor`, returning an ``int64`` ndarray (``-1`` for ``NA``) when possible
+    """Like :func:`_factor`, returning an ``int32`` ndarray (``-1`` for ``NA``) when possible
     for direct zero-boxing transfer to native kernels."""
 
     declared = _categories(values)
@@ -1104,13 +1178,13 @@ def _factor_codes(
         category_codes = _category_codes(values, declared)
         if category_codes is not None:
             return (
-                np.asarray(category_codes, dtype=np.int64),
+                np.asarray(category_codes, dtype=np.int32),
                 [_as_character(level) for level in levels],
             )
     else:
         array = _numeric_ndarray(values)
         if array is not None:
-            codes_arr, numeric_levels, _counts = _numeric_factor_array(array)
+            codes_arr, numeric_levels, _counts, _has_na = _numeric_factor_arrays(array)
             return codes_arr, [_as_character(level) for level in numeric_levels.tolist()]
     return _factor(values, name)
 

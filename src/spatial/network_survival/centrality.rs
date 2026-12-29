@@ -1,5 +1,3 @@
-
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[pyclass(module = "survival._survival", from_py_object)]
 
@@ -129,231 +127,278 @@ pub fn network_survival_model(
         ));
     }
 
-    let centrality = compute_centrality(&adjacency_matrix, n_nodes, &config.centrality_type);
+    let config = config.clone();
+    Ok(detach_if_python(move || {
+        let centrality = compute_centrality(&adjacency_matrix, n_nodes, &config.centrality_type);
 
-    let n_edges: usize = if n_nodes > PARALLEL_THRESHOLD_MEDIUM {
-        (0..n_nodes)
-            .into_par_iter()
-            .map(|i| {
-                ((i + 1)..n_nodes)
-                    .filter(|&j| adjacency_matrix[i * n_nodes + j] > 0.0)
-                    .count()
-            })
-            .sum()
-    } else {
-        (0..n_nodes)
-            .map(|i| {
-                ((i + 1)..n_nodes)
-                    .filter(|&j| adjacency_matrix[i * n_nodes + j] > 0.0)
-                    .count()
-            })
-            .sum()
-    };
-
-    let n_extra = (if config.include_peer_effects { 1 } else { 0 })
-        + (if config.include_centrality { 1 } else { 0 });
-    let total_vars = n_covariates + n_extra;
-
-    let mut beta = vec![0.0; total_vars];
-    let mut converged = false;
-    let mut log_lik = f64::NEG_INFINITY;
-
-    let peer_hazard: Vec<f64> = if config.include_peer_effects {
-        compute_peer_hazard(&time, &event, &adjacency_matrix, n_nodes)
-    } else {
-        vec![0.0; n_nodes]
-    };
-
-    for _iter in 0..config.max_iter {
-        let eta: Vec<f64> = if n > PARALLEL_THRESHOLD_MEDIUM {
-            (0..n)
+        let n_edges: usize = if n_nodes > PARALLEL_THRESHOLD_MEDIUM {
+            (0..n_nodes)
                 .into_par_iter()
                 .map(|i| {
-                    let mut e = 0.0;
-                    for j in 0..n_covariates {
-                        e += covariates[i * n_covariates + j] * beta[j];
-                    }
-                    let mut idx = n_covariates;
-                    if config.include_peer_effects {
-                        e += peer_hazard[i] * beta[idx];
-                        idx += 1;
-                    }
-                    if config.include_centrality {
-                        e += centrality[i] * beta[idx];
-                    }
-                    e.clamp(-500.0, 500.0)
+                    let row = &adjacency_matrix[i * n_nodes..(i + 1) * n_nodes];
+                    ((i + 1)..n_nodes).filter(|&j| row[j] > 0.0).count()
                 })
-                .collect()
+                .sum()
         } else {
-            (0..n)
+            (0..n_nodes)
                 .map(|i| {
-                    let mut e = 0.0;
-                    for j in 0..n_covariates {
-                        e += covariates[i * n_covariates + j] * beta[j];
-                    }
-                    let mut idx = n_covariates;
-                    if config.include_peer_effects {
-                        e += peer_hazard[i] * beta[idx];
-                        idx += 1;
-                    }
-                    if config.include_centrality {
-                        e += centrality[i] * beta[idx];
-                    }
-                    e.clamp(-500.0, 500.0)
+                    let row = &adjacency_matrix[i * n_nodes..(i + 1) * n_nodes];
+                    ((i + 1)..n_nodes).filter(|&j| row[j] > 0.0).count()
                 })
-                .collect()
+                .sum()
         };
 
-        let exp_eta: Vec<f64> = if n > PARALLEL_THRESHOLD_MEDIUM {
-            eta.par_iter().map(|&e| e.exp()).collect()
+        let n_extra = (if config.include_peer_effects { 1 } else { 0 })
+            + (if config.include_centrality { 1 } else { 0 });
+        let total_vars = n_covariates + n_extra;
+
+        let peer_hazard: Vec<f64> = if config.include_peer_effects {
+            compute_peer_hazard(&time, &event, &adjacency_matrix, n_nodes)
         } else {
-            eta.iter().map(|&e| e.exp()).collect()
+            vec![0.0; n_nodes]
         };
 
+        // Hoist descending time sort and pre-assemble contiguous time-sorted design matrix
+        // so every Newton iteration is a single sequential pass.
         let indices = descending_time_indices(&time);
+        let mut event_sorted = Vec::with_capacity(n);
+        let mut design_sorted = Vec::with_capacity(n * total_vars);
+        for &orig in &indices {
+            event_sorted.push(event[orig]);
+            design_sorted
+                .extend_from_slice(&covariates[orig * n_covariates..(orig + 1) * n_covariates]);
+            if config.include_peer_effects {
+                design_sorted.push(peer_hazard[orig]);
+            }
+            if config.include_centrality {
+                design_sorted.push(centrality[orig]);
+            }
+        }
+
+        let mut beta = vec![0.0; total_vars];
+        let mut converged = false;
+        let mut log_lik = f64::NEG_INFINITY;
 
         let mut gradient = vec![0.0; total_vars];
         let mut hessian_diag = vec![0.0; total_vars];
-        let mut risk_sum = 0.0;
         let mut weighted_x = vec![0.0; total_vars];
         let mut weighted_x_sq = vec![0.0; total_vars];
 
-        for &i in &indices {
-            let x_i = build_x_row(
-                &covariates,
-                &peer_hazard,
-                &centrality,
-                i,
-                n_covariates,
-                config,
-            );
+        for _iter in 0..config.max_iter {
+            gradient.fill(0.0);
+            hessian_diag.fill(0.0);
+            weighted_x.fill(0.0);
+            weighted_x_sq.fill(0.0);
+            let mut risk_sum = 0.0;
+            let mut new_log_lik = 0.0;
 
-            risk_sum += exp_eta[i];
-            for j in 0..total_vars {
-                weighted_x[j] += exp_eta[i] * x_i[j];
-                weighted_x_sq[j] += exp_eta[i] * x_i[j].powi(2);
-            }
-
-            if event[i] == 1 && risk_sum > 0.0 {
+            for pos in 0..n {
+                let row = &design_sorted[pos * total_vars..(pos + 1) * total_vars];
+                let mut e = 0.0;
                 for j in 0..total_vars {
-                    let x_bar = weighted_x[j] / risk_sum;
-                    let x_sq_bar = weighted_x_sq[j] / risk_sum;
-                    gradient[j] += x_i[j] - x_bar;
-                    hessian_diag[j] += x_sq_bar - x_bar.powi(2);
+                    e += row[j] * beta[j];
+                }
+                let eta_i = e.clamp(-500.0, 500.0);
+                let w = eta_i.exp();
+
+                risk_sum += w;
+                for j in 0..total_vars {
+                    let xij = row[j];
+                    let wx = w * xij;
+                    weighted_x[j] += wx;
+                    weighted_x_sq[j] += wx * xij;
+                }
+
+                if event_sorted[pos] == 1 && risk_sum > 0.0 {
+                    new_log_lik += eta_i - risk_sum.ln();
+                    let inv_risk = 1.0 / risk_sum;
+                    for j in 0..total_vars {
+                        let x_bar = weighted_x[j] * inv_risk;
+                        let x_sq_bar = weighted_x_sq[j] * inv_risk;
+                        gradient[j] += row[j] - x_bar;
+                        hessian_diag[j] += x_sq_bar - x_bar * x_bar;
+                    }
                 }
             }
-        }
 
-        let mut max_change = 0.0_f64;
-        for j in 0..total_vars {
-            if hessian_diag[j].abs() > 1e-10 {
-                let update = gradient[j] / hessian_diag[j];
-                beta[j] += update;
-                max_change = max_change.max(update.abs());
+            let mut max_change = 0.0_f64;
+            for j in 0..total_vars {
+                if hessian_diag[j].abs() > 1e-10 {
+                    let update = gradient[j] / hessian_diag[j];
+                    beta[j] += update;
+                    max_change = max_change.max(update.abs());
+                }
             }
-        }
 
-        let new_log_lik = compute_partial_loglik(&time, &event, &eta, &exp_eta);
-
-        if (new_log_lik - log_lik).abs() < config.tol && max_change < config.tol {
-            converged = true;
+            if (new_log_lik - log_lik).abs() < config.tol && max_change < config.tol {
+                converged = true;
+                log_lik = new_log_lik;
+                break;
+            }
             log_lik = new_log_lik;
-            break;
         }
-        log_lik = new_log_lik;
-    }
 
-    let se = compute_se(
-        &time,
-        &event,
-        &covariates,
-        &peer_hazard,
-        &centrality,
-        &beta,
-        n,
-        n_covariates,
-        config,
-    );
+        let se = compute_se_sorted(
+            &event_sorted,
+            &design_sorted,
+            &beta,
+            n,
+            total_vars,
+            &mut weighted_x,
+            &mut weighted_x_sq,
+        );
 
-    let hazard_ratios: Vec<f64> = beta[..n_covariates].iter().map(|&b| b.exp()).collect();
-    let (hr_ci_lower, hr_ci_upper) =
-        exp_ci_bounds_95(&beta[..n_covariates], &se[..n_covariates]);
+        let hazard_ratios: Vec<f64> = beta[..n_covariates].iter().map(|&b| b.exp()).collect();
+        let (hr_ci_lower, hr_ci_upper) =
+            exp_ci_bounds_95(&beta[..n_covariates], &se[..n_covariates]);
 
-    let mut idx = n_covariates;
-    let (peer_effect, peer_effect_se) = if config.include_peer_effects {
-        let pe = beta[idx];
-        let pe_se = se[idx];
-        idx += 1;
-        (pe, pe_se)
-    } else {
-        (0.0, 0.0)
-    };
+        let mut idx = n_covariates;
+        let (peer_effect, peer_effect_se) = if config.include_peer_effects {
+            let pe = beta[idx];
+            let pe_se = se[idx];
+            idx += 1;
+            (pe, pe_se)
+        } else {
+            (0.0, 0.0)
+        };
 
-    let (centrality_effect, centrality_effect_se) = if config.include_centrality {
-        (beta[idx], se[idx])
-    } else {
-        (0.0, 0.0)
-    };
+        let (centrality_effect, centrality_effect_se) = if config.include_centrality {
+            (beta[idx], se[idx])
+        } else {
+            (0.0, 0.0)
+        };
 
-    let n_params = total_vars as f64;
-    let aic = -2.0 * log_lik + 2.0 * n_params;
-    let bic = -2.0 * log_lik + n_params * (n as f64).ln();
+        let n_params = total_vars as f64;
+        let aic = -2.0 * log_lik + 2.0 * n_params;
+        let bic = -2.0 * log_lik + n_params * (n as f64).ln();
 
-    Ok(NetworkSurvivalResult {
-        coefficients: beta[..n_covariates].to_vec(),
-        std_errors: se[..n_covariates].to_vec(),
-        hazard_ratios,
-        hr_ci_lower,
-        hr_ci_upper,
-        peer_effect,
-        peer_effect_se,
-        centrality_effect,
-        centrality_effect_se,
-        centrality_values: centrality,
-        log_likelihood: log_lik,
-        aic,
-        bic,
-        n_nodes,
-        n_edges,
-        converged,
-    })
+        NetworkSurvivalResult {
+            coefficients: beta[..n_covariates].to_vec(),
+            std_errors: se[..n_covariates].to_vec(),
+            hazard_ratios,
+            hr_ci_lower,
+            hr_ci_upper,
+            peer_effect,
+            peer_effect_se,
+            centrality_effect,
+            centrality_effect_se,
+            centrality_values: centrality,
+            log_likelihood: log_lik,
+            aic,
+            bic,
+            n_nodes,
+            n_edges,
+            converged,
+        }
+    }))
 }
 
-fn build_x_row(
-    covariates: &[f64],
-    peer_hazard: &[f64],
-    centrality: &[f64],
-    i: usize,
-    n_covariates: usize,
-    config: &NetworkSurvivalConfig,
-) -> Vec<f64> {
-    let n_extra = (if config.include_peer_effects { 1 } else { 0 })
-        + (if config.include_centrality { 1 } else { 0 });
-    let mut x = Vec::with_capacity(n_covariates + n_extra);
+struct CsrUnweighted {
+    offsets: Vec<usize>,
+    neighbors: Vec<usize>,
+}
 
-    for j in 0..n_covariates {
-        x.push(covariates[i * n_covariates + j]);
+impl CsrUnweighted {
+    fn from_positive_dense(adjacency: &[f64], n: usize) -> Self {
+        let mut offsets = Vec::with_capacity(n + 1);
+        offsets.push(0);
+        if n >= 256 {
+            let row_counts: Vec<usize> = (0..n)
+                .into_par_iter()
+                .map(|i| {
+                    let row = &adjacency[i * n..(i + 1) * n];
+                    row.iter().filter(|&&w| w > 0.0).count()
+                })
+                .collect();
+            let mut total = 0;
+            for c in row_counts {
+                total += c;
+                offsets.push(total);
+            }
+            let mut neighbors = vec![0usize; total];
+            let slices: Vec<Vec<usize>> = (0..n)
+                .into_par_iter()
+                .map(|i| {
+                    let row = &adjacency[i * n..(i + 1) * n];
+                    let cap = offsets[i + 1] - offsets[i];
+                    let mut nbrs = Vec::with_capacity(cap);
+                    for (j, &w) in row.iter().enumerate() {
+                        if w > 0.0 {
+                            nbrs.push(j);
+                        }
+                    }
+                    nbrs
+                })
+                .collect();
+            for (i, nbrs) in slices.into_iter().enumerate() {
+                neighbors[offsets[i]..offsets[i + 1]].copy_from_slice(&nbrs);
+            }
+            Self { offsets, neighbors }
+        } else {
+            let mut neighbors = Vec::new();
+            for i in 0..n {
+                let row = &adjacency[i * n..(i + 1) * n];
+                for (j, &w) in row.iter().enumerate() {
+                    if w > 0.0 {
+                        neighbors.push(j);
+                    }
+                }
+                offsets.push(neighbors.len());
+            }
+            Self { offsets, neighbors }
+        }
     }
-    if config.include_peer_effects {
-        x.push(peer_hazard[i]);
+
+    #[inline]
+    fn row(&self, v: usize) -> &[usize] {
+        &self.neighbors[self.offsets[v]..self.offsets[v + 1]]
     }
-    if config.include_centrality {
-        x.push(centrality[i]);
+}
+
+struct CsrWeighted {
+    offsets: Vec<usize>,
+    cols: Vec<usize>,
+    vals: Vec<f64>,
+}
+
+impl CsrWeighted {
+    fn from_nonzero_dense(adjacency: &[f64], n: usize) -> Self {
+        let mut offsets = Vec::with_capacity(n + 1);
+        offsets.push(0);
+        let mut cols = Vec::new();
+        let mut vals = Vec::new();
+        for i in 0..n {
+            let row = &adjacency[i * n..(i + 1) * n];
+            for (j, &w) in row.iter().enumerate() {
+                if w != 0.0 {
+                    cols.push(j);
+                    vals.push(w);
+                }
+            }
+            offsets.push(cols.len());
+        }
+        Self {
+            offsets,
+            cols,
+            vals,
+        }
     }
-    x
 }
 
 fn compute_centrality(adjacency: &[f64], n: usize, centrality_type: &CentralityType) -> Vec<f64> {
+    if n == 0 {
+        return Vec::new();
+    }
     match centrality_type {
         CentralityType::Degree => {
-            if n > PARALLEL_THRESHOLD_MEDIUM {
+            if n >= 256 {
                 (0..n)
                     .into_par_iter()
-                    .map(|i| (0..n).map(|j| adjacency[i * n + j]).sum::<f64>())
+                    .map(|i| adjacency[i * n..(i + 1) * n].iter().sum::<f64>())
                     .collect()
             } else {
                 (0..n)
-                    .map(|i| (0..n).map(|j| adjacency[i * n + j]).sum::<f64>())
+                    .map(|i| adjacency[i * n..(i + 1) * n].iter().sum::<f64>())
                     .collect()
             }
         }
@@ -365,87 +410,150 @@ fn compute_centrality(adjacency: &[f64], n: usize, centrality_type: &CentralityT
 }
 
 fn compute_closeness_centrality(adjacency: &[f64], n: usize) -> Vec<f64> {
-    let distances = floyd_warshall(adjacency, n);
-    if n > PARALLEL_THRESHOLD_MEDIUM {
-        (0..n)
-            .into_par_iter()
-            .map(|i| {
-                let sum_dist: f64 = (0..n)
-                    .filter(|&j| j != i && distances[i * n + j].is_finite())
-                    .map(|j| distances[i * n + j])
-                    .sum();
+    let csr = CsrUnweighted::from_positive_dense(adjacency, n);
 
-                if sum_dist > 0.0 {
-                    let reachable = (0..n)
-                        .filter(|&j| j != i && distances[i * n + j].is_finite())
-                        .count();
-                    reachable as f64 / sum_dist
-                } else {
-                    0.0
+    let run_source = |s: usize, dist: &mut [u32], queue: &mut Vec<usize>| -> f64 {
+        queue.clear();
+        dist[s] = 0;
+        queue.push(s);
+        let mut head = 0usize;
+        let mut sum_dist = 0u64;
+
+        while head < queue.len() {
+            let v = queue[head];
+            head += 1;
+            let next_d = dist[v] + 1;
+            for &w in csr.row(v) {
+                if dist[w] == u32::MAX {
+                    dist[w] = next_d;
+                    sum_dist += next_d as u64;
+                    queue.push(w);
                 }
-            })
-            .collect()
-    } else {
-        let mut closeness = vec![0.0; n];
-        for i in 0..n {
-            let sum_dist: f64 = (0..n)
-                .filter(|&j| j != i && distances[i * n + j].is_finite())
-                .map(|j| distances[i * n + j])
-                .sum();
-
-            if sum_dist > 0.0 {
-                let reachable = (0..n)
-                    .filter(|&j| j != i && distances[i * n + j].is_finite())
-                    .count();
-                closeness[i] = reachable as f64 / sum_dist;
             }
         }
-        closeness
+
+        let reachable = queue.len() - 1;
+        for &v in queue.iter() {
+            dist[v] = u32::MAX;
+        }
+        if sum_dist > 0 {
+            reachable as f64 / sum_dist as f64
+        } else {
+            0.0
+        }
+    };
+
+    if n >= 128 {
+        (0..n)
+            .into_par_iter()
+            .map_init(
+                || (vec![u32::MAX; n], Vec::with_capacity(n)),
+                |(dist, queue), s| run_source(s, dist, queue),
+            )
+            .collect()
+    } else {
+        let mut dist = vec![u32::MAX; n];
+        let mut queue = Vec::with_capacity(n);
+        (0..n)
+            .map(|s| run_source(s, &mut dist, &mut queue))
+            .collect()
     }
 }
 
 fn compute_betweenness_centrality(adjacency: &[f64], n: usize) -> Vec<f64> {
-    let source_contrib = |s: usize| {
-        let (dist, paths, predecessors) = bfs_shortest_paths(adjacency, n, s);
+    let csr = CsrUnweighted::from_positive_dense(adjacency, n);
 
-        let mut local = vec![0.0; n];
-        let mut dependency = vec![0.0; n];
-        let mut sorted_by_dist: Vec<usize> = (0..n).collect();
-        sorted_by_dist.sort_by(|&a, &b| {
-            dist[b].total_cmp(&dist[a])
-        });
+    struct BrandesScratch {
+        dist: Vec<u32>,
+        paths: Vec<f64>,
+        dependency: Vec<f64>,
+        queue: Vec<usize>,
+        predecessors: Vec<Vec<usize>>,
+        acc: Vec<f64>,
+    }
 
-        for &w in &sorted_by_dist {
-            for &v in &predecessors[w] {
-                let ratio = paths[v] / paths[w].max(1.0);
-                dependency[v] += ratio * (1.0 + dependency[w]);
-            }
-            if w != s {
-                local[w] += dependency[w];
+    impl BrandesScratch {
+        fn new(n: usize) -> Self {
+            Self {
+                dist: vec![u32::MAX; n],
+                paths: vec![0.0; n],
+                dependency: vec![0.0; n],
+                queue: Vec::with_capacity(n),
+                predecessors: vec![Vec::new(); n],
+                acc: vec![0.0; n],
             }
         }
-        local
-    };
 
-    let mut betweenness = if n > PARALLEL_THRESHOLD_MEDIUM {
-        (0..n).into_par_iter().map(source_contrib).reduce(
-            || vec![0.0; n],
-            |mut a, b| {
-                for idx in 0..n {
-                    a[idx] += b[idx];
+        fn process_source(&mut self, csr: &CsrUnweighted, s: usize) {
+            self.queue.clear();
+            self.dist[s] = 0;
+            self.paths[s] = 1.0;
+            self.queue.push(s);
+
+            let mut head = 0usize;
+            while head < self.queue.len() {
+                let v = self.queue[head];
+                head += 1;
+                let next_d = self.dist[v] + 1;
+                let paths_v = self.paths[v];
+                for &w in csr.row(v) {
+                    if self.dist[w] == u32::MAX {
+                        self.dist[w] = next_d;
+                        self.queue.push(w);
+                    }
+                    if self.dist[w] == next_d {
+                        self.paths[w] += paths_v;
+                        self.predecessors[w].push(v);
+                    }
                 }
-                a
-            },
-        )
-    } else {
-        let mut acc = vec![0.0; n];
-        for s in 0..n {
-            let local = source_contrib(s);
-            for idx in 0..n {
-                acc[idx] += local[idx];
+            }
+
+            // Reverse BFS order is already sorted by non-increasing distance.
+            for &w in self.queue.iter().rev() {
+                let coeff = (1.0 + self.dependency[w]) / self.paths[w].max(1.0);
+                for &v in &self.predecessors[w] {
+                    self.dependency[v] += self.paths[v] * coeff;
+                }
+                if w != s {
+                    self.acc[w] += self.dependency[w];
+                }
+            }
+
+            for &v in &self.queue {
+                self.dist[v] = u32::MAX;
+                self.paths[v] = 0.0;
+                self.dependency[v] = 0.0;
+                self.predecessors[v].clear();
             }
         }
-        acc
+    }
+
+    let mut betweenness = if n >= 128 {
+        (0..n)
+            .into_par_iter()
+            .fold(
+                || BrandesScratch::new(n),
+                |mut scratch, s| {
+                    scratch.process_source(&csr, s);
+                    scratch
+                },
+            )
+            .map(|scratch| scratch.acc)
+            .reduce(
+                || vec![0.0; n],
+                |mut a, b| {
+                    for idx in 0..n {
+                        a[idx] += b[idx];
+                    }
+                    a
+                },
+            )
+    } else {
+        let mut scratch = BrandesScratch::new(n);
+        for s in 0..n {
+            scratch.process_source(&csr, s);
+        }
+        scratch.acc
     };
 
     for b in betweenness.iter_mut() {
@@ -455,74 +563,28 @@ fn compute_betweenness_centrality(adjacency: &[f64], n: usize) -> Vec<f64> {
     betweenness
 }
 
-fn bfs_shortest_paths(
-    adjacency: &[f64],
-    n: usize,
-    source: usize,
-) -> (Vec<f64>, Vec<f64>, Vec<Vec<usize>>) {
-    let mut dist = vec![f64::INFINITY; n];
-    let mut paths = vec![0.0; n];
-    let mut predecessors: Vec<Vec<usize>> = vec![vec![]; n];
-
-    dist[source] = 0.0;
-    paths[source] = 1.0;
-
-    let mut queue = vec![source];
-    let mut head = 0;
-
-    while head < queue.len() {
-        let v = queue[head];
-        head += 1;
-
-        for w in 0..n {
-            if adjacency[v * n + w] > 0.0 {
-                if dist[w] == f64::INFINITY {
-                    dist[w] = dist[v] + 1.0;
-                    queue.push(w);
-                }
-                if dist[w] == dist[v] + 1.0 {
-                    paths[w] += paths[v];
-                    predecessors[w].push(v);
-                }
-            }
-        }
-    }
-
-    (dist, paths, predecessors)
-}
-
 fn compute_eigenvector_centrality(adjacency: &[f64], n: usize) -> Vec<f64> {
+    let csr = CsrWeighted::from_nonzero_dense(adjacency, n);
     let mut centrality = vec![1.0 / n as f64; n];
+    let mut new_centrality = vec![0.0; n];
     let max_iter = 100;
     let tol = 1e-6;
 
     for _ in 0..max_iter {
-        let mut new_centrality: Vec<f64> = if n > PARALLEL_THRESHOLD_MEDIUM {
-            (0..n)
-                .into_par_iter()
-                .map(|i| {
-                    let mut acc = 0.0;
-                    for j in 0..n {
-                        acc += adjacency[i * n + j] * centrality[j];
-                    }
-                    acc
-                })
-                .collect()
-        } else {
-            let mut v = vec![0.0; n];
-            for i in 0..n {
-                for j in 0..n {
-                    v[i] += adjacency[i * n + j] * centrality[j];
-                }
+        let spmv_row = |(i, out): (usize, &mut f64)| {
+            let mut acc = 0.0;
+            for k in csr.offsets[i]..csr.offsets[i + 1] {
+                acc += csr.vals[k] * centrality[csr.cols[k]];
             }
-            v
+            *out = acc;
         };
-
-        let norm_sq: f64 = if n > PARALLEL_THRESHOLD_MEDIUM {
-            new_centrality.par_iter().map(|&x| x * x).sum()
+        if csr.vals.len() >= 100_000 {
+            new_centrality.par_iter_mut().enumerate().for_each(spmv_row);
         } else {
-            new_centrality.iter().map(|&x| x * x).sum()
-        };
+            new_centrality.iter_mut().enumerate().for_each(spmv_row);
+        }
+
+        let norm_sq: f64 = new_centrality.iter().map(|&x| x * x).sum();
         let norm = norm_sq.sqrt();
         if norm > 0.0 {
             for c in new_centrality.iter_mut() {
@@ -530,21 +592,13 @@ fn compute_eigenvector_centrality(adjacency: &[f64], n: usize) -> Vec<f64> {
             }
         }
 
-        let max_diff: f64 = if n > PARALLEL_THRESHOLD_MEDIUM {
-            centrality
-                .par_iter()
-                .zip(new_centrality.par_iter())
-                .map(|(&a, &b)| (a - b).abs())
-                .reduce(|| 0.0, f64::max)
-        } else {
-            centrality
-                .iter()
-                .zip(new_centrality.iter())
-                .map(|(&a, &b)| (a - b).abs())
-                .fold(0.0, f64::max)
-        };
+        let max_diff: f64 = centrality
+            .iter()
+            .zip(new_centrality.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0, f64::max);
 
-        centrality = new_centrality;
+        std::mem::swap(&mut centrality, &mut new_centrality);
 
         if max_diff < tol {
             break;
@@ -555,62 +609,80 @@ fn compute_eigenvector_centrality(adjacency: &[f64], n: usize) -> Vec<f64> {
 }
 
 fn compute_pagerank(adjacency: &[f64], n: usize, damping: f64) -> Vec<f64> {
+    let mut out_degree = vec![0.0; n];
+    let mut in_counts = vec![0usize; n];
+    for j in 0..n {
+        let row = &adjacency[j * n..(j + 1) * n];
+        let mut sum = 0.0;
+        for (i, &w) in row.iter().enumerate() {
+            sum += w;
+            if w > 0.0 {
+                in_counts[i] += 1;
+            }
+        }
+        out_degree[j] = sum.max(1.0);
+    }
+
+    // CSC of positive incoming edges: in_sources[in_offsets[i]..in_offsets[i+1]] = { j : A[j,i] > 0 }.
+    let mut in_offsets = Vec::with_capacity(n + 1);
+    in_offsets.push(0);
+    let mut total_in = 0usize;
+    for &c in &in_counts {
+        total_in += c;
+        in_offsets.push(total_in);
+    }
+    let mut in_sources = vec![0usize; total_in];
+    let mut cursor = in_offsets[..n].to_vec();
+    for j in 0..n {
+        let row = &adjacency[j * n..(j + 1) * n];
+        for (i, &w) in row.iter().enumerate() {
+            if w > 0.0 {
+                in_sources[cursor[i]] = j;
+                cursor[i] += 1;
+            }
+        }
+    }
+
     let mut pagerank = vec![1.0 / n as f64; n];
+    let mut new_pagerank = vec![0.0; n];
+    let mut scaled_pr = vec![0.0; n];
+    let base = (1.0 - damping) / n as f64;
     let max_iter = 100;
     let tol = 1e-6;
 
-    let out_degree: Vec<f64> = if n > PARALLEL_THRESHOLD_MEDIUM {
-        (0..n)
-            .into_par_iter()
-            .map(|i| (0..n).map(|j| adjacency[i * n + j]).sum::<f64>().max(1.0))
-            .collect()
-    } else {
-        (0..n)
-            .map(|i| (0..n).map(|j| adjacency[i * n + j]).sum::<f64>().max(1.0))
-            .collect()
-    };
-
     for _ in 0..max_iter {
-        let new_pagerank: Vec<f64> = if n > PARALLEL_THRESHOLD_MEDIUM {
-            (0..n)
-                .into_par_iter()
-                .map(|i| {
-                    let mut val = (1.0 - damping) / n as f64;
-                    for j in 0..n {
-                        if adjacency[j * n + i] > 0.0 {
-                            val += damping * pagerank[j] / out_degree[j];
-                        }
+        for j in 0..n {
+            scaled_pr[j] = damping * pagerank[j] / out_degree[j];
+        }
+
+        if in_sources.len() >= 100_000 {
+            new_pagerank
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, out)| {
+                    let mut val = base;
+                    for &j in &in_sources[in_offsets[i]..in_offsets[i + 1]] {
+                        val += scaled_pr[j];
                     }
-                    val
-                })
-                .collect()
+                    *out = val;
+                });
         } else {
-            let mut v = vec![(1.0 - damping) / n as f64; n];
             for i in 0..n {
-                for j in 0..n {
-                    if adjacency[j * n + i] > 0.0 {
-                        v[i] += damping * pagerank[j] / out_degree[j];
-                    }
+                let mut val = base;
+                for &j in &in_sources[in_offsets[i]..in_offsets[i + 1]] {
+                    val += scaled_pr[j];
                 }
+                new_pagerank[i] = val;
             }
-            v
-        };
+        }
 
-        let max_diff: f64 = if n > PARALLEL_THRESHOLD_MEDIUM {
-            pagerank
-                .par_iter()
-                .zip(new_pagerank.par_iter())
-                .map(|(&a, &b)| (a - b).abs())
-                .reduce(|| 0.0, f64::max)
-        } else {
-            pagerank
-                .iter()
-                .zip(new_pagerank.iter())
-                .map(|(&a, &b)| (a - b).abs())
-                .fold(0.0, f64::max)
-        };
+        let max_diff: f64 = pagerank
+            .iter()
+            .zip(new_pagerank.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0, f64::max);
 
-        pagerank = new_pagerank;
+        std::mem::swap(&mut pagerank, &mut new_pagerank);
 
         if max_diff < tol {
             break;
@@ -620,189 +692,70 @@ fn compute_pagerank(adjacency: &[f64], n: usize, damping: f64) -> Vec<f64> {
     pagerank
 }
 
-fn floyd_warshall(adjacency: &[f64], n: usize) -> Vec<f64> {
-    let mut dist = vec![f64::INFINITY; n * n];
-
-    for i in 0..n {
-        dist[i * n + i] = 0.0;
-        for j in 0..n {
-            if adjacency[i * n + j] > 0.0 {
-                dist[i * n + j] = 1.0;
-            }
-        }
-    }
-
-    for k in 0..n {
-        let row_k = dist[k * n..(k + 1) * n].to_vec();
-        let col_k: Vec<f64> = (0..n).map(|i| dist[i * n + k]).collect();
-        if n > PARALLEL_THRESHOLD_MEDIUM {
-            dist.par_chunks_mut(n).enumerate().for_each(|(i, row)| {
-                let dik = col_k[i];
-                if !dik.is_finite() {
-                    return;
-                }
-                for j in 0..n {
-                    let dkj = row_k[j];
-                    if dkj.is_finite() {
-                        let alt = dik + dkj;
-                        if alt < row[j] {
-                            row[j] = alt;
-                        }
-                    }
-                }
-            });
-        } else {
-            for i in 0..n {
-                let dik = col_k[i];
-                if !dik.is_finite() {
-                    continue;
-                }
-                for j in 0..n {
-                    let dkj = row_k[j];
-                    if dkj.is_finite() {
-                        let alt = dik + dkj;
-                        if alt < dist[i * n + j] {
-                            dist[i * n + j] = alt;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    dist
-}
-
 fn compute_peer_hazard(time: &[f64], event: &[i32], adjacency: &[f64], n: usize) -> Vec<f64> {
+    let eval_row = |i: usize| {
+        let row = &adjacency[i * n..(i + 1) * n];
+        let t_i = time[i];
+        let mut n_neighbors = 0.0;
+        let mut neighbor_events = 0.0;
+        for j in 0..n {
+            let w = row[j];
+            if w > 0.0 {
+                n_neighbors += w;
+                if event[j] == 1 && time[j] <= t_i {
+                    neighbor_events += w;
+                }
+            }
+        }
+        if n_neighbors > 0.0 {
+            neighbor_events / n_neighbors
+        } else {
+            0.0
+        }
+    };
+
     if n > PARALLEL_THRESHOLD_MEDIUM {
-        (0..n)
-            .into_par_iter()
-            .map(|i| {
-                let mut n_neighbors = 0.0;
-                let mut neighbor_events = 0.0;
-
-                for j in 0..n {
-                    let w = adjacency[i * n + j];
-                    if w > 0.0 {
-                        n_neighbors += w;
-                        if event[j] == 1 && time[j] <= time[i] {
-                            neighbor_events += w;
-                        }
-                    }
-                }
-
-                if n_neighbors > 0.0 {
-                    neighbor_events / n_neighbors
-                } else {
-                    0.0
-                }
-            })
-            .collect()
+        (0..n).into_par_iter().map(eval_row).collect()
     } else {
-        let mut peer_hazard = vec![0.0; n];
-        for i in 0..n {
-            let mut n_neighbors = 0.0;
-            let mut neighbor_events = 0.0;
-
-            for j in 0..n {
-                let w = adjacency[i * n + j];
-                if w > 0.0 {
-                    n_neighbors += w;
-                    if event[j] == 1 && time[j] <= time[i] {
-                        neighbor_events += w;
-                    }
-                }
-            }
-
-            if n_neighbors > 0.0 {
-                peer_hazard[i] = neighbor_events / n_neighbors;
-            }
-        }
-        peer_hazard
+        (0..n).map(eval_row).collect()
     }
 }
 
-fn compute_partial_loglik(time: &[f64], event: &[i32], eta: &[f64], exp_eta: &[f64]) -> f64 {
-    let indices = descending_time_indices(time);
-
-    let mut log_lik = 0.0;
-    let mut risk_sum = 0.0;
-
-    for &i in &indices {
-        risk_sum += exp_eta[i];
-        if event[i] == 1 && risk_sum > 0.0 {
-            log_lik += eta[i] - risk_sum.ln();
-        }
-    }
-
-    log_lik
-}
-
-fn compute_se(
-    time: &[f64],
-    event: &[i32],
-    covariates: &[f64],
-    peer_hazard: &[f64],
-    centrality: &[f64],
+fn compute_se_sorted(
+    event_sorted: &[i32],
+    design_sorted: &[f64],
     beta: &[f64],
     n: usize,
-    n_covariates: usize,
-    config: &NetworkSurvivalConfig,
+    total_vars: usize,
+    weighted_x: &mut [f64],
+    weighted_x_sq: &mut [f64],
 ) -> Vec<f64> {
-    let total_vars = beta.len();
-
-    let eta: Vec<f64> = if n > PARALLEL_THRESHOLD_MEDIUM {
-        (0..n)
-            .into_par_iter()
-            .map(|i| {
-                let x = build_x_row(covariates, peer_hazard, centrality, i, n_covariates, config);
-                x.iter()
-                    .zip(beta.iter())
-                    .map(|(&xi, &bi)| xi * bi)
-                    .sum::<f64>()
-                    .clamp(-500.0, 500.0)
-            })
-            .collect()
-    } else {
-        (0..n)
-            .map(|i| {
-                let x = build_x_row(covariates, peer_hazard, centrality, i, n_covariates, config);
-                x.iter()
-                    .zip(beta.iter())
-                    .map(|(&xi, &bi)| xi * bi)
-                    .sum::<f64>()
-                    .clamp(-500.0, 500.0)
-            })
-            .collect()
-    };
-
-    let exp_eta: Vec<f64> = if n > PARALLEL_THRESHOLD_MEDIUM {
-        eta.par_iter().map(|&e| e.exp()).collect()
-    } else {
-        eta.iter().map(|&e| e.exp()).collect()
-    };
-
-    let indices = descending_time_indices(time);
-
     let mut info_diag = vec![0.0; total_vars];
+    weighted_x.fill(0.0);
+    weighted_x_sq.fill(0.0);
     let mut risk_sum = 0.0;
-    let mut weighted_x = vec![0.0; total_vars];
-    let mut weighted_x_sq = vec![0.0; total_vars];
 
-    for &i in &indices {
-        let x_i = build_x_row(covariates, peer_hazard, centrality, i, n_covariates, config);
-
-        risk_sum += exp_eta[i];
+    for pos in 0..n {
+        let row = &design_sorted[pos * total_vars..(pos + 1) * total_vars];
+        let mut e = 0.0;
         for j in 0..total_vars {
-            weighted_x[j] += exp_eta[i] * x_i[j];
-            weighted_x_sq[j] += exp_eta[i] * x_i[j].powi(2);
+            e += row[j] * beta[j];
+        }
+        let w = e.clamp(-500.0, 500.0).exp();
+        risk_sum += w;
+        for j in 0..total_vars {
+            let xij = row[j];
+            let wx = w * xij;
+            weighted_x[j] += wx;
+            weighted_x_sq[j] += wx * xij;
         }
 
-        if event[i] == 1 && risk_sum > 0.0 {
+        if event_sorted[pos] == 1 && risk_sum > 0.0 {
+            let inv_risk = 1.0 / risk_sum;
             for j in 0..total_vars {
-                let x_bar = weighted_x[j] / risk_sum;
-                let x_sq_bar = weighted_x_sq[j] / risk_sum;
-                info_diag[j] += x_sq_bar - x_bar.powi(2);
+                let x_bar = weighted_x[j] * inv_risk;
+                let x_sq_bar = weighted_x_sq[j] * inv_risk;
+                info_diag[j] += x_sq_bar - x_bar * x_bar;
             }
         }
     }

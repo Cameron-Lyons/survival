@@ -9,22 +9,25 @@ use crate::internal::numpy_utils::{FloatMatrix, FloatVec, IntVec};
 use crate::internal::validation::{
     validate_finite, validate_length, validate_non_empty, validate_positive,
 };
-use crate::regression::cox_gram::{GRAM_MIN_VARIABLES, add_weighted_gram, gram_scratch};
+use crate::regression::cox_gram::GRAM_MIN_VARIABLES;
 use crate::regression::survreg_distributions::{
     SurvregDistribution, SurvregFamily, SurvregTransform,
 };
-use crate::regression::survreg_kernels::with_builtin_kernel;
+use crate::regression::survreg_kernels::{BuiltinKernel, with_builtin_kernel};
 use crate::regression::survreg_lowlevel::SurvregFitResult;
 use crate::regression::survreg_predict::{
     SurvregNewdata, SurvregPredictType, SurvregPrediction, predict_survreg,
 };
-use crate::regression::survregc1::{SurvregKernel, SurvregLikelihood};
+use crate::regression::survregc1::{
+    SurvregKernel, SurvregLikelihood, SurvregWorkspace, add_weighted_gram_parallel,
+};
 use crate::residuals::survreg_resid::{
-    SurvregResidType, SurvregResiduals, location_deriv, residuals_survreg, survreg_derivatives,
-    visit_weighted_dfbeta,
+    SurvregResidType, SurvregResiduals, location_deriv_with_zero, residuals_survreg,
+    survreg_derivatives, visit_weighted_dfbeta,
 };
 use ndarray::{Array2, ArrayView2};
 use pyo3::prelude::*;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[doc = " `survreg.control()`: the iteration settings of a fit."]
@@ -204,7 +207,20 @@ impl SurvregData {
                 "covariates must have at least one column (the intercept)",
             ));
         }
-        if let Some(((row, column), value)) = self
+        if let Some(slice) = self.covariates.as_slice() {
+            if let Some(pos) = slice.iter().position(|value| !value.is_finite()) {
+                let nvar = self.nvar();
+                let (row, column) = if self.covariates.is_standard_layout() {
+                    (pos / nvar, pos % nvar)
+                } else {
+                    (pos % n, pos / n)
+                };
+                return Err(SurvivalError::invalid_input(format!(
+                    "covariates contains non-finite value {} at row {row}, column {column}",
+                    slice[pos]
+                )));
+            }
+        } else if let Some(((row, column), value)) = self
             .covariates
             .indexed_iter()
             .find(|(_, value)| !value.is_finite())
@@ -642,18 +658,70 @@ pub(crate) fn fitting_response(
         }
     }
     let mut logcorrect = 0.0;
-    if transforms {
-        let exact: Vec<_> = (0..n).filter(|&i| status[i] == 1).collect();
-        if !exact.is_empty() {
-            let times: Vec<_> = exact.iter().map(|&i| time[i]).collect();
-            let derivatives = distribution.transform_derivatives(&times)?;
-            for (&i, d) in exact.iter().zip(derivatives) {
-                logcorrect += weights[i] * d.ln();
+    let mut y1_all_finite = true;
+    let (y1, y2) =
+        if transform == SurvregTransform::Log && distribution.transform_callbacks.is_none() {
+            // Single fused pass for `y1[i] = time[i].ln()` and `logcorrect = -sum_{status==1} w[i]*y1[i]`.
+            let mut y1 = vec![0.0; n];
+            let transform_chunk = |start: usize, out: &mut [f64]| -> (f64, bool) {
+                let mut sum = 0.0;
+                let mut ok = true;
+                for (k, slot) in out.iter_mut().enumerate() {
+                    let i = start + k;
+                    let ly = time[i].ln();
+                    ok &= ly.is_finite();
+                    *slot = ly;
+                    if status[i] == 1 {
+                        sum -= weights[i] * ly;
+                    }
+                }
+                (sum, ok)
+            };
+            if n >= 16_384 {
+                let chunk_size = n
+                    .div_ceil(rayon::current_num_threads().clamp(2, 16))
+                    .max(2048);
+                let partials: Vec<(f64, bool)> = y1
+                    .par_chunks_mut(chunk_size)
+                    .enumerate()
+                    .map(|(chunk_idx, out)| transform_chunk(chunk_idx * chunk_size, out))
+                    .collect();
+                for (sum, ok) in partials {
+                    logcorrect += sum;
+                    y1_all_finite &= ok;
+                }
+            } else {
+                let (sum, ok) = transform_chunk(0, &mut y1);
+                logcorrect = sum;
+                y1_all_finite = ok;
             }
-        }
-    }
-    let (y1, y2) = distribution.transformed_endpoints(&time, time2.as_deref(), &status)?;
-    if y1.iter().chain(&y2).any(|v| !v.is_finite()) || !logcorrect.is_finite() {
+            let mut y2 = y1.clone();
+            if let Some(t2) = time2.as_deref() {
+                for i in 0..n {
+                    if status[i] == 3 {
+                        let ly2 = t2[i].ln();
+                        y1_all_finite &= ly2.is_finite();
+                        y2[i] = ly2;
+                    }
+                }
+            }
+            (y1, y2)
+        } else {
+            if transforms {
+                let exact: Vec<_> = (0..n).filter(|&i| status[i] == 1).collect();
+                if !exact.is_empty() {
+                    let times: Vec<_> = exact.iter().map(|&i| time[i]).collect();
+                    let derivatives = distribution.transform_derivatives(&times)?;
+                    for (&i, d) in exact.iter().zip(derivatives) {
+                        logcorrect += weights[i] * d.ln();
+                    }
+                }
+            }
+            let (y1, y2) = distribution.transformed_endpoints(&time, time2.as_deref(), &status)?;
+            y1_all_finite = y1.iter().chain(&y2).all(|v| v.is_finite());
+            (y1, y2)
+        };
+    if !y1_all_finite || !logcorrect.is_finite() {
         return Err(SurvivalError::invalid_input(
             "Invalid survival times for this distribution",
         ));
@@ -672,22 +740,40 @@ pub(crate) fn derfun(
     distribution: &SurvregDistribution,
     response: &FittingResponse,
     eta: &[f64],
-    sigma: impl Fn(usize) -> f64,
+    sigma: impl Fn(usize) -> f64 + Sync,
 ) -> SurvivalResult<(Vec<f64>, Vec<f64>)> {
     if distribution.family != SurvregFamily::Custom {
+        let n = response.y1.len();
         return Ok(with_builtin_kernel!(distribution, kernel => {
-            (0..response.y1.len())
-                .map(|i| {
-                    location_deriv(
+            let d0 = kernel.density(0.0);
+            let mut dg = vec![0.0; n];
+            let mut ddg = vec![0.0; n];
+            let fill_chunk = |start: usize, dg_c: &mut [f64], ddg_c: &mut [f64]| {
+                for k in 0..dg_c.len() {
+                    let i = start + k;
+                    (dg_c[k], ddg_c[k]) = location_deriv_with_zero(
                         kernel,
+                        d0,
                         response.y1[i],
                         response.y2[i],
                         response.status[i],
                         eta[i],
                         sigma(i),
-                    )
-                })
-                .unzip()
+                    );
+                }
+            };
+            if n >= 16_384 {
+                let chunk_size = n.div_ceil(rayon::current_num_threads().clamp(2, 16)).max(2048);
+                dg.par_chunks_mut(chunk_size)
+                    .zip(ddg.par_chunks_mut(chunk_size))
+                    .enumerate()
+                    .for_each(|(chunk_idx, (dg_c, ddg_c))| {
+                        fill_chunk(chunk_idx * chunk_size, dg_c, ddg_c);
+                    });
+            } else {
+                fill_chunk(0, &mut dg, &mut ddg);
+            }
+            (dg, ddg)
         }));
     }
     let scale: Vec<_> = (0..response.y1.len()).map(sigma).collect();
@@ -748,12 +834,19 @@ pub(crate) fn survreg6(
     eps: f64,
     tol_chol: f64,
 ) -> SurvivalResult<Survreg6Fit> {
+    let owned_design = kernel.covariates.as_standard_layout();
+    let kernel = SurvregKernel {
+        covariates: owned_design.view(),
+        ..*kernel
+    };
+    let kernel = &kernel;
     let nvar = kernel.nvar();
     let nstrat = kernel.nstrat;
     let nvar2 = kernel.nvar2();
     let mut newbeta = beta.clone();
+    let mut workspace = SurvregWorkspace::default();
 
-    let lik = kernel.evaluate(&beta, false)?;
+    let lik = kernel.evaluate_with_workspace(&beta, false, &mut workspace)?;
     let mut loglik = lik.loglik;
     let mut usave = lik.u.clone();
     let (step, mut with_jj) = newton_step(kernel, &beta, &lik, tol_chol)?;
@@ -772,7 +865,7 @@ pub(crate) fn survreg6(
     }
 
     let mut halving = 0;
-    let mut newlik = kernel.evaluate(&newbeta, with_jj)?;
+    let mut newlik = kernel.evaluate_with_workspace(&newbeta, with_jj, &mut workspace)?;
     usave.clone_from(&newlik.u);
     for iter in 1..=maxiter {
         let newlk = newlik.loglik;
@@ -815,7 +908,7 @@ pub(crate) fn survreg6(
                 *value += delta;
             }
         }
-        newlik = kernel.evaluate(&newbeta, with_jj)?;
+        newlik = kernel.evaluate_with_workspace(&newbeta, with_jj, &mut workspace)?;
         usave.clone_from(&newlik.u);
     }
 
@@ -823,7 +916,9 @@ pub(crate) fn survreg6(
         beta[..nvar2].copy_from_slice(&newbeta[..nvar2]);
         newlik.imat
     } else {
-        kernel.evaluate(&beta, false)?.imat
+        kernel
+            .evaluate_with_workspace(&beta, false, &mut workspace)?
+            .imat
     };
     Ok(Survreg6Fit {
         var: invert_information(&information, tol_chol)?,
@@ -835,30 +930,81 @@ pub(crate) fn survreg6(
     })
 }
 
-fn is_unscaled_column(column: ndarray::ArrayView1<'_, f64>) -> bool {
-    column.iter().all(|&v| v == 0.0 || v == 1.0) || column.iter().all(|&v| v == column[0])
-}
-
-fn sample_sd(column: ndarray::ArrayView1<'_, f64>) -> f64 {
-    let n = column.len() as f64;
-    let mean = column.sum() / n;
-    (column.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt()
-}
-
 fn glim_start(x: ArrayView2<'_, f64>, wt: &[f64], rhs_weight: &[f64], tol_chol: f64) -> Vec<f64> {
     let nvar = x.ncols();
+    let n = x.nrows();
     let mut matrix = Array2::<f64>::zeros((nvar, nvar));
     let mut rhs = vec![0.0; nvar];
+    let parallel_slice = (n >= 16_384 && x.is_standard_layout())
+        .then(|| x.as_slice())
+        .flatten();
+    let chunk_size = || {
+        n.div_ceil(rayon::current_num_threads().clamp(2, 16))
+            .max(2048)
+    };
     if nvar >= GRAM_MIN_VARIABLES {
-        // The weighted least-squares matrix as one Gram product; the lower
-        // triangle is mirrored below, as the running sums' is.
-        for (i, row) in x.outer_iter().enumerate() {
-            for (sum, &value) in rhs.iter_mut().zip(row) {
-                *sum += rhs_weight[i] * value;
+        if let Some(slice) = parallel_slice {
+            let chunk_size = chunk_size();
+            for part in (0..n)
+                .into_par_iter()
+                .step_by(chunk_size)
+                .map(|start| {
+                    let mut local = vec![0.0; nvar];
+                    for i in start..(start + chunk_size).min(n) {
+                        let rw = rhs_weight[i];
+                        for (sum, &val) in local.iter_mut().zip(&slice[i * nvar..(i + 1) * nvar]) {
+                            *sum += rw * val;
+                        }
+                    }
+                    local
+                })
+                .collect::<Vec<_>>()
+            {
+                for (a, b) in rhs.iter_mut().zip(&part) {
+                    *a += b;
+                }
+            }
+        } else {
+            for (i, row) in x.outer_iter().enumerate() {
+                for (sum, &value) in rhs.iter_mut().zip(row) {
+                    *sum += rhs_weight[i] * value;
+                }
             }
         }
-        let mut scratch = gram_scratch(x.nrows(), nvar);
-        add_weighted_gram(&mut matrix, x, wt, 1.0, &mut scratch);
+        let mut scratch = None;
+        add_weighted_gram_parallel(&mut matrix, x, wt, 1.0, &mut scratch);
+    } else if let Some(slice) = parallel_slice {
+        let chunk_size = chunk_size();
+        for (lr, lm) in (0..n)
+            .into_par_iter()
+            .step_by(chunk_size)
+            .map(|start| {
+                let mut local_rhs = vec![0.0; nvar];
+                let mut local_mat = vec![0.0; nvar * nvar];
+                for i in start..(start + chunk_size).min(n) {
+                    let row = &slice[i * nvar..(i + 1) * nvar];
+                    let (rw, wi) = (rhs_weight[i], wt[i]);
+                    for j in 0..nvar {
+                        local_rhs[j] += rw * row[j];
+                        let wj = wi * row[j];
+                        for k in 0..=j {
+                            local_mat[j * nvar + k] += wj * row[k];
+                        }
+                    }
+                }
+                (local_rhs, local_mat)
+            })
+            .collect::<Vec<_>>()
+        {
+            for (a, b) in rhs.iter_mut().zip(&lr) {
+                *a += b;
+            }
+            for j in 0..nvar {
+                for k in 0..=j {
+                    matrix[[j, k]] += lm[j * nvar + k];
+                }
+            }
+        }
     } else {
         for (i, row) in x.outer_iter().enumerate() {
             for j in 0..nvar {
@@ -896,16 +1042,22 @@ pub(crate) fn intercept_only_fit(
     tol_chol: f64,
 ) -> SurvivalResult<Survreg6Fit> {
     let n = response.y1.len();
-    let yy: Vec<f64> = (0..n)
-        .map(|i| {
-            if response.status[i] != 3 {
-                response.y1[i]
-            } else {
-                (response.y1[i] + response.y2[i]) / 2.0
-            }
-        })
-        .collect();
-    let coef = distribution.init(&yy, weights)?;
+    let yy_owned: Vec<f64>;
+    let yy: &[f64] = if response.time2.is_none() {
+        &response.y1
+    } else {
+        yy_owned = (0..n)
+            .map(|i| {
+                if response.status[i] != 3 {
+                    response.y1[i]
+                } else {
+                    (response.y1[i] + response.y2[i]) / 2.0
+                }
+            })
+            .collect();
+        &yy_owned
+    };
+    let coef = distribution.init(yy, weights)?;
     let vars = if scale > 0.0 {
         scale.ln()
     } else {
@@ -919,12 +1071,35 @@ pub(crate) fn intercept_only_fit(
     let mut coef0 = vec![coef[0]];
     coef0.extend(std::iter::repeat_n(vars, nstrata));
     let sigma = vars.exp();
-    let (dg, ddg) = derfun(distribution, response, &yy, |_| sigma)?;
-    let wt: Vec<f64> = ddg.iter().zip(weights).map(|(d, w)| -d * w).collect();
-    coef0[0] = (0..n)
-        .map(|i| weights[i] * dg[i] + wt[i] * (yy[i] - offset[i]))
-        .sum::<f64>()
-        / wt.iter().sum::<f64>();
+    if response.time2.is_none() && distribution.family != SurvregFamily::Custom {
+        // When there are no interval-censored rows, `eta == y1`, so `z == +0.0`
+        // for every row and `(dg, ddg)` depends only on `status in {0, 1, 2}`.
+        let table: [(f64, f64); 3] = with_builtin_kernel!(distribution, kernel => {
+            let d0 = kernel.density(0.0);
+            [
+                location_deriv_with_zero(kernel, d0, 0.0, 0.0, 0, 0.0, sigma),
+                location_deriv_with_zero(kernel, d0, 0.0, 0.0, 1, 0.0, sigma),
+                location_deriv_with_zero(kernel, d0, 0.0, 0.0, 2, 0.0, sigma),
+            ]
+        });
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for i in 0..n {
+            let (dg_i, ddg_i) = table[response.status[i] as usize];
+            let wi = weights[i];
+            let wti = -ddg_i * wi;
+            num += wi * dg_i + wti * (response.y1[i] - offset[i]);
+            den += wti;
+        }
+        coef0[0] = num / den;
+    } else {
+        let (dg, ddg) = derfun(distribution, response, yy, |_| sigma)?;
+        let wt: Vec<f64> = ddg.iter().zip(weights).map(|(d, w)| -d * w).collect();
+        coef0[0] = (0..n)
+            .map(|i| weights[i] * dg[i] + wt[i] * (yy[i] - offset[i]))
+            .sum::<f64>()
+            / wt.iter().sum::<f64>();
+    }
     let ones = Array2::<f64>::ones((n, 1));
     let kernel0 = SurvregKernel {
         y1: &response.y1,
@@ -1058,42 +1233,142 @@ pub(crate) fn fit_survreg_engine(
     let nvar2 = nvar + nstrat2;
 
     let x_original = data.design();
-    let means: Vec<f64> = x_original
-        .columns()
-        .into_iter()
-        .map(|column| column.sum() / n as f64)
-        .collect();
-
-    let mut x = x_original.to_owned();
-    let mut rescaled: Option<(Vec<f64>, Vec<f64>)> = None;
-    if init.is_none() && x.column(0).iter().all(|&v| v == 1.0) && nvar > 1 {
-        let okay: Vec<bool> = x.columns().into_iter().map(is_unscaled_column).collect();
-        if !okay.iter().all(|&ok| ok) {
-            let center: Vec<f64> = (0..nvar)
-                .map(|j| if okay[j] { 0.0 } else { means[j] })
-                .collect();
-            let stdev: Vec<f64> = (0..nvar)
-                .map(|j| if okay[j] { 1.0 } else { sample_sd(x.column(j)) })
-                .collect();
+    let x_cow = x_original.as_standard_layout();
+    let x_slice = x_cow.as_slice().expect("standard layout");
+    let first_row = &x_slice[..nvar];
+    let chunk_rows = if n >= 16_384 {
+        n.div_ceil(rayon::current_num_threads().clamp(2, 16))
+            .max(2048)
+    } else {
+        n
+    };
+    let scan_stats = |chunk: &[f64]| -> (Vec<f64>, bool, Vec<bool>, Vec<bool>) {
+        let mut sums = vec![0.0; nvar];
+        let mut col0_one = true;
+        let mut is_bin = vec![true; nvar];
+        let mut is_const = vec![true; nvar];
+        for row in chunk.chunks_exact(nvar) {
+            if row[0] != 1.0 {
+                col0_one = false;
+            }
             for j in 0..nvar {
-                x.column_mut(j)
-                    .iter_mut()
-                    .for_each(|v| *v = (*v - center[j]) / stdev[j]);
+                let v = row[j];
+                sums[j] += v;
+                is_bin[j] &= v == 0.0 || v == 1.0;
+                is_const[j] &= v == first_row[j];
             }
-            rescaled = Some((center, stdev));
         }
-    }
-
-    let meanonly = nvar == 1 && x.column(0).iter().all(|&v| v == 1.0);
-    let yy: Vec<f64> = (0..n)
-        .map(|i| {
-            if response.status[i] != 3 {
-                response.y1[i]
-            } else {
-                (response.y1[i] + response.y2[i]) / 2.0
+        (sums, col0_one, is_bin, is_const)
+    };
+    let (sums, all_ones_col0, is_bin, is_const) = if n >= 16_384 {
+        let partials: Vec<_> = x_slice
+            .par_chunks(chunk_rows * nvar)
+            .map(scan_stats)
+            .collect();
+        let mut sums = vec![0.0; nvar];
+        let mut col0_one = true;
+        let mut is_bin = vec![true; nvar];
+        let mut is_const = vec![true; nvar];
+        for (s, c0, b, c) in partials {
+            col0_one &= c0;
+            for j in 0..nvar {
+                sums[j] += s[j];
+                is_bin[j] &= b[j];
+                is_const[j] &= c[j];
             }
-        })
-        .collect();
+        }
+        (sums, col0_one, is_bin, is_const)
+    } else {
+        scan_stats(x_slice)
+    };
+    let means: Vec<f64> = sums.into_iter().map(|s| s / n as f64).collect();
+    let okay_cols: Vec<bool> = (0..nvar).map(|j| is_bin[j] || is_const[j]).collect();
+
+    let mut rescaled: Option<(Vec<f64>, Vec<f64>)> = None;
+    let mut x_owned: Option<Array2<f64>> = None;
+    if init.is_none() && all_ones_col0 && nvar > 1 && !okay_cols.iter().all(|&ok| ok) {
+        let center: Vec<f64> = (0..nvar)
+            .map(|j| if okay_cols[j] { 0.0 } else { means[j] })
+            .collect();
+        let sum_sq_chunk = |chunk: &[f64]| -> Vec<f64> {
+            let mut ss = vec![0.0; nvar];
+            for row in chunk.chunks_exact(nvar) {
+                for j in 0..nvar {
+                    if !okay_cols[j] {
+                        let d = row[j] - means[j];
+                        ss[j] += d * d;
+                    }
+                }
+            }
+            ss
+        };
+        let ss = if n >= 16_384 {
+            let mut total = vec![0.0; nvar];
+            for part in x_slice
+                .par_chunks(chunk_rows * nvar)
+                .map(sum_sq_chunk)
+                .collect::<Vec<_>>()
+            {
+                for (a, b) in total.iter_mut().zip(&part) {
+                    *a += b;
+                }
+            }
+            total
+        } else {
+            sum_sq_chunk(x_slice)
+        };
+        let stdev: Vec<f64> = (0..nvar)
+            .map(|j| {
+                if okay_cols[j] {
+                    1.0
+                } else {
+                    (ss[j] / (n - 1) as f64).sqrt()
+                }
+            })
+            .collect();
+        let inv_stdev: Vec<f64> = stdev.iter().map(|&s| 1.0 / s).collect();
+        let mut owned = x_cow.to_owned();
+        let x_mut = owned.as_slice_mut().expect("standard layout");
+        let rescale_chunk = |chunk: &mut [f64]| {
+            for row in chunk.chunks_exact_mut(nvar) {
+                for j in 0..nvar {
+                    if !okay_cols[j] {
+                        row[j] = (row[j] - center[j]) * inv_stdev[j];
+                    }
+                }
+            }
+        };
+        if n >= 16_384 {
+            x_mut
+                .par_chunks_mut(chunk_rows * nvar)
+                .for_each(rescale_chunk);
+        } else {
+            rescale_chunk(x_mut);
+        }
+        x_owned = Some(owned);
+        rescaled = Some((center, stdev));
+    }
+    let x = match x_owned.as_ref() {
+        Some(owned) => owned.view(),
+        None => x_cow.view(),
+    };
+
+    let meanonly = nvar == 1 && all_ones_col0;
+    let yy_owned: Vec<f64>;
+    let yy: &[f64] = if response.time2.is_none() {
+        &response.y1
+    } else {
+        yy_owned = (0..n)
+            .map(|i| {
+                if response.status[i] != 3 {
+                    response.y1[i]
+                } else {
+                    (response.y1[i] + response.y2[i]) / 2.0
+                }
+            })
+            .collect();
+        &yy_owned
+    };
     let fit0 = if meanonly {
         None
     } else {
@@ -1141,7 +1416,7 @@ pub(crate) fn fit_survreg_engine(
             let vars: Vec<f64> = match &fit0 {
                 Some(fit0) => fit0.beta[1..].to_vec(),
                 None => {
-                    let coef = distribution.init(&yy, &weights)?;
+                    let coef = distribution.init(yy, &weights)?;
                     let value = if scale > 0.0 {
                         scale.ln()
                     } else {
@@ -1150,14 +1425,54 @@ pub(crate) fn fit_survreg_engine(
                     vec![value; nstrata]
                 }
             };
-            let eta: Vec<f64> = yy.iter().zip(&offset).map(|(y, o)| y - o).collect();
             let sigmas: Vec<f64> = vars.iter().map(|value| value.exp()).collect();
-            let (dg, ddg) = derfun(distribution, &response, &yy, |i| sigmas[strata[i]])?;
-            let wt: Vec<f64> = ddg.iter().zip(&weights).map(|(d, w)| -d * w).collect();
-            let rhs_weight: Vec<f64> = (0..n)
-                .map(|i| wt[i] * eta[i] + weights[i] * dg[i])
-                .collect();
-            let mut start = glim_start(x.view(), &wt, &rhs_weight, tol_chol);
+            let (wt, rhs_weight): (Vec<f64>, Vec<f64>) = if response.time2.is_none()
+                && distribution.family != SurvregFamily::Custom
+            {
+                let tables: Vec<[(f64, f64); 3]> = with_builtin_kernel!(distribution, kernel => {
+                    let d0 = kernel.density(0.0);
+                    sigmas
+                        .iter()
+                        .map(|&sig| {
+                            [
+                                location_deriv_with_zero(kernel, d0, 0.0, 0.0, 0, 0.0, sig),
+                                location_deriv_with_zero(kernel, d0, 0.0, 0.0, 1, 0.0, sig),
+                                location_deriv_with_zero(kernel, d0, 0.0, 0.0, 2, 0.0, sig),
+                            ]
+                        })
+                        .collect()
+                });
+                let mut wt = Vec::with_capacity(n);
+                let mut rhs_weight = Vec::with_capacity(n);
+                if nstrata == 1 {
+                    let tbl = tables[0];
+                    for i in 0..n {
+                        let (dg_i, ddg_i) = tbl[response.status[i] as usize];
+                        let wi = weights[i];
+                        let wti = -ddg_i * wi;
+                        wt.push(wti);
+                        rhs_weight.push(wti * (response.y1[i] - offset[i]) + wi * dg_i);
+                    }
+                } else {
+                    for i in 0..n {
+                        let (dg_i, ddg_i) = tables[strata[i]][response.status[i] as usize];
+                        let wi = weights[i];
+                        let wti = -ddg_i * wi;
+                        wt.push(wti);
+                        rhs_weight.push(wti * (response.y1[i] - offset[i]) + wi * dg_i);
+                    }
+                }
+                (wt, rhs_weight)
+            } else {
+                let eta: Vec<f64> = yy.iter().zip(&offset).map(|(y, o)| y - o).collect();
+                let (dg, ddg) = derfun(distribution, &response, yy, |i| sigmas[strata[i]])?;
+                let wt: Vec<f64> = ddg.iter().zip(&weights).map(|(d, w)| -d * w).collect();
+                let rhs_weight: Vec<f64> = (0..n)
+                    .map(|i| wt[i] * eta[i] + weights[i] * dg[i])
+                    .collect();
+                (wt, rhs_weight)
+            };
+            let mut start = glim_start(x, &wt, &rhs_weight, tol_chol);
             start.extend(vars);
             start
         }
@@ -1167,7 +1482,7 @@ pub(crate) fn fit_survreg_engine(
         y1: &response.y1,
         y2: &response.y2,
         status: &response.status,
-        covariates: x.view(),
+        covariates: x,
         weights: &weights,
         offset: &offset,
         strata: &strata,
@@ -1181,17 +1496,28 @@ pub(crate) fn fit_survreg_engine(
         Some(fit0) => (fit0.beta.clone(), fit0.loglik),
         None => (coefficients.clone(), fit.loglik),
     };
-    let linear_predictors: Vec<f64> = x
-        .outer_iter()
-        .zip(&offset)
-        .map(|(row, o)| {
-            row.iter()
-                .zip(&coefficients[..nvar])
-                .map(|(x, b)| x * b)
-                .sum::<f64>()
-                + o
-        })
-        .collect();
+    let linear_predictors: Vec<f64> = if n >= 16_384 {
+        let x_slice = x.as_slice().expect("standard layout");
+        let loc = &coefficients[..nvar];
+        (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let row = &x_slice[i * nvar..(i + 1) * nvar];
+                row.iter().zip(loc).map(|(xv, b)| xv * b).sum::<f64>() + offset[i]
+            })
+            .collect()
+    } else {
+        x.outer_iter()
+            .zip(&offset)
+            .map(|(row, o)| {
+                row.iter()
+                    .zip(&coefficients[..nvar])
+                    .map(|(x, b)| x * b)
+                    .sum::<f64>()
+                    + o
+            })
+            .collect()
+    };
 
     let mut var = fit.var;
     let was_rescaled = rescaled.is_some();

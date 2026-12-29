@@ -405,9 +405,9 @@ class AndersenGillInput:
     def __init__(
         self,
         counting: CountingProcessData,
-        score: Sequence[float],
+        score: ArrayLike,
         weights: Weights | None = None,
-        strata: Sequence[int] | None = None,
+        strata: ArrayLike | None = None,
     ) -> None: ...
     @property
     def n_obs(self) -> int: ...
@@ -2102,12 +2102,7 @@ class CounterfactualSurvivalResult:
     def time_points(self) -> list[float]: ...
 
 class CountingProcessData:
-    def __init__(
-        self,
-        start: Sequence[float],
-        stop: Sequence[float],
-        event: Sequence[int],
-    ) -> None: ...
+    def __init__(self, start: ArrayLike, stop: ArrayLike, event: ArrayLike) -> None: ...
     def __len__(self) -> int: ...
     @property
     def event(self) -> list[int]: ...
@@ -2171,9 +2166,9 @@ class CoxMartInput:
     def __init__(
         self,
         survival: SurvivalData,
-        score: Sequence[float],
+        score: ArrayLike,
         weights: Weights | None = None,
-        strata: Sequence[int] | None = None,
+        strata: ArrayLike | None = None,
     ) -> None: ...
     @property
     def n_obs(self) -> int: ...
@@ -2429,7 +2424,7 @@ class CoxRegressionInput:
         covariates: CovariateMatrix,
         survival: SurvivalData,
         weights: Weights | None = None,
-        offset: Sequence[float] | None = None,
+        offset: ArrayLike | None = None,
     ) -> None: ...
     @property
     def n_obs(self) -> int: ...
@@ -9493,7 +9488,7 @@ class SurvivalAtTimeResult:
     def time(self) -> float: ...
 
 class SurvivalData:
-    def __init__(self, time: Sequence[float], status: Sequence[int]) -> None: ...
+    def __init__(self, time: ArrayLike, status: ArrayLike) -> None: ...
     def __len__(self) -> int: ...
     def is_empty(self) -> bool: ...
     @property
@@ -11252,7 +11247,7 @@ class WeightDiagnostics:
     def weight_variance(self) -> float: ...
 
 class Weights:
-    def __init__(self, values: Sequence[float]) -> None: ...
+    def __init__(self, values: ArrayLike) -> None: ...
     def __len__(self) -> int: ...
     @staticmethod
     def unit(n_obs: int) -> Weights: ...
@@ -11555,9 +11550,9 @@ def brier_calibration(
     n_groups: int | None = None,
 ) -> BrierCalibrationResult: ...
 def bs_basis(
-    x: Sequence[float],
+    x: ArrayLike,
     df: int | None = None,
-    knots: Sequence[float] | None = None,
+    knots: ArrayLike | None = None,
     degree: int = 3,
     intercept: bool = False,
     boundary_knots: tuple[float, float] | None = None,
@@ -11969,11 +11964,8 @@ def cox_zph_smooth(
     nsmo: int = 40,
     se: bool = True,
 ) -> CoxZphSmooth: ...
-def coxcount1(survival: SurvivalData, strata: Sequence[int] | None = None) -> CoxCountOutput: ...
-def coxcount2(
-    counting: CountingProcessData,
-    strata: Sequence[int] | None = None,
-) -> CoxCountOutput: ...
+def coxcount1(survival: SurvivalData, strata: ArrayLike | None = None) -> CoxCountOutput: ...
+def coxcount2(counting: CountingProcessData, strata: ArrayLike | None = None) -> CoxCountOutput: ...
 def coxmart(input: CoxMartInput, ties: str = "efron") -> list[float]: ...
 def coxpenal_fit(
     time: ArrayLike,
@@ -12798,10 +12790,10 @@ def incremental_cost_effectiveness(
     wtp_threshold: float | None,
 ) -> tuple[float, float, bool]: ...
 def interval_censored_regression(
-    left: Sequence[float],
-    right: Sequence[float],
-    censor_type: Sequence[int],
-    x: Sequence[float],
+    left: ArrayLike,
+    right: ArrayLike,
+    censor_type: ArrayLike,
+    x: ArrayLike,
     n_obs: int,
     n_vars: int,
     distribution: IntervalDistribution,
@@ -13183,9 +13175,9 @@ def nostutter(
     single: bool = False,
 ) -> list[bool]: ...
 def ns_basis(
-    x: Sequence[float],
+    x: ArrayLike,
     df: int | None = None,
-    knots: Sequence[float] | None = None,
+    knots: ArrayLike | None = None,
     intercept: bool = False,
     boundary_knots: tuple[float, float] | None = None,
 ) -> SplineBasisResult: ...
@@ -13357,7 +13349,7 @@ def pseudo_gee_regression(
     config: GEEConfig | None = None,
 ) -> GEEResult: ...
 def pspline_basis(
-    x: Sequence[float],
+    x: ArrayLike,
     nterm: int,
     degree: int,
     boundary_knots: tuple[float, float],
@@ -13565,8 +13557,8 @@ def rmst_comparison(
     conf_level: float = 0.95,
 ) -> RmstComparisonResult: ...
 def rmst_optimal_threshold(
-    time: Sequence[float],
-    status: Sequence[int],
+    time: ArrayLike,
+    status: ArrayLike,
     alpha: float = 0.05,
     min_events_per_interval: int = 5,
 ) -> RMSTOptimalThresholdResult: ...
@@ -13599,13 +13591,13 @@ def rsurvreg(
     seed: int | None = None,
 ) -> list[float]: ...
 def rttright(
-    time: Sequence[float],
-    status: Sequence[int],
-    start: Sequence[float] | None = None,
+    time: ArrayLike,
+    status: ArrayLike,
+    start: ArrayLike | None = None,
     strata: Sequence[int] | None = None,
-    weights: Sequence[float] | None = None,
+    weights: ArrayLike | None = None,
     id: Sequence[int | float | str] | None = None,
-    times: Sequence[float] | None = None,
+    times: ArrayLike | None = None,
     timefix: bool = True,
     renorm: bool = True,
 ) -> RttrightResult: ...
@@ -13781,10 +13773,10 @@ def summary_pyears(
     scale: float = 1.0,
 ) -> PyearsSummary: ...
 def summary_survexp(
-    time: Sequence[float],
-    surv: Sequence[Sequence[float]],
-    n_risk: Sequence[Sequence[float]],
-    times: Sequence[float] | None = None,
+    time: ArrayLike,
+    surv: ArrayLike,
+    n_risk: ArrayLike,
+    times: ArrayLike | None = None,
     scale: float = 1.0,
     method: str = ...,
 ) -> SurvExpResult: ...
@@ -13814,7 +13806,7 @@ def super_learner_survival(
 ) -> SuperLearnerResult: ...
 def surv2counting(
     id: Sequence[int | float | str],
-    time: Sequence[float],
+    time: ArrayLike,
     status: Sequence[int | None],
     has_states: bool = False,
     repeated: str = "false",
@@ -13856,8 +13848,8 @@ def survexp(
     ratetable: RateTable,
     positions: ArrayLike,
     y: ArrayLike | None = None,
-    group: Sequence[int] | None = None,
-    times: Sequence[float] | None = None,
+    group: ArrayLike | None = None,
+    times: ArrayLike | None = None,
     method: str | None = None,
     cohort: bool = True,
     conditional: bool = False,
@@ -13865,10 +13857,10 @@ def survexp(
 ) -> SurvExpResult: ...
 def survexp_cox(
     curves: Sequence[CoxSurvfitCurve],
-    group: Sequence[int],
-    weights: Sequence[float],
-    y: Sequence[float] | None = None,
-    times: Sequence[float] | None = None,
+    group: ArrayLike,
+    weights: ArrayLike,
+    y: ArrayLike | None = None,
+    times: ArrayLike | None = None,
     method: str = "ederer",
 ) -> SurvExpResult: ...
 def survexp_cox_prepared(
@@ -14231,10 +14223,10 @@ def tmle_survival(
 ) -> TMLESurvivalResult: ...
 def totimeline(
     id: Sequence[int | float | str],
-    time1: Sequence[float],
-    time2: Sequence[float],
-    status: Sequence[int],
-    istate: Sequence[int],
+    time1: ArrayLike,
+    time2: ArrayLike,
+    status: ArrayLike,
+    istate: ArrayLike,
 ) -> TotimelineResult: ...
 def tracer(
     x: Sequence[float],
@@ -14256,11 +14248,11 @@ def transfer_survival_model(
     config: TransferLearningConfig | None = None,
 ) -> TransferredModel: ...
 def turnbull(
-    time1: Sequence[float],
-    time2: Sequence[float],
-    status: Sequence[int],
-    weights: Sequence[float] | None = None,
-    group: Sequence[int] | None = None,
+    time1: ArrayLike,
+    time2: ArrayLike,
+    status: ArrayLike,
+    weights: ArrayLike | None = None,
+    group: ArrayLike | None = None,
     conf_level: float = 0.95,
     conf_type: str = "log",
     timefix: bool = True,

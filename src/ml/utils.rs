@@ -1,6 +1,30 @@
 use crate::internal::rng::Rng;
 use burn::tensor::{Device, Tensor};
 
+/// Releases the Python GIL while executing `f` when compiled with the `python`
+/// feature and invoked on a thread currently holding the GIL. Preserves all
+/// pure-Rust and PyO3 function signatures untouched.
+#[inline]
+pub(crate) fn detach_gil<T: Send, F: FnOnce() -> T + Send>(f: F) -> T {
+    #[cfg(feature = "python")]
+    {
+        // SAFETY: `Py_IsInitialized` is safe to call from any thread without holding
+        // the GIL; `PyGILState_Check` is only invoked once the interpreter is known
+        // to be initialized and performs a read-only check for the current thread.
+        if unsafe { pyo3::ffi::Py_IsInitialized() != 0 && pyo3::ffi::PyGILState_Check() != 0 } {
+            let mut f = Some(f);
+            if let Some(res) = pyo3::Python::try_attach(|py| {
+                let f = f.take().expect("detach_gil closure called once");
+                py.detach(f)
+            }) {
+                return res;
+            }
+            return f.take().expect("detach_gil closure fallback")();
+        }
+    }
+    f()
+}
+
 #[allow(deprecated)]
 pub(crate) fn training_device() -> Device {
     Device::ndarray().autodiff()
@@ -107,28 +131,38 @@ pub(crate) fn gelu_cpu(x: f64) -> f64 {
     x * crate::internal::statistical::normal_cdf(x)
 }
 
+#[cfg(test)]
 #[inline]
 pub(crate) fn layer_norm_cpu(x: &[f64], gamma: &[f32], beta: &[f32], eps: f32) -> Vec<f64> {
+    let mut out = Vec::with_capacity(x.len());
+    layer_norm_cpu_into(x, gamma, beta, eps, &mut out);
+    out
+}
+
+#[inline]
+pub(crate) fn layer_norm_cpu_into(
+    x: &[f64],
+    gamma: &[f32],
+    beta: &[f32],
+    eps: f32,
+    out: &mut Vec<f64>,
+) {
+    out.clear();
     let n = x.len();
     if n == 0 {
-        return Vec::new();
+        return;
     }
-    let mean: f64 = x.iter().sum::<f64>() / n as f64;
-    let var: f64 = x.iter().map(|&xi| (xi - mean).powi(2)).sum::<f64>() / n as f64;
-    let std = (var + eps as f64).sqrt();
+    let inv_n = 1.0 / n as f64;
+    let mean: f64 = x.iter().sum::<f64>() * inv_n;
+    let var: f64 = x.iter().map(|&xi| (xi - mean).powi(2)).sum::<f64>() * inv_n;
+    let inv_std = 1.0 / (var + eps as f64).sqrt();
 
-    x.iter()
-        .enumerate()
-        .map(|(i, &xi)| {
-            let g = if i < gamma.len() {
-                gamma[i] as f64
-            } else {
-                1.0
-            };
-            let b = if i < beta.len() { beta[i] as f64 } else { 0.0 };
-            (xi - mean) / std * g + b
-        })
-        .collect()
+    out.reserve(n);
+    for (i, &xi) in x.iter().enumerate() {
+        let g = gamma.get(i).map_or(1.0, |&v| v as f64);
+        let b = beta.get(i).map_or(0.0, |&v| v as f64);
+        out.push((xi - mean) * inv_std * g + b);
+    }
 }
 
 pub(crate) fn tensor_to_vec_f32(t: Tensor<2>) -> Vec<f32> {
@@ -138,6 +172,23 @@ pub(crate) fn tensor_to_vec_f32(t: Tensor<2>) -> Vec<f32> {
         .unwrap_or_else(|_| vec![0.0; rows * cols])
 }
 
+pub(crate) fn param_to_vec_f32<const D: usize>(param: &burn::module::Param<Tensor<D>>) -> Vec<f32> {
+    param
+        .val()
+        .without_autodiff()
+        .into_data()
+        .try_into_vec()
+        .unwrap_or_default()
+}
+
+pub(crate) fn linear_weight_and_bias_f32(layer: &burn::nn::Linear) -> (Vec<f32>, Vec<f32>) {
+    (
+        tensor_to_vec_f32(layer.weight.val().without_autodiff()),
+        layer.bias.as_ref().map_or_else(Vec::new, param_to_vec_f32),
+    )
+}
+
+#[cfg(test)]
 #[inline]
 pub(crate) fn linear_forward(
     x: &[f64],
@@ -146,15 +197,46 @@ pub(crate) fn linear_forward(
     in_dim: usize,
     out_dim: usize,
 ) -> Vec<f64> {
-    let mut result = vec![0.0f64; out_dim];
-    for j in 0..out_dim {
-        let mut sum = if j < b.len() { b[j] as f64 } else { 0.0 };
-        for k in 0..in_dim.min(x.len()) {
-            sum += x[k] * w[j * in_dim + k] as f64;
-        }
-        result[j] = sum;
-    }
+    let mut result = Vec::with_capacity(out_dim);
+    linear_forward_into(x, w, b, in_dim, out_dim, &mut result);
     result
+}
+
+#[inline]
+pub(crate) fn linear_forward_into(
+    x: &[f64],
+    w: &[f32],
+    b: &[f32],
+    in_dim: usize,
+    out_dim: usize,
+    out: &mut Vec<f64>,
+) {
+    out.clear();
+    out.reserve(out_dim);
+    let k_len = in_dim.min(x.len());
+    let x_slice = &x[..k_len];
+    let chunks = k_len / 4;
+    let rem_start = chunks * 4;
+    for j in 0..out_dim {
+        let mut s0 = b.get(j).map_or(0.0, |&v| v as f64);
+        let mut s1 = 0.0;
+        let mut s2 = 0.0;
+        let mut s3 = 0.0;
+        let row_start = j * in_dim;
+        let w_row = &w[row_start..row_start + k_len];
+        for c in 0..chunks {
+            let k = c * 4;
+            s0 += x_slice[k] * w_row[k] as f64;
+            s1 += x_slice[k + 1] * w_row[k + 1] as f64;
+            s2 += x_slice[k + 2] * w_row[k + 2] as f64;
+            s3 += x_slice[k + 3] * w_row[k + 3] as f64;
+        }
+        let mut sum = (s0 + s1) + (s2 + s3);
+        for k in rem_start..k_len {
+            sum += x_slice[k] * w_row[k] as f64;
+        }
+        out.push(sum);
+    }
 }
 
 #[inline]

@@ -16,6 +16,7 @@ import numpy as np
 from .. import _survival as _core
 from ._coerce import (
     _DEFAULT_NA_ACTION,
+    _as_character,
     _as_matrix_rows,
     _categories,
     _factor,
@@ -26,6 +27,7 @@ from ._coerce import (
     _is_missing_value,
     _materialize_labels,
     _normalize_bool_option,
+    _numeric_factor_arrays,
     _numeric_ndarray,
     _optional_float_vector,
     _pop_dotted_keyword,
@@ -155,6 +157,16 @@ def _result(
     )
 
 
+class _EncodedStrata:
+    """Pre-encoded strata codes passed internally from ``_concordance_formula``."""
+
+    __slots__ = ("codes", "levels")
+
+    def __init__(self, codes: Sequence[int] | np.ndarray, levels: Sequence[str]) -> None:
+        self.codes = codes
+        self.levels = list(levels)
+
+
 def concordancefit(
     y: Any,
     x: Any,
@@ -200,7 +212,8 @@ def concordancefit(
     if y.type in {"mright", "mcounting"}:
         raise ValueError("multiple state survival is not supported")
     n = len(y)
-    values: np.ndarray | list[float]
+    values: Any
+    direct_nested_list = False
     array = _numeric_ndarray(x, ndim=2)
     if array is not None:
         nrow, nvar = array.shape
@@ -208,42 +221,83 @@ def concordancefit(
             raise ValueError("x must not be empty")
         if nvar == 0:
             raise ValueError("x must have at least one column")
-        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-            values = np.asarray(array, dtype=float).ravel(order="C")
+        if type(array) is np.ndarray and array.dtype.kind in "biuf":
+            values = array
+        else:
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                values = np.asarray(array, dtype=float)
+    elif type(x) in (list, tuple) and x and type(x[0]) in (list, tuple):
+        nrow = len(x)
+        nvar = len(x[0])
+        if nvar == 0:
+            raise ValueError("x must have at least one column")
+        values = x
+        direct_nested_list = True
     elif _is_matrix(x):
         rows = _as_matrix_rows(x, "x", allow_empty_columns=False)
         nrow, nvar = len(rows), len(rows[0])
         values = [value for row in rows for value in row]
     else:
-        values = _float_vector(x, "x")
-        nrow, nvar = len(values), 1
+        arr1d = _numeric_ndarray(x)
+        if arr1d is not None and type(arr1d) is np.ndarray and arr1d.dtype.kind in "biuf":
+            values = arr1d
+            nrow, nvar = len(arr1d), 1
+        else:
+            values = _float_vector(x, "x")
+            nrow, nvar = len(values), 1
     if nrow != n:
         raise ValueError("x and y are not the same length")
     timewt_name = _timewt_name(timewt)
-    if y.start is not None and timewt_name in {"S/G", "n/G2"}:
+    if y._start_array() is not None and timewt_name in {"S/G", "n/G2"}:
         raise ValueError(f"{timewt_name} timewt option not supported for (time1, time2) data")
-    strata_codes: list[int | None] | None = None
+    strata_codes: list[int | None] | np.ndarray | None = None
     levels: list[str] = []
-    if strata is not None:
-        labels = _materialize_labels(strata, "strata")
-        if len(labels) != n:
-            raise ValueError("y and strata are not the same length")
+    if isinstance(strata, _EncodedStrata):
+        strata_codes = strata.codes
+        levels = strata.levels
+    elif strata is not None:
         declared = _strata_levels or _categories(strata)
-        strata_codes, levels = _factor(
-            labels if declared is None else _r_factor(labels, declared), "strata"
-        )
-        if None in strata_codes:
-            raise ValueError("strata contains missing values")
-    cluster_codes: list[int | None] | None = None
+        strata_arr = _numeric_ndarray(strata) if declared is None else None
+        if strata_arr is not None:
+            if len(strata_arr) != n:
+                raise ValueError("y and strata are not the same length")
+            s_codes, s_levels, _counts, has_na = _numeric_factor_arrays(strata_arr)
+            if has_na:
+                raise ValueError("strata contains missing values")
+            strata_codes = s_codes
+            levels = [_as_character(value) for value in s_levels.tolist()]
+        else:
+            labels = _materialize_labels(strata, "strata")
+            if len(labels) != n:
+                raise ValueError("y and strata are not the same length")
+            strata_codes, levels = _factor(
+                labels if declared is None else _r_factor(labels, declared), "strata"
+            )
+            if None in strata_codes:
+                raise ValueError("strata contains missing values")
+    cluster_codes: list[int | None] | np.ndarray | None = None
     if cluster is not None:
         cluster_codes = _cluster_codes(cluster)
         if len(cluster_codes) != n:
             raise ValueError("y and cluster are not the same length")
-        if None in cluster_codes:
+        if (
+            bool((cluster_codes < 0).any())
+            if isinstance(cluster_codes, np.ndarray)
+            else None in cluster_codes
+        ):
             raise ValueError("cluster contains missing values")
-    weight_values = _optional_float_vector(weights, "weights", n)
-    if weight_values is not None and len(weight_values) != n:
-        raise ValueError("y and weights are not the same length")
+    weights_obj: Any = None
+    if weights is not None:
+        w_arr = _numeric_ndarray(weights)
+        if w_arr is not None and type(w_arr) is np.ndarray and w_arr.dtype.kind in "biuf":
+            if len(w_arr) != n:
+                raise ValueError(f"weights must have length {n}")
+            weights_obj = _core.Weights(cast(Any, w_arr))
+        else:
+            weight_values = _optional_float_vector(weights, "weights", n)
+            if weight_values is not None and len(weight_values) != n:
+                raise ValueError("y and weights are not the same length")
+            weights_obj = None if weight_values is None else _core.Weights(weight_values)
     influence_value = _influence_option(influence)
     if isinstance(keepstrata, bool):
         keep = 10**9 if keepstrata else 0
@@ -252,7 +306,7 @@ def concordancefit(
     if not _normalize_bool_option(std_err, "std_err"):
         ranks, influence_value = False, 0
     common: dict[str, Any] = {
-        "weights": None if weight_values is None else _core.Weights(weight_values),
+        "weights": weights_obj,
         "strata": strata_codes,
         "cluster": cluster_codes,
         "timewt": timewt_name,
@@ -265,15 +319,25 @@ def concordancefit(
         "keepstrata": keep,
         "std_err": _normalize_bool_option(std_err, "std_err"),
     }
-    matrix = _core.CovariateMatrix(values, n, nvar)
-    if None in y.event:
+    if direct_nested_list:
+        try:
+            matrix = _core.CovariateMatrix(values, n, nvar)
+        except TypeError:
+            rows = _as_matrix_rows(x, "x", allow_empty_columns=False)
+            matrix = _core.CovariateMatrix([value for row in rows for value in row], n, nvar)
+    else:
+        matrix = _core.CovariateMatrix(values, n, nvar)
+    if y._has_na_event:
         raise TypeError("'NoneType' object cannot be interpreted as an integer")
-    events = cast(tuple[int, ...], y.event)
-    if y.start is None:
-        cfit = _core.concordancefit(_core.SurvivalData(list(y.time), events), matrix, **common)
+    events = cast(Any, y._event_array())
+    start_arr = y._start_array()
+    if start_arr is None:
+        cfit = _core.concordancefit(
+            _core.SurvivalData(cast(Any, y._time_array()), events), matrix, **common
+        )
     else:
         cfit = _core.concordancefit_counting(
-            _core.CountingProcessData(list(y.start), list(y.time), events),
+            _core.CountingProcessData(cast(Any, start_arr), cast(Any, y._time_array()), events),
             matrix,
             **common,
         )
@@ -433,7 +497,9 @@ def _concordance_formula(
     result = concordancefit(
         frame.y,
         frame.x,
-        strata=frame.strata_labels(),
+        strata=(
+            None if frame.strata is None else _EncodedStrata(frame.strata, frame.strata_levels)
+        ),
         weights=frame.weights,
         cluster=(
             frame.cluster
@@ -776,7 +842,9 @@ def concordance(
     return _concordance_fits([object, *more], newdata=newdata, cluster=cluster, options=options)
 
 
-def _survconcordance_row(y: Surv, x: list[float], weights: list[float] | None) -> dict[str, float]:
+def _survconcordance_row(
+    y: Surv, x: list[float], weights: list[float] | np.ndarray | None
+) -> dict[str, float]:
     """One row of ``survConcordance.fit``.  Its old kernels count every pair tied on time
     as ``tied.time`` and report the Cox-model standard deviation of ``C - D``; that is
     ``concordancefit(reverse = TRUE)`` without timefix, with ``tied.y + tied.xy`` and
@@ -799,21 +867,22 @@ def _survconcordance_row(y: Surv, x: list[float], weights: list[float] | None) -
 def _survconcordance_strata(
     y: Surv,
     x: list[float],
-    weights: list[float] | None,
-    codes: Sequence[int | None],
+    weights: list[float] | np.ndarray | None,
+    codes: Sequence[int | None] | np.ndarray,
     levels: Sequence[str],
 ) -> dict[str, dict[str, float]]:
     """``survConcordance.fit`` with strata: one row per non-empty level, in level order."""
 
     rows_of: dict[int, list[int]] = {}
-    for row, code in enumerate(codes):
+    seq: Sequence[int | None] = codes.tolist() if isinstance(codes, np.ndarray) else codes
+    for row, code in enumerate(seq):
         if code is not None:
             rows_of.setdefault(code, []).append(row)
     return {
         levels[code]: _survconcordance_row(
             y.subset(rows),
             [x[row] for row in rows],
-            None if weights is None else [weights[row] for row in rows],
+            None if weights is None else [float(weights[row]) for row in rows],
         )
         for code, rows in sorted(rows_of.items())
     }

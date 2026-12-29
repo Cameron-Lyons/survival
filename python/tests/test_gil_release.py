@@ -147,7 +147,9 @@ def test_aft_constructor_releases_the_gil():
 
 @pytest.mark.skipif((os.cpu_count() or 1) < 4, reason="needs four cores to overlap four fits")
 def test_cox_fits_on_four_threads_overlap():
-    time_, status, x = _cox_data(100_000)
+    # Stay below the internal Rayon threshold so each fit is single-threaded
+    # and the timing ratio measures Python thread overlap rather than Rayon contention.
+    time_, status, x = _cox_data(8_000, p=16)
     survival.kernels.coxph_fit(time_, status, x)
 
     started = time.perf_counter()

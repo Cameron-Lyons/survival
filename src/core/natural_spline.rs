@@ -5,6 +5,7 @@ use crate::internal::qr::LinpackQr;
 use crate::internal::validation::validate_finite;
 use ndarray::{Array2, s};
 use pyo3::prelude::*;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[doc = " A natural spline basis matrix with the attributes R attaches to it."]
@@ -163,9 +164,9 @@ pub fn nsk_basis(
     let boundary = match boundary_knots {
         Some(pair) => pair,
         None => {
-            let mut sorted = observed.clone();
-            sorted.sort_by(f64::total_cmp);
-            (quantile_type7(&sorted, 0.05), quantile_type7(&sorted, 0.95))
+            let mut work = observed.clone();
+            let q = select_quantiles_type7(&mut work, &[0.05, 0.95]);
+            (q[0], q[1])
         }
     };
     let mut kx: Vec<f64> = knots.map(<[f64]>::to_vec).unwrap_or_default();
@@ -269,6 +270,303 @@ pub(crate) struct NaturalSplineBasis {
     pub(crate) knots: Vec<f64>,
 }
 
+/// Precomputed cubic natural-spline evaluator (`ord = 4`) with its boundary
+/// constraint projection folded into a compact `m x df_out` matrix, allowing
+/// zero-allocation per-row evaluation in 4*df_out FMAs.
+pub(crate) struct NaturalSplineSetup {
+    aknots: Vec<f64>,
+    low: f64,
+    high: f64,
+    tt_low_proj: Option<[Vec<f64>; 2]>,
+    tt_high_proj: Option<[Vec<f64>; 2]>,
+    /// Row-major `m x df_out` matrix mapping B-spline basis entries `[shift..n_basis]`
+    /// directly to the final `df_out` natural-spline columns (`(Q^T B)[2..]`).
+    proj: Vec<f64>,
+    shift: usize,
+    df_out: usize,
+    pub(crate) knots: Vec<f64>,
+}
+
+impl NaturalSplineSetup {
+    pub(crate) fn from_knots(
+        knots: Vec<f64>,
+        intercept: bool,
+        low: f64,
+        high: f64,
+        has_low: bool,
+        has_high: bool,
+    ) -> SurvivalResult<Self> {
+        let n_interior = knots.len();
+        let mut aknots: Vec<f64> = vec![low, low, low, low, high, high, high, high];
+        aknots.extend(&knots);
+        aknots.sort_by(f64::total_cmp);
+
+        let n_basis = n_interior + 4;
+        let shift = usize::from(!intercept);
+        let m = n_basis - shift;
+        let df_out = m.saturating_sub(2);
+
+        let constraint = spline_design(&aknots, &[low, high], 4, &[2, 2])?;
+        let qr_cols: Vec<Vec<f64>> = constraint
+            .rows()
+            .into_iter()
+            .map(|row| row.as_slice().expect("contiguous")[shift..].to_vec())
+            .collect();
+        let qr = LinpackQr::new(qr_cols, m);
+
+        // Precompute `proj[i * df_out + j] = (Q^T e_i)[2 + j]` once (`m` tiny solves).
+        let mut proj = vec![0.0; m * df_out];
+        let mut unit = vec![0.0; m];
+        for i in 0..m {
+            unit.fill(0.0);
+            unit[i] = 1.0;
+            qr.qty(&mut unit);
+            proj[i * df_out..(i + 1) * df_out].copy_from_slice(&unit[2..m]);
+        }
+
+        let project_boundary = |pivot: f64| -> SurvivalResult<[Vec<f64>; 2]> {
+            let tt = spline_design(&aknots, &[pivot, pivot], 4, &[0, 1])?;
+            let mut r0 = tt.row(0).as_slice().expect("contiguous")[shift..].to_vec();
+            let mut r1 = tt.row(1).as_slice().expect("contiguous")[shift..].to_vec();
+            qr.qty(&mut r0);
+            qr.qty(&mut r1);
+            Ok([r0[2..m].to_vec(), r1[2..m].to_vec()])
+        };
+        let tt_low_proj = if has_low {
+            Some(project_boundary(low)?)
+        } else {
+            None
+        };
+        let tt_high_proj = if has_high {
+            Some(project_boundary(high)?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            aknots,
+            low,
+            high,
+            tt_low_proj,
+            tt_high_proj,
+            proj,
+            shift,
+            df_out,
+            knots,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn df_out(&self) -> usize {
+        self.df_out
+    }
+
+    #[inline]
+    pub(crate) fn eval_row(&self, value: f64, out: &mut [f64]) {
+        let df_out = self.df_out;
+        debug_assert_eq!(out.len(), df_out);
+        if let Some([r0, r1]) = &self.tt_low_proj
+            && value < self.low
+        {
+            let delta = value - self.low;
+            for col in 0..df_out {
+                out[col] = r0[col] + delta * r1[col];
+            }
+            return;
+        }
+        if let Some([r0, r1]) = &self.tt_high_proj
+            && value > self.high
+        {
+            let delta = value - self.high;
+            for col in 0..df_out {
+                out[col] = r0[col] + delta * r1[col];
+            }
+            return;
+        }
+        let aknots = &self.aknots;
+        let last_legit = aknots.len() - 4;
+        let mut curs = aknots.partition_point(|&knot| knot <= value);
+        if curs > last_legit && value == aknots[last_legit] {
+            curs = last_legit;
+        }
+        let mut rdel = [0.0; 3];
+        let mut ldel = [0.0; 3];
+        for i in 0..3 {
+            rdel[i] = aknots[curs + i] - value;
+            ldel[i] = value - aknots[curs - (i + 1)];
+        }
+        let mut b = [1.0, 0.0, 0.0, 0.0];
+        for j in 1..=3 {
+            let mut saved = 0.0;
+            for r in 0..j {
+                let den = rdel[r] + ldel[j - 1 - r];
+                if den != 0.0 {
+                    let term = b[r] / den;
+                    b[r] = saved + rdel[r] * term;
+                    saved = ldel[j - 1 - r] * term;
+                } else {
+                    if r != 0 || rdel[r] != 0.0 {
+                        b[r] = saved;
+                    }
+                    saved = 0.0;
+                }
+            }
+            b[j] = saved;
+        }
+        let offset = curs - 4;
+        let shift = self.shift;
+        out.fill(0.0);
+        for (k, &bk) in b.iter().enumerate() {
+            let col = offset + k;
+            if col >= shift {
+                let prow = &self.proj[(col - shift) * df_out..(col - shift + 1) * df_out];
+                for (dst, &p) in out.iter_mut().zip(prow) {
+                    *dst += bk * p;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn evaluate_matrix(&self, x: &[f64]) -> Array2<f64> {
+        let n = x.len();
+        let df_out = self.df_out;
+        if df_out == 0 || n == 0 {
+            return Array2::zeros((n, df_out));
+        }
+        let mut values = Array2::zeros((n, df_out));
+        let out_slice = values.as_slice_mut().expect("new array is contiguous");
+        let eval_chunk = |x_chunk: &[f64], out_chunk: &mut [f64]| {
+            for (&value, out_row) in x_chunk.iter().zip(out_chunk.chunks_exact_mut(df_out)) {
+                self.eval_row(value, out_row);
+            }
+        };
+        if n >= 2048 {
+            const CHUNK_ROWS: usize = 2048;
+            out_slice
+                .par_chunks_mut(CHUNK_ROWS * df_out)
+                .zip(x.par_chunks(CHUNK_ROWS))
+                .for_each(|(out_chunk, x_chunk)| eval_chunk(x_chunk, out_chunk));
+        } else {
+            eval_chunk(x, out_slice);
+        }
+        values
+    }
+}
+
+/// Builds a `NaturalSplineSetup` for `grid.chain(x)` where all values lie in `[low, high]`,
+/// computing interior knots via `O(log n)` two-sorted-slice selection when `x` is already sorted
+/// (avoiding allocating and partitioning a full copy of `x`).
+pub(crate) fn prepare_ns_for_grid_and_data(
+    grid: &[f64],
+    x: &[f64],
+    df: usize,
+    low: f64,
+    high: f64,
+) -> SurvivalResult<NaturalSplineSetup> {
+    let n_interior = df.saturating_sub(2);
+    let mut knots = if n_interior == 0 {
+        Vec::new()
+    } else {
+        let probs: Vec<f64> = (1..=n_interior)
+            .map(|i| i as f64 / (n_interior + 1) as f64)
+            .collect();
+        if x.windows(2).all(|w| w[0].total_cmp(&w[1]).is_le()) {
+            quantiles_type7_two_sorted(grid, x, &probs)
+        } else {
+            let mut all = Vec::with_capacity(grid.len() + x.len());
+            all.extend_from_slice(grid);
+            all.extend_from_slice(x);
+            select_quantiles_type7(&mut all, &probs)
+        }
+    };
+    shove_boundary_knots(&mut knots, low, high)?;
+    NaturalSplineSetup::from_knots(knots, true, low, high, false, false)
+}
+
+/// Exact `k`-th order statistic (`0 <= k < a.len() + b.len()`) of two slices sorted
+/// under `f64::total_cmp`, in `O(log(min(a.len(), b.len())))`.
+fn kth_of_two_sorted(a: &[f64], b: &[f64], k: usize) -> f64 {
+    let (a, b) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let m = a.len();
+    let n = b.len();
+    let mut lo = k.saturating_sub(n);
+    let mut hi = k.min(m);
+    while lo <= hi {
+        let i = lo + (hi - lo) / 2;
+        let j = k - i;
+        let a_left = if i > 0 { Some(a[i - 1]) } else { None };
+        let b_right = if j < n { Some(b[j]) } else { None };
+        let b_left = if j > 0 { Some(b[j - 1]) } else { None };
+        let a_right = if i < m { Some(a[i]) } else { None };
+        if let (Some(al), Some(br)) = (a_left, b_right)
+            && al.total_cmp(&br).is_gt()
+        {
+            hi = i - 1;
+        } else if let (Some(bl), Some(ar)) = (b_left, a_right)
+            && bl.total_cmp(&ar).is_gt()
+        {
+            lo = i + 1;
+        } else {
+            return match (a_right, b_right) {
+                (Some(ar), Some(br)) => {
+                    if ar.total_cmp(&br).is_le() {
+                        ar
+                    } else {
+                        br
+                    }
+                }
+                (Some(ar), None) => ar,
+                (None, Some(br)) => br,
+                (None, None) => unreachable!("k < a.len() + b.len()"),
+            };
+        }
+    }
+    unreachable!("binary search on valid k always terminates")
+}
+
+#[inline]
+fn type7_indices(n: usize, probability: f64) -> (usize, usize, f64) {
+    let fuzz = 4.0 * f64::EPSILON;
+    let nppm = 1.0 + probability * (n as f64 - 1.0);
+    let j = (nppm + fuzz).floor();
+    let mut h = nppm - j;
+    if h.abs() < fuzz {
+        h = 0.0;
+    }
+    (
+        (j as usize).clamp(1, n) - 1,
+        ((j + 1.0) as usize).clamp(1, n) - 1,
+        h,
+    )
+}
+
+#[inline]
+fn interpolate_type7(lower: f64, upper: f64, h: f64) -> f64 {
+    if h == 1.0 {
+        upper
+    } else if h > 0.0 && h < 1.0 && lower != upper {
+        (1.0 - h) * lower + h * upper
+    } else {
+        lower
+    }
+}
+
+fn quantiles_type7_two_sorted(a: &[f64], b: &[f64], probs: &[f64]) -> Vec<f64> {
+    let n = a.len() + b.len();
+    probs
+        .iter()
+        .map(|&p| {
+            let (lo_idx, hi_idx, h) = type7_indices(n, p);
+            let lower = kth_of_two_sorted(a, b, lo_idx);
+            if h > 0.0 {
+                interpolate_type7(lower, kth_of_two_sorted(a, b, hi_idx), h)
+            } else {
+                lower
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn ns(
     x: &[f64],
     df: Option<usize>,
@@ -281,86 +579,97 @@ pub(crate) fn ns(
     } else {
         (boundary_knots.1, boundary_knots.0)
     };
-    let outside: Vec<bool> = x.iter().map(|&v| v < low || v > high).collect();
     let computed_from_df = knots.is_none() && df.is_some();
     let mut knots: Vec<f64> = match (knots, df) {
         (Some(knots), _) => knots.to_vec(),
         (None, Some(df)) => {
             let n_interior = df.saturating_sub(1 + usize::from(intercept));
-            let mut inside: Vec<f64> = x
-                .iter()
-                .zip(&outside)
-                .filter(|(_, out)| !**out)
-                .map(|(&v, _)| v)
-                .collect();
-            inside.sort_by(f64::total_cmp);
-            if inside.is_empty() && n_interior > 0 {
-                return Err(SurvivalError::invalid_input(
-                    "no x values inside the boundary knots to place interior knots",
-                ));
+            if n_interior == 0 {
+                Vec::new()
+            } else {
+                let mut inside: Vec<f64> = x
+                    .iter()
+                    .copied()
+                    .filter(|&v| !(v < low || v > high))
+                    .collect();
+                if inside.is_empty() {
+                    return Err(SurvivalError::invalid_input(
+                        "no x values inside the boundary knots to place interior knots",
+                    ));
+                }
+                let probs: Vec<f64> = (1..=n_interior)
+                    .map(|i| i as f64 / (n_interior + 1) as f64)
+                    .collect();
+                select_quantiles_type7(&mut inside, &probs)
             }
-            (1..=n_interior)
-                .map(|i| quantile_type7(&inside, i as f64 / (n_interior + 1) as f64))
-                .collect()
         }
         (None, None) => Vec::new(),
     };
     if computed_from_df {
         shove_boundary_knots(&mut knots, low, high)?;
     }
-    let n_interior = knots.len();
-    let mut aknots: Vec<f64> = vec![low, low, low, low, high, high, high, high];
-    aknots.extend(&knots);
-    aknots.sort_by(f64::total_cmp);
 
-    let n = x.len();
-    let n_basis = n_interior + 4;
-    let mut basis = Array2::zeros((n, n_basis));
-    let inside: Vec<usize> = (0..n).filter(|&i| !outside[i]).collect();
-    if inside.len() < n {
-        for (pivot, rows) in [
-            (low, (0..n).filter(|&i| x[i] < low).collect::<Vec<_>>()),
-            (high, (0..n).filter(|&i| x[i] > high).collect::<Vec<_>>()),
-        ] {
-            if rows.is_empty() {
-                continue;
-            }
-            let tt = spline_design(&aknots, &[pivot, pivot], 4, &[0, 1])?;
-            for &row in &rows {
-                let delta = x[row] - pivot;
-                for col in 0..n_basis {
-                    basis[[row, col]] = tt[[0, col]] + delta * tt[[1, col]];
-                }
-            }
+    let mut has_low = false;
+    let mut has_high = false;
+    for &v in x {
+        if v < low {
+            has_low = true;
+        } else if v > high {
+            has_high = true;
         }
     }
-    if !inside.is_empty() {
-        let inside_x: Vec<f64> = inside.iter().map(|&i| x[i]).collect();
-        let values = spline_design(&aknots, &inside_x, 4, &[0])?;
-        for (k, &row) in inside.iter().enumerate() {
-            basis.row_mut(row).assign(&values.row(k));
+    let setup = NaturalSplineSetup::from_knots(knots, intercept, low, high, has_low, has_high)?;
+    let values = setup.evaluate_matrix(x);
+    Ok(NaturalSplineBasis {
+        values,
+        knots: setup.knots,
+    })
+}
+
+fn select_quantiles_type7(values: &mut [f64], probs: &[f64]) -> Vec<f64> {
+    let n = values.len();
+    debug_assert!(n > 0);
+    if probs.is_empty() {
+        return Vec::new();
+    }
+    if values.windows(2).all(|w| w[0].total_cmp(&w[1]).is_le()) {
+        return probs.iter().map(|&p| quantile_type7(values, p)).collect();
+    }
+    if probs.len().saturating_mul(8) >= n {
+        values.sort_unstable_by(f64::total_cmp);
+        return probs.iter().map(|&p| quantile_type7(values, p)).collect();
+    }
+    let mut start = 0usize;
+    let select_at = |values: &mut [f64], start: &mut usize, idx: usize| -> f64 {
+        if idx < *start {
+            values[idx]
+        } else {
+            let (_, pivot, _) =
+                values[*start..].select_nth_unstable_by(idx - *start, f64::total_cmp);
+            *start = idx + 1;
+            *pivot
         }
-    }
-    let mut constraint = spline_design(&aknots, &[low, high], 4, &[2, 2])?;
-    if !intercept {
-        constraint = constraint.slice(s![.., 1..]).to_owned();
-        basis = basis.slice(s![.., 1..]).to_owned();
-    }
-    let qr = LinpackQr::new(
-        constraint
-            .rows()
-            .into_iter()
-            .map(|row| row.to_vec())
-            .collect(),
-        constraint.ncols(),
-    );
-    for mut row in basis.rows_mut() {
-        let mut values = row.to_vec();
-        qr.qty(&mut values);
-        row.assign(&ndarray::ArrayView1::from(&values));
-    }
-    let values = basis.slice(s![.., 2..]).to_owned();
-    Ok(NaturalSplineBasis { values, knots })
+    };
+    probs
+        .iter()
+        .map(|&p| {
+            let (lo_idx, hi_idx, h) = type7_indices(n, p);
+            let lower = select_at(values, &mut start, lo_idx);
+            if h == 0.0 {
+                lower
+            } else if h < 1.0 && hi_idx == lo_idx + 1 && hi_idx >= start {
+                let upper = values[start..]
+                    .iter()
+                    .copied()
+                    .min_by(f64::total_cmp)
+                    .unwrap_or(lower);
+                interpolate_type7(lower, upper, h)
+            } else {
+                let upper = select_at(values, &mut start, hi_idx);
+                interpolate_type7(lower, upper, h)
+            }
+        })
+        .collect()
 }
 
 fn shove_boundary_knots(knots: &mut [f64], low: f64, high: f64) -> SurvivalResult<()> {
@@ -398,24 +707,8 @@ fn shove_boundary_knots(knots: &mut [f64], low: f64, high: f64) -> SurvivalResul
 }
 
 pub(crate) fn quantile_type7(sorted: &[f64], probability: f64) -> f64 {
-    let n = sorted.len();
-    let fuzz = 4.0 * f64::EPSILON;
-    let nppm = 1.0 + probability * (n as f64 - 1.0);
-    let j = (nppm + fuzz).floor();
-    let mut h = nppm - j;
-    if h.abs() < fuzz {
-        h = 0.0;
-    }
-    let at = |index: f64| sorted[(index as usize).clamp(1, n) - 1];
-    let lower = at(j);
-    let upper = at(j + 1.0);
-    if h == 1.0 {
-        upper
-    } else if h > 0.0 && h < 1.0 && lower != upper {
-        (1.0 - h) * lower + h * upper
-    } else {
-        lower
-    }
+    let (lo_idx, hi_idx, h) = type7_indices(sorted.len(), probability);
+    interpolate_type7(sorted[lo_idx], sorted[hi_idx], h)
 }
 
 #[cfg(test)]

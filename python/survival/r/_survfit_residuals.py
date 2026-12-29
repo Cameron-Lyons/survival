@@ -288,7 +288,12 @@ def residuals_survfit(
     collapse = _collapse_rows(frame, collapse)
     if collapse and not weighted:
         raise ValueError("invalid combination of options: collapse=TRUE and weighted=FALSE")
-    if collapse and frame.id is not None and frame.strata_codes is not None:
+    if (
+        collapse
+        and frame.id is not None
+        and frame.strata_codes is not None
+        and frame.x_codes is not None
+    ):
         seen: dict[Any, int] = {}
         for value, code in zip(frame.id, frame.x_codes, strict=True):
             if seen.setdefault(value, code) != code:

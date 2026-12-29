@@ -1,4 +1,5 @@
 use pyo3::prelude::*;
+use rayon::prelude::*;
 
 use crate::constants::exp_ci_bounds_95;
 
@@ -25,29 +26,41 @@ pub struct MSMResult {
 
 fn fit_propensity_model(treatment: &[i32], x: &[f64], n: usize, p: usize) -> Vec<f64> {
     let mut beta = vec![0.0; p];
+    let mut gradient = vec![0.0; p];
+    let mut hessian_diag = vec![0.0; p];
 
     for _ in 0..100 {
-        let mut gradient = vec![0.0; p];
-        let mut hessian_diag = vec![0.0; p];
+        gradient.fill(0.0);
+        hessian_diag.fill(0.0);
 
         for i in 0..n {
+            let row = &x[i * p..(i + 1) * p];
             let mut eta = 0.0;
             for j in 0..p {
-                eta += x[i * p + j] * beta[j];
+                eta += row[j] * beta[j];
             }
             let prob = 1.0 / (1.0 + (-eta.clamp(-700.0, 700.0)).exp());
             let residual = treatment[i] as f64 - prob;
+            let w_p = prob * (1.0 - prob);
 
             for j in 0..p {
-                gradient[j] += x[i * p + j] * residual;
-                hessian_diag[j] += x[i * p + j] * x[i * p + j] * prob * (1.0 - prob);
+                let xij = row[j];
+                gradient[j] += xij * residual;
+                hessian_diag[j] += xij * xij * w_p;
             }
         }
 
+        let mut max_change = 0.0_f64;
         for j in 0..p {
             if hessian_diag[j].abs() > crate::constants::DIVISION_FLOOR {
-                beta[j] += gradient[j] / hessian_diag[j];
+                let step = gradient[j] / hessian_diag[j];
+                beta[j] += step;
+                max_change = max_change.max(step.abs());
             }
+        }
+
+        if max_change < 1e-10 {
+            break;
         }
     }
 
@@ -57,9 +70,10 @@ fn fit_propensity_model(treatment: &[i32], x: &[f64], n: usize, p: usize) -> Vec
 fn compute_propensity_scores(x: &[f64], beta: &[f64], n: usize, p: usize) -> Vec<f64> {
     (0..n)
         .map(|i| {
+            let row = &x[i * p..(i + 1) * p];
             let mut eta = 0.0;
             for j in 0..p {
-                eta += x[i * p + j] * beta[j];
+                eta += row[j] * beta[j];
             }
             1.0 / (1.0 + (-eta.clamp(-700.0, 700.0)).exp())
         })
@@ -73,34 +87,28 @@ fn compute_iptw_weights(
     trim: f64,
 ) -> Vec<f64> {
     let n = treatment.len();
+    let prop_treated = if stabilized {
+        treatment.iter().map(|&t| t as f64).sum::<f64>() / n as f64
+    } else {
+        0.0
+    };
 
-    let trimmed_ps: Vec<f64> = propensity
-        .iter()
-        .map(|&p| p.clamp(trim, 1.0 - trim))
-        .collect();
-
-    let mut weights: Vec<f64> = (0..n)
+    (0..n)
         .map(|i| {
+            let ps = propensity[i].clamp(trim, 1.0 - trim);
             if treatment[i] == 1 {
-                1.0 / trimmed_ps[i]
+                let w = 1.0 / ps;
+                if stabilized { w * prop_treated } else { w }
             } else {
-                1.0 / (1.0 - trimmed_ps[i])
+                let w = 1.0 / (1.0 - ps);
+                if stabilized {
+                    w * (1.0 - prop_treated)
+                } else {
+                    w
+                }
             }
         })
-        .collect();
-
-    if stabilized {
-        let prop_treated = treatment.iter().map(|&t| t as f64).sum::<f64>() / n as f64;
-        for i in 0..n {
-            if treatment[i] == 1 {
-                weights[i] *= prop_treated;
-            } else {
-                weights[i] *= 1.0 - prop_treated;
-            }
-        }
-    }
-
-    weights
+        .collect()
 }
 
 fn weighted_cox_fit(
@@ -111,51 +119,72 @@ fn weighted_cox_fit(
     n: usize,
     p: usize,
 ) -> (Vec<f64>, Vec<f64>, f64) {
+    let mut indices: Vec<usize> = (0..n).collect();
+    indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
+
+    let mut last_event = 0usize;
+    let mut any_event = false;
+    for (pos, &idx) in indices.iter().enumerate() {
+        if status[idx] == 1 {
+            last_event = pos;
+            any_event = true;
+        }
+    }
+    let n_active = if any_event { last_event + 1 } else { 0 };
+
+    let mut x_sorted = Vec::with_capacity(n_active * p);
+    let mut status_sorted = Vec::with_capacity(n_active);
+    let mut weights_sorted = Vec::with_capacity(n_active);
+    for &idx in &indices[..n_active] {
+        x_sorted.extend_from_slice(&x[idx * p..(idx + 1) * p]);
+        status_sorted.push(status[idx]);
+        weights_sorted.push(weights[idx]);
+    }
+
     let mut beta = vec![0.0; p];
     let mut loglik = f64::NEG_INFINITY;
+    let mut gradient = vec![0.0; p];
+    let mut hessian_diag = vec![0.0; p];
+    let mut weighted_x = vec![0.0; p];
+    let mut weighted_x_sq = vec![0.0; p];
 
     for _ in 0..100 {
-        let mut gradient = vec![0.0; p];
-        let mut hessian_diag = vec![0.0; p];
-
-        let mut indices: Vec<usize> = (0..n).collect();
-        indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
-
-        let eta: Vec<f64> = (0..n)
-            .map(|i| {
-                let mut e = 0.0;
-                for j in 0..p {
-                    e += x[i * p + j] * beta[j];
-                }
-                e.clamp(-700.0, 700.0)
-            })
-            .collect();
-
-        let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
+        gradient.fill(0.0);
+        hessian_diag.fill(0.0);
+        weighted_x.fill(0.0);
+        weighted_x_sq.fill(0.0);
 
         let mut risk_sum = 0.0;
-        let mut weighted_x = vec![0.0; p];
-        let mut weighted_x_sq = vec![0.0; p];
         let mut ll = 0.0;
 
-        for &i in &indices {
-            let w = weights[i] * exp_eta[i];
+        for pos in 0..n_active {
+            let row = &x_sorted[pos * p..(pos + 1) * p];
+            let mut e = 0.0;
+            for j in 0..p {
+                e += row[j] * beta[j];
+            }
+            let eta_i = e.clamp(-700.0, 700.0);
+            let w_i = weights_sorted[pos];
+            let w = w_i * eta_i.exp();
             risk_sum += w;
 
             for j in 0..p {
-                weighted_x[j] += w * x[i * p + j];
-                weighted_x_sq[j] += w * x[i * p + j] * x[i * p + j];
+                let xj = row[j];
+                let wx = w * xj;
+                weighted_x[j] += wx;
+                weighted_x_sq[j] += wx * xj;
             }
 
-            if status[i] == 1 && risk_sum > 0.0 {
-                ll += weights[i] * (eta[i] - risk_sum.ln());
+            if status_sorted[pos] == 1 && risk_sum > 0.0 {
+                ll += w_i * (eta_i - risk_sum.ln());
+                let inv_risk = 1.0 / risk_sum;
 
                 for j in 0..p {
-                    let x_bar = weighted_x[j] / risk_sum;
-                    let x_sq_bar = weighted_x_sq[j] / risk_sum;
+                    let x_bar = weighted_x[j] * inv_risk;
+                    let x_sq_bar = weighted_x_sq[j] * inv_risk;
 
-                    gradient[j] += weights[i] * (x[i * p + j] - x_bar);
-                    hessian_diag[j] += weights[i] * (x_sq_bar - x_bar * x_bar);
+                    gradient[j] += w_i * (row[j] - x_bar);
+                    hessian_diag[j] += w_i * (x_sq_bar - x_bar * x_bar);
                 }
             }
         }
@@ -176,54 +205,49 @@ fn weighted_cox_fit(
         }
     }
 
-    let std_errors: Vec<f64> = {
-        let mut se = vec![0.0; p];
-        let eta: Vec<f64> = (0..n)
-            .map(|i| {
-                let mut e = 0.0;
-                for j in 0..p {
-                    e += x[i * p + j] * beta[j];
-                }
-                e.clamp(-700.0, 700.0)
-            })
-            .collect();
-        let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
+    // Compute final Fisher information using already-sorted contiguous buffers.
+    weighted_x.fill(0.0);
+    weighted_x_sq.fill(0.0);
+    let mut info = vec![0.0; p];
+    let mut risk_sum = 0.0;
 
-        let mut indices: Vec<usize> = (0..n).collect();
-        indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
-
-        let mut risk_sum = 0.0;
-        let mut weighted_x = vec![0.0; p];
-        let mut weighted_x_sq = vec![0.0; p];
-        let mut info = vec![0.0; p];
-
-        for &i in &indices {
-            let w = weights[i] * exp_eta[i];
-            risk_sum += w;
-
-            for j in 0..p {
-                weighted_x[j] += w * x[i * p + j];
-                weighted_x_sq[j] += w * x[i * p + j] * x[i * p + j];
-            }
-
-            if status[i] == 1 && risk_sum > 0.0 {
-                for j in 0..p {
-                    let x_bar = weighted_x[j] / risk_sum;
-                    let x_sq_bar = weighted_x_sq[j] / risk_sum;
-                    info[j] += weights[i] * (x_sq_bar - x_bar * x_bar);
-                }
-            }
+    for pos in 0..n_active {
+        let row = &x_sorted[pos * p..(pos + 1) * p];
+        let mut e = 0.0;
+        for j in 0..p {
+            e += row[j] * beta[j];
         }
+        let w_i = weights_sorted[pos];
+        let w = w_i * e.clamp(-700.0, 700.0).exp();
+        risk_sum += w;
 
         for j in 0..p {
-            se[j] = if info[j] > crate::constants::DIVISION_FLOOR {
-                (1.0 / info[j]).sqrt()
+            let xj = row[j];
+            let wx = w * xj;
+            weighted_x[j] += wx;
+            weighted_x_sq[j] += wx * xj;
+        }
+
+        if status_sorted[pos] == 1 && risk_sum > 0.0 {
+            let inv_risk = 1.0 / risk_sum;
+            for j in 0..p {
+                let x_bar = weighted_x[j] * inv_risk;
+                let x_sq_bar = weighted_x_sq[j] * inv_risk;
+                info[j] += w_i * (x_sq_bar - x_bar * x_bar);
+            }
+        }
+    }
+
+    let std_errors: Vec<f64> = info
+        .iter()
+        .map(|&inf| {
+            if inf > crate::constants::DIVISION_FLOOR {
+                (1.0 / inf).sqrt()
             } else {
                 f64::INFINITY
-            };
-        }
-        se
-    };
+            }
+        })
+        .collect();
 
     (beta, std_errors, loglik)
 }
@@ -248,42 +272,44 @@ pub fn marginal_structural_model(
         ));
     }
 
-    let trim_val = trim.unwrap_or(0.01);
+    Ok(crate::causal::detach_gil(move || {
+        let trim_val = trim.unwrap_or(0.01);
 
-    let ps_beta = fit_propensity_model(&treatment, &x_propensity, n_obs, n_propensity_vars);
-    let propensity = compute_propensity_scores(&x_propensity, &ps_beta, n_obs, n_propensity_vars);
+        let ps_beta = fit_propensity_model(&treatment, &x_propensity, n_obs, n_propensity_vars);
+        let propensity =
+            compute_propensity_scores(&x_propensity, &ps_beta, n_obs, n_propensity_vars);
 
-    let weights = compute_iptw_weights(&treatment, &propensity, stabilized, trim_val);
+        let weights = compute_iptw_weights(&treatment, &propensity, stabilized, trim_val);
 
-    let effective_n =
-        weights.iter().sum::<f64>().powi(2) / weights.iter().map(|&w| w.powi(2)).sum::<f64>();
+        let sum_w: f64 = weights.iter().sum();
+        let sum_w2: f64 = weights.iter().map(|&w| w * w).sum();
+        let effective_n = (sum_w * sum_w) / sum_w2;
 
-    let p = n_outcome_vars + 1;
-    let x_full: Vec<f64> = (0..n_obs)
-        .flat_map(|i| {
-            let mut row = vec![treatment[i] as f64];
-            row.extend((0..n_outcome_vars).map(|j| x_outcome[i * n_outcome_vars + j]));
-            row
-        })
-        .collect();
+        let p = n_outcome_vars + 1;
+        let mut x_full = Vec::with_capacity(n_obs * p);
+        for i in 0..n_obs {
+            x_full.push(treatment[i] as f64);
+            x_full.extend_from_slice(&x_outcome[i * n_outcome_vars..(i + 1) * n_outcome_vars]);
+        }
 
-    let (coefficients, std_errors, log_likelihood) =
-        weighted_cox_fit(&time, &status, &x_full, &weights, n_obs, p);
+        let (coefficients, std_errors, log_likelihood) =
+            weighted_cox_fit(&time, &status, &x_full, &weights, n_obs, p);
 
-    let hazard_ratios: Vec<f64> = coefficients.iter().map(|&b| b.exp()).collect();
+        let hazard_ratios: Vec<f64> = coefficients.iter().map(|&b| b.exp()).collect();
 
-    let (hr_ci_lower, hr_ci_upper) = exp_ci_bounds_95(&coefficients, &std_errors);
+        let (hr_ci_lower, hr_ci_upper) = exp_ci_bounds_95(&coefficients, &std_errors);
 
-    Ok(MSMResult {
-        coefficients,
-        std_errors,
-        hazard_ratios,
-        hr_ci_lower,
-        hr_ci_upper,
-        weights,
-        effective_n,
-        log_likelihood,
-    })
+        MSMResult {
+            coefficients,
+            std_errors,
+            hazard_ratios,
+            hr_ci_lower,
+            hr_ci_upper,
+            weights,
+            effective_n,
+            log_likelihood,
+        }
+    }))
 }
 
 #[pyfunction]
@@ -308,47 +334,83 @@ pub fn compute_longitudinal_iptw(
         ));
     }
 
-    let trim_val = trim.unwrap_or(0.01);
+    Ok(crate::causal::detach_gil(move || {
+        let trim_val = trim.unwrap_or(0.01);
 
-    let mut cumulative_weights = vec![1.0; n_obs];
-
-    for t in 0..n_times {
-        let treatment_t: Vec<i32> = (0..n_obs)
-            .map(|i| treatment_history[i * n_times + t])
-            .collect();
-
-        let x_t: Vec<f64> = {
-            let mut result = Vec::with_capacity(n_obs * n_vars);
-            for i in 0..n_obs {
-                for j in 0..n_vars {
-                    result.push(x_time_varying[i * n_times * n_vars + t * n_vars + j]);
+        let step_time =
+            |acc_w: &mut [f64], treatment_t: &mut Vec<i32>, x_t: &mut Vec<f64>, t: usize| {
+                treatment_t.clear();
+                x_t.clear();
+                for i in 0..n_obs {
+                    treatment_t.push(treatment_history[i * n_times + t]);
+                    let base = i * n_times * n_vars + t * n_vars;
+                    x_t.extend_from_slice(&x_time_varying[base..base + n_vars]);
                 }
+
+                let ps_beta = fit_propensity_model(treatment_t, x_t, n_obs, n_vars);
+                for i in 0..n_obs {
+                    let row = &x_t[i * n_vars..(i + 1) * n_vars];
+                    let mut eta = 0.0;
+                    for j in 0..n_vars {
+                        eta += row[j] * ps_beta[j];
+                    }
+                    let ps = (1.0 / (1.0 + (-eta.clamp(-700.0, 700.0)).exp()))
+                        .clamp(trim_val, 1.0 - trim_val);
+                    let weight = if treatment_t[i] == 1 {
+                        1.0 / ps
+                    } else {
+                        1.0 / (1.0 - ps)
+                    };
+                    acc_w[i] *= weight;
+                }
+            };
+
+        let mut cumulative_weights = if n_times >= 4 && n_obs * n_times * n_vars.max(1) >= 2048 {
+            (0..n_times)
+                .into_par_iter()
+                .fold(
+                    || {
+                        (
+                            vec![1.0; n_obs],
+                            Vec::with_capacity(n_obs),
+                            Vec::with_capacity(n_obs * n_vars),
+                        )
+                    },
+                    |(mut acc_w, mut treatment_t, mut x_t), t| {
+                        step_time(&mut acc_w, &mut treatment_t, &mut x_t, t);
+                        (acc_w, treatment_t, x_t)
+                    },
+                )
+                .map(|(acc_w, _, _)| acc_w)
+                .reduce(
+                    || vec![1.0; n_obs],
+                    |mut a, b| {
+                        for i in 0..n_obs {
+                            a[i] *= b[i];
+                        }
+                        a
+                    },
+                )
+        } else {
+            let mut acc_w = vec![1.0; n_obs];
+            let mut treatment_t = Vec::with_capacity(n_obs);
+            let mut x_t = Vec::with_capacity(n_obs * n_vars);
+            for t in 0..n_times {
+                step_time(&mut acc_w, &mut treatment_t, &mut x_t, t);
             }
-            result
+            acc_w
         };
 
-        let ps_beta = fit_propensity_model(&treatment_t, &x_t, n_obs, n_vars);
-        let propensity = compute_propensity_scores(&x_t, &ps_beta, n_obs, n_vars);
-
-        for i in 0..n_obs {
-            let ps = propensity[i].clamp(trim_val, 1.0 - trim_val);
-            let weight = if treatment_t[i] == 1 {
-                1.0 / ps
-            } else {
-                1.0 / (1.0 - ps)
-            };
-            cumulative_weights[i] *= weight;
+        if stabilized && n_obs > 0 {
+            let mean_weight = cumulative_weights.iter().sum::<f64>() / n_obs as f64;
+            let inv_mean = 1.0 / mean_weight;
+            for w in &mut cumulative_weights {
+                *w *= inv_mean;
+            }
         }
-    }
 
-    if stabilized {
-        let mean_weight = cumulative_weights.iter().sum::<f64>() / n_obs as f64;
-        for w in &mut cumulative_weights {
-            *w /= mean_weight;
-        }
-    }
-
-    Ok(cumulative_weights)
+        cumulative_weights
+    }))
 }
 
 #[cfg(test)]

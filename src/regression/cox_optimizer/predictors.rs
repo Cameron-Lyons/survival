@@ -19,6 +19,48 @@ pub(crate) fn bounds_need_anchor(bounds: &[f64], beta: &[f64]) -> bool {
 }
 
 pub(crate) fn covariate_anchor_needed(x: ArrayView2<'_, f64>, beta: &[f64]) -> bool {
+    let nvar = x.ncols().min(beta.len());
+    if nvar == 0 || x.nrows() == 0 {
+        return false;
+    }
+    let mut max_beta = 0.0_f64;
+    let mut non_finite_beta = false;
+    for &b in &beta[..nvar] {
+        let ab = b.abs();
+        if !ab.is_finite() {
+            non_finite_beta = true;
+        } else {
+            max_beta = max_beta.max(ab);
+        }
+    }
+    if !non_finite_beta && max_beta == 0.0 {
+        return false;
+    }
+    if let Some(flat) = x.as_slice()
+        && x.ncols() == nvar
+        && !non_finite_beta
+    {
+        // Fast 1D vectorizable screen: if every entry satisfies |v| <= limit,
+        // then |v * beta[j]| <= PREDICTOR_PRECISION_LIMIT - 1 < limit for all j.
+        let safe_bound = (PREDICTOR_PRECISION_LIMIT - 1.0) / max_beta;
+        if safe_bound.is_finite() {
+            let all_safe = if flat.len() >= 131_072 {
+                use rayon::prelude::*;
+                flat.par_chunks(16_384)
+                    .all(|chunk| chunk.iter().all(|&v| v.abs() <= safe_bound))
+            } else {
+                flat.iter().all(|&v| v.abs() <= safe_bound)
+            };
+            if all_safe {
+                return false;
+            }
+        }
+        return flat.chunks_exact(nvar).any(|row| {
+            row.iter()
+                .zip(beta)
+                .any(|(&v, &b)| predictor_bound_needs_anchor((v * b).abs()))
+        });
+    }
     x.rows().into_iter().any(|row| {
         row.iter()
             .zip(beta)

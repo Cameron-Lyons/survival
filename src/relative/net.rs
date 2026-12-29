@@ -4,6 +4,7 @@ use crate::constants::clamped_normal_ci_bounds_95;
 use crate::internal::validation::{
     validate_binary_i32, validate_finite, validate_non_negative, value_error,
 };
+use crate::relative::detach_if_python;
 
 fn validate_expected_survival(values: &[f64]) -> PyResult<()> {
     for (idx, &value) in values.iter().enumerate() {
@@ -150,40 +151,55 @@ pub fn net_survival(
     let weights_ref = weights.as_deref();
     validate_net_survival_inputs(&time, &status, &expected_survival, weights_ref)?;
 
-    let mut unique_times: Vec<f64> = time.clone();
-    unique_times.sort_by(f64::total_cmp);
-    unique_times.dedup();
+    detach_if_python(move || {
+        let weights_ref = weights.as_deref();
+        let n = time.len();
+        let mut indices: Vec<usize> = (0..n).collect();
+        indices.sort_unstable_by(|&a, &b| time[a].total_cmp(&time[b]));
 
-    match method {
-        NetSurvivalMethod::Pohar_Perme => pohar_perme_estimator(
-            &time,
-            &status,
-            &expected_survival,
-            weights_ref,
-            &unique_times,
-        ),
-        NetSurvivalMethod::EdererII => ederer_ii_estimator(
-            &time,
-            &status,
-            &expected_survival,
-            weights_ref,
-            &unique_times,
-        ),
-        NetSurvivalMethod::EdererI => ederer_i_estimator(
-            &time,
-            &status,
-            &expected_survival,
-            weights_ref,
-            &unique_times,
-        ),
-        NetSurvivalMethod::Hakulinen => hakulinen_estimator(
-            &time,
-            &status,
-            &expected_survival,
-            weights_ref,
-            &unique_times,
-        ),
-    }
+        let mut unique_times = Vec::with_capacity(n);
+        for &idx in &indices {
+            let t = time[idx];
+            if unique_times.last() != Some(&t) {
+                unique_times.push(t);
+            }
+        }
+
+        match method {
+            NetSurvivalMethod::Pohar_Perme => pohar_perme_estimator(
+                &time,
+                &status,
+                &expected_survival,
+                weights_ref,
+                &indices,
+                unique_times,
+            ),
+            NetSurvivalMethod::EdererII => ederer_ii_estimator(
+                &time,
+                &status,
+                &expected_survival,
+                weights_ref,
+                &indices,
+                unique_times,
+            ),
+            NetSurvivalMethod::EdererI => ederer_i_estimator(
+                &time,
+                &status,
+                &expected_survival,
+                weights_ref,
+                &indices,
+                unique_times,
+            ),
+            NetSurvivalMethod::Hakulinen => hakulinen_estimator(
+                &time,
+                &status,
+                &expected_survival,
+                weights_ref,
+                &indices,
+                unique_times,
+            ),
+        }
+    })
 }
 
 fn pohar_perme_estimator(
@@ -191,41 +207,41 @@ fn pohar_perme_estimator(
     status: &[i32],
     expected_survival: &[f64],
     weights: Option<&[f64]>,
-    unique_times: &[f64],
+    indices: &[usize],
+    unique_times: Vec<f64>,
 ) -> PyResult<NetSurvivalResult> {
     let n = time.len();
+    let n_times = unique_times.len();
 
-    let mut indices: Vec<usize> = (0..n).collect();
-    indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
+    let mut suffix_w = vec![0.0; n + 1];
+    for k in (0..n).rev() {
+        let idx = indices[k];
+        let w_i = case_weight(weights, idx) / expected_survival[idx].max(1e-10);
+        suffix_w[k] = suffix_w[k + 1] + w_i;
+    }
 
-    let mut net_survival = Vec::with_capacity(unique_times.len());
-    let mut net_survival_se = Vec::with_capacity(unique_times.len());
-    let mut cumulative_excess_hazard = Vec::with_capacity(unique_times.len());
-    let mut n_at_risk = Vec::with_capacity(unique_times.len());
-    let mut n_events = Vec::with_capacity(unique_times.len());
+    let mut net_survival = Vec::with_capacity(n_times);
+    let mut net_survival_se = Vec::with_capacity(n_times);
+    let mut cumulative_excess_hazard = Vec::with_capacity(n_times);
+    let mut n_at_risk = Vec::with_capacity(n_times);
+    let mut n_events = Vec::with_capacity(n_times);
 
     let mut net_surv = 1.0;
     let mut cum_excess_haz = 0.0;
     let mut var_term = 0.0;
-
     let mut time_idx = 0;
-    let mut at_risk_set: Vec<usize> = (0..n).collect();
 
-    for &t in unique_times {
+    for &t in &unique_times {
+        let start_idx = time_idx;
+        let at_risk_count = n - start_idx;
+        let at_risk_weighted = suffix_w[start_idx];
+
         let mut d_weighted = 0.0;
-        let mut at_risk_weighted = 0.0;
         let mut events_at_t = 0;
-
-        for &i in &at_risk_set {
-            if time[i] >= t {
-                let w_i = case_weight(weights, i) / expected_survival[i].max(1e-10);
-                at_risk_weighted += w_i;
-            }
-        }
 
         while time_idx < n && time[indices[time_idx]] <= t {
             let idx = indices[time_idx];
-            if status[idx] == 1 && (time[idx] - t).abs() < 1e-10 {
+            if status[idx] == 1 {
                 let w_i = case_weight(weights, idx) / expected_survival[idx].max(1e-10);
                 d_weighted += w_i;
                 events_at_t += 1;
@@ -246,17 +262,15 @@ fn pohar_perme_estimator(
         net_survival.push(net_surv.max(0.0));
         cumulative_excess_hazard.push(cum_excess_haz);
         net_survival_se.push((net_surv * net_surv * var_term).sqrt());
-        n_at_risk.push(at_risk_set.len());
+        n_at_risk.push(at_risk_count);
         n_events.push(events_at_t);
-
-        at_risk_set.retain(|&i| time[i] > t);
     }
 
     let (net_survival_lower, net_survival_upper) =
         clamped_normal_ci_bounds_95(&net_survival, &net_survival_se, 0.0, 1.0);
 
     Ok(NetSurvivalResult {
-        time_points: unique_times.to_vec(),
+        time_points: unique_times,
         net_survival,
         net_survival_se,
         net_survival_lower,
@@ -273,25 +287,34 @@ fn ederer_ii_estimator(
     status: &[i32],
     expected_survival: &[f64],
     weights: Option<&[f64]>,
-    unique_times: &[f64],
+    indices: &[usize],
+    unique_times: Vec<f64>,
 ) -> PyResult<NetSurvivalResult> {
     let n = time.len();
+    let n_times = unique_times.len();
 
-    let mut indices: Vec<usize> = (0..n).collect();
-    indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
+    let mut suffix_exp_w = vec![0.0; n + 1];
+    let mut suffix_w = vec![0.0; n + 1];
+    for k in (0..n).rev() {
+        let idx = indices[k];
+        let weight = case_weight(weights, idx);
+        suffix_exp_w[k] = suffix_exp_w[k + 1] + expected_survival[idx] * weight;
+        suffix_w[k] = suffix_w[k + 1] + weight;
+    }
 
-    let mut net_survival = Vec::with_capacity(unique_times.len());
-    let mut net_survival_se = Vec::with_capacity(unique_times.len());
-    let mut cumulative_excess_hazard = Vec::with_capacity(unique_times.len());
-    let mut n_at_risk = Vec::with_capacity(unique_times.len());
-    let mut n_events = Vec::with_capacity(unique_times.len());
+    let mut net_survival = Vec::with_capacity(n_times);
+    let mut net_survival_se = Vec::with_capacity(n_times);
+    let mut cumulative_excess_hazard = Vec::with_capacity(n_times);
+    let mut n_at_risk = Vec::with_capacity(n_times);
+    let mut n_events = Vec::with_capacity(n_times);
 
     let mut obs_surv = 1.0;
     let mut time_idx = 0;
     let mut at_risk = n;
     let mut var_term = 0.0;
 
-    for &t in unique_times.iter() {
+    for &t in &unique_times {
+        let start_idx = time_idx;
         let mut d = 0;
 
         while time_idx < n && time[indices[time_idx]] <= t {
@@ -308,15 +331,8 @@ fn ederer_ii_estimator(
             var_term += hazard / (1.0 - hazard) / at_risk as f64;
         }
 
-        let mut weighted_expected_survival = 0.0;
-        let mut total_weight = 0.0;
-        for i in 0..n {
-            if time[i] >= t {
-                let weight = case_weight(weights, i);
-                weighted_expected_survival += expected_survival[i] * weight;
-                total_weight += weight;
-            }
-        }
+        let weighted_expected_survival = suffix_exp_w[start_idx];
+        let total_weight = suffix_w[start_idx];
         let exp_surv_at_t = weighted_expected_survival / total_weight.max(1e-10);
 
         let net_surv = if exp_surv_at_t > 0.0 {
@@ -340,7 +356,7 @@ fn ederer_ii_estimator(
         clamped_normal_ci_bounds_95(&net_survival, &net_survival_se, 0.0, 1.0);
 
     Ok(NetSurvivalResult {
-        time_points: unique_times.to_vec(),
+        time_points: unique_times,
         net_survival,
         net_survival_se,
         net_survival_lower,
@@ -357,9 +373,11 @@ fn ederer_i_estimator(
     status: &[i32],
     expected_survival: &[f64],
     weights: Option<&[f64]>,
-    unique_times: &[f64],
+    indices: &[usize],
+    unique_times: Vec<f64>,
 ) -> PyResult<NetSurvivalResult> {
     let n = time.len();
+    let n_times = unique_times.len();
 
     let mut weighted_expected_survival = 0.0;
     let mut total_weight = 0.0;
@@ -370,21 +388,18 @@ fn ederer_i_estimator(
     }
     let initial_exp_surv = weighted_expected_survival / total_weight.max(1e-10);
 
-    let mut indices: Vec<usize> = (0..n).collect();
-    indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
-
-    let mut net_survival = Vec::with_capacity(unique_times.len());
-    let mut net_survival_se = Vec::with_capacity(unique_times.len());
-    let mut cumulative_excess_hazard = Vec::with_capacity(unique_times.len());
-    let mut n_at_risk = Vec::with_capacity(unique_times.len());
-    let mut n_events = Vec::with_capacity(unique_times.len());
+    let mut net_survival = Vec::with_capacity(n_times);
+    let mut net_survival_se = Vec::with_capacity(n_times);
+    let mut cumulative_excess_hazard = Vec::with_capacity(n_times);
+    let mut n_at_risk = Vec::with_capacity(n_times);
+    let mut n_events = Vec::with_capacity(n_times);
 
     let mut obs_surv = 1.0;
     let mut time_idx = 0;
     let mut at_risk = n;
     let mut var_term = 0.0;
 
-    for &t in unique_times {
+    for &t in &unique_times {
         let mut d = 0;
 
         while time_idx < n && time[indices[time_idx]] <= t {
@@ -422,7 +437,7 @@ fn ederer_i_estimator(
         clamped_normal_ci_bounds_95(&net_survival, &net_survival_se, 0.0, 1.0);
 
     Ok(NetSurvivalResult {
-        time_points: unique_times.to_vec(),
+        time_points: unique_times,
         net_survival,
         net_survival_se,
         net_survival_lower,
@@ -439,9 +454,18 @@ fn hakulinen_estimator(
     status: &[i32],
     expected_survival: &[f64],
     weights: Option<&[f64]>,
-    unique_times: &[f64],
+    indices: &[usize],
+    unique_times: Vec<f64>,
 ) -> PyResult<NetSurvivalResult> {
-    ederer_ii_estimator(time, status, expected_survival, weights, unique_times).map(|mut result| {
+    ederer_ii_estimator(
+        time,
+        status,
+        expected_survival,
+        weights,
+        indices,
+        unique_times,
+    )
+    .map(|mut result| {
         result.method = "Hakulinen".to_string();
         result
     })
@@ -455,33 +479,38 @@ pub fn crude_probability_of_death(
     cause: Vec<i32>,
     time_points: Vec<f64>,
 ) -> PyResult<(Vec<f64>, Vec<f64>, Vec<f64>)> {
-    let n = time.len();
     validate_crude_probability_inputs(&time, &status, &_expected_survival, &cause, &time_points)?;
 
-    let mut crude_cancer = Vec::with_capacity(time_points.len());
-    let mut crude_other = Vec::with_capacity(time_points.len());
-
-    for &t in &time_points {
-        let mut cancer_deaths = 0.0;
-        let mut other_deaths = 0.0;
-        let mut total = 0.0;
+    Ok(detach_if_python(move || {
+        let n = time.len();
+        let total = n as f64;
+        let mut cancer_times = Vec::new();
+        let mut other_times = Vec::new();
 
         for i in 0..n {
-            if time[i] <= t && status[i] == 1 {
+            if status[i] == 1 {
                 if cause[i] == 1 {
-                    cancer_deaths += 1.0;
+                    cancer_times.push(time[i]);
                 } else {
-                    other_deaths += 1.0;
+                    other_times.push(time[i]);
                 }
             }
-            total += 1.0;
+        }
+        cancer_times.sort_unstable_by(f64::total_cmp);
+        other_times.sort_unstable_by(f64::total_cmp);
+
+        let mut crude_cancer = Vec::with_capacity(time_points.len());
+        let mut crude_other = Vec::with_capacity(time_points.len());
+
+        for &t in &time_points {
+            let cancer_deaths = cancer_times.partition_point(|&ti| ti <= t) as f64;
+            let other_deaths = other_times.partition_point(|&ti| ti <= t) as f64;
+            crude_cancer.push(cancer_deaths / total);
+            crude_other.push(other_deaths / total);
         }
 
-        crude_cancer.push(cancer_deaths / total);
-        crude_other.push(other_deaths / total);
-    }
-
-    Ok((time_points, crude_cancer, crude_other))
+        (time_points, crude_cancer, crude_other)
+    }))
 }
 
 #[cfg(test)]

@@ -1,5 +1,9 @@
+use std::collections::BTreeMap;
+
 use crate::internal::statistical::concordance_index_with_horizon;
+use crate::monitoring::detach_if_python;
 use pyo3::prelude::*;
+use rayon::prelude::*;
 
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
@@ -327,55 +331,60 @@ pub fn fairness_audit(
         ));
     }
 
-    let mut unique_groups: Vec<String> = group_labels.clone();
-    unique_groups.sort();
-    unique_groups.dedup();
-
-    let mut group_c_indices = Vec::new();
-    let mut group_sizes = Vec::new();
-    let mut group_names = Vec::new();
-
-    for group in &unique_groups {
-        let indices: Vec<usize> = group_labels
-            .iter()
-            .enumerate()
-            .filter(|(_, g)| *g == group)
-            .map(|(i, _)| i)
-            .collect();
-
-        if indices.len() < 10 {
-            continue;
+    Ok(detach_if_python(move || {
+        let mut group_buckets: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (i, g) in group_labels.iter().enumerate() {
+            group_buckets.entry(g.as_str()).or_default().push(i);
         }
 
-        let group_pred: Vec<f64> = indices.iter().map(|&i| predictions[i]).collect();
-        let group_time: Vec<f64> = indices.iter().map(|&i| time[i]).collect();
-        let group_event: Vec<i32> = indices.iter().map(|&i| event[i]).collect();
+        let eligible: Vec<(&str, Vec<usize>)> = group_buckets
+            .into_iter()
+            .filter(|(_, idx)| idx.len() >= 10)
+            .collect();
 
-        let c_index = compute_c_index(&group_pred, &group_time, &group_event);
+        let eval_group = |(group, indices): &(&str, Vec<usize>)| -> (String, f64, usize) {
+            let group_pred: Vec<f64> = indices.iter().map(|&i| predictions[i]).collect();
+            let group_time: Vec<f64> = indices.iter().map(|&i| time[i]).collect();
+            let group_event: Vec<i32> = indices.iter().map(|&i| event[i]).collect();
 
-        group_names.push(group.clone());
-        group_c_indices.push(c_index);
-        group_sizes.push(indices.len());
-    }
+            let c_index = compute_c_index(&group_pred, &group_time, &group_event);
+            ((*group).to_string(), c_index, indices.len())
+        };
 
-    let max_c = group_c_indices
-        .iter()
-        .cloned()
-        .fold(f64::NEG_INFINITY, f64::max);
-    let min_c = group_c_indices
-        .iter()
-        .cloned()
-        .fold(f64::INFINITY, f64::min);
-    let max_disparity = max_c - min_c;
+        let metrics: Vec<(String, f64, usize)> = if eligible.len() > 1 && n >= 500 {
+            eligible.par_iter().map(eval_group).collect()
+        } else {
+            eligible.iter().map(eval_group).collect()
+        };
 
-    Ok(FairnessAuditResult {
-        protected_attribute,
-        group_names,
-        group_c_indices,
-        group_sizes,
-        max_disparity,
-        passes_threshold: max_disparity <= disparity_threshold,
-    })
+        let mut group_names = Vec::with_capacity(metrics.len());
+        let mut group_c_indices = Vec::with_capacity(metrics.len());
+        let mut group_sizes = Vec::with_capacity(metrics.len());
+        for (name, c_index, size) in metrics {
+            group_names.push(name);
+            group_c_indices.push(c_index);
+            group_sizes.push(size);
+        }
+
+        let max_c = group_c_indices
+            .iter()
+            .cloned()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let min_c = group_c_indices
+            .iter()
+            .cloned()
+            .fold(f64::INFINITY, f64::min);
+        let max_disparity = max_c - min_c;
+
+        FairnessAuditResult {
+            protected_attribute,
+            group_names,
+            group_c_indices,
+            group_sizes,
+            max_disparity,
+            passes_threshold: max_disparity <= disparity_threshold,
+        }
+    }))
 }
 
 fn compute_c_index(predictions: &[f64], time: &[f64], event: &[i32]) -> f64 {

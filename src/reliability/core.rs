@@ -1,5 +1,6 @@
 use crate::constants::normal_ci;
 use crate::internal::statistical::{normal_inverse_cdf, normal_sf};
+use crate::reliability::detach_if_python;
 use pyo3::prelude::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,106 +144,109 @@ pub fn reliability(
     }
 
     let scale_enum = ReliabilityScale::from_string(&scale)?;
+    if let Some(ref se) = std_err
+        && se.len() != surv.len()
+    {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "std_err must have the same length as surv",
+        ));
+    }
 
-    let transform: fn(f64) -> f64 = match scale_enum {
-        ReliabilityScale::Surv => |s| s,
-        ReliabilityScale::Cumhaz => surv_to_cumhaz,
-        ReliabilityScale::ClogLog => surv_to_cloglog,
-        ReliabilityScale::LogLogistic => surv_to_loglogistic,
-        ReliabilityScale::Probit => surv_to_probit,
-    };
+    Ok(detach_if_python(move || {
+        let transform: fn(f64) -> f64 = match scale_enum {
+            ReliabilityScale::Surv => |s| s,
+            ReliabilityScale::Cumhaz => surv_to_cumhaz,
+            ReliabilityScale::ClogLog => surv_to_cloglog,
+            ReliabilityScale::LogLogistic => surv_to_loglogistic,
+            ReliabilityScale::Probit => surv_to_probit,
+        };
 
-    let estimate: Vec<f64> = surv.iter().map(|&s| transform(s)).collect();
+        let estimate: Vec<f64> = surv.iter().map(|&s| transform(s)).collect();
 
-    let (transformed_se, lower, upper) = if let Some(se) = std_err {
-        if se.len() != surv.len() {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                "std_err must have the same length as surv",
-            ));
-        }
+        let (transformed_se, lower, upper) = if let Some(se) = std_err {
+            let z = -normal_inverse_cdf((1.0 - conf_level) / 2.0);
+            let inv_sqrt_2pi = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
 
-        let z = -normal_inverse_cdf((1.0 - conf_level) / 2.0);
+            let mut trans_se = Vec::with_capacity(surv.len());
+            let mut lo = Vec::with_capacity(surv.len());
+            let mut hi = Vec::with_capacity(surv.len());
 
-        let mut trans_se = Vec::with_capacity(surv.len());
-        let mut lo = Vec::with_capacity(surv.len());
-        let mut hi = Vec::with_capacity(surv.len());
+            for i in 0..surv.len() {
+                let s = surv[i];
+                let se_val = se[i];
 
-        for i in 0..surv.len() {
-            let s = surv[i];
-            let se_val = se[i];
-
-            let (new_se, l, u) = match scale_enum {
-                ReliabilityScale::Surv => {
-                    let (l, u) = normal_ci(s, se_val, z);
-                    let l = l.max(0.0);
-                    let u = u.min(1.0);
-                    (se_val, l, u)
-                }
-                ReliabilityScale::Cumhaz => {
-                    if s > 0.0 && se_val > 0.0 {
-                        let h = -s.ln();
-                        let se_h = se_val / s;
-                        let (l, u) = normal_ci(h, se_h, z);
+                let (new_se, l, u) = match scale_enum {
+                    ReliabilityScale::Surv => {
+                        let (l, u) = normal_ci(s, se_val, z);
                         let l = l.max(0.0);
-                        (se_h, l, u)
-                    } else {
-                        (f64::NAN, f64::NAN, f64::NAN)
+                        let u = u.min(1.0);
+                        (se_val, l, u)
                     }
-                }
-                ReliabilityScale::ClogLog => {
-                    if s > 0.0 && s < 1.0 && se_val > 0.0 {
-                        let h = -s.ln();
-                        let se_cll = se_val / (s * h);
-                        let cll = h.ln();
-                        let (l, u) = normal_ci(cll, se_cll, z);
-                        (se_cll, l, u)
-                    } else {
-                        (f64::NAN, f64::NAN, f64::NAN)
+                    ReliabilityScale::Cumhaz => {
+                        if s > 0.0 && se_val > 0.0 {
+                            let h = estimate[i];
+                            let se_h = se_val / s;
+                            let (l, u) = normal_ci(h, se_h, z);
+                            let l = l.max(0.0);
+                            (se_h, l, u)
+                        } else {
+                            (f64::NAN, f64::NAN, f64::NAN)
+                        }
                     }
-                }
-                ReliabilityScale::LogLogistic => {
-                    if s > 0.0 && s < 1.0 && se_val > 0.0 {
-                        let se_logit = se_val / (s * (1.0 - s));
-                        let logit = ((1.0 - s) / s).ln();
-                        let (l, u) = normal_ci(logit, se_logit, z);
-                        (se_logit, l, u)
-                    } else {
-                        (f64::NAN, f64::NAN, f64::NAN)
+                    ReliabilityScale::ClogLog => {
+                        if s > 0.0 && s < 1.0 && se_val > 0.0 {
+                            let h = -s.ln();
+                            let se_cll = se_val / (s * h);
+                            let cll = estimate[i];
+                            let (l, u) = normal_ci(cll, se_cll, z);
+                            (se_cll, l, u)
+                        } else {
+                            (f64::NAN, f64::NAN, f64::NAN)
+                        }
                     }
-                }
-                ReliabilityScale::Probit => {
-                    if s > 0.0 && s < 1.0 && se_val > 0.0 {
-                        let p = 1.0 - s;
-                        let z_val = normal_inverse_cdf(p);
-                        let phi =
-                            (-0.5 * z_val.powi(2)).exp() / (2.0 * std::f64::consts::PI).sqrt();
-                        let se_probit = se_val / phi;
-                        let (l, u) = normal_ci(z_val, se_probit, z);
-                        (se_probit, l, u)
-                    } else {
-                        (f64::NAN, f64::NAN, f64::NAN)
+                    ReliabilityScale::LogLogistic => {
+                        if s > 0.0 && s < 1.0 && se_val > 0.0 {
+                            let se_logit = se_val / (s * (1.0 - s));
+                            let logit = estimate[i];
+                            let (l, u) = normal_ci(logit, se_logit, z);
+                            (se_logit, l, u)
+                        } else {
+                            (f64::NAN, f64::NAN, f64::NAN)
+                        }
                     }
-                }
-            };
+                    ReliabilityScale::Probit => {
+                        if s > 0.0 && s < 1.0 && se_val > 0.0 {
+                            let p = 1.0 - s;
+                            let z_val = normal_inverse_cdf(p);
+                            let phi = (-0.5 * z_val * z_val).exp() * inv_sqrt_2pi;
+                            let se_probit = se_val / phi;
+                            let (l, u) = normal_ci(z_val, se_probit, z);
+                            (se_probit, l, u)
+                        } else {
+                            (f64::NAN, f64::NAN, f64::NAN)
+                        }
+                    }
+                };
 
-            trans_se.push(new_se);
-            lo.push(l);
-            hi.push(u);
+                trans_se.push(new_se);
+                lo.push(l);
+                hi.push(u);
+            }
+
+            (Some(trans_se), Some(lo), Some(hi))
+        } else {
+            (None, None, None)
+        };
+
+        ReliabilityResult {
+            time,
+            estimate,
+            std_err: transformed_se,
+            lower,
+            upper,
+            scale,
         }
-
-        (Some(trans_se), Some(lo), Some(hi))
-    } else {
-        (None, None, None)
-    };
-
-    Ok(ReliabilityResult {
-        time,
-        estimate,
-        std_err: transformed_se,
-        lower,
-        upper,
-        scale,
-    })
+    }))
 }
 
 #[pyfunction]
@@ -257,7 +261,9 @@ pub fn reliability_inverse(estimate: Vec<f64>, scale: String) -> PyResult<Vec<f6
         ReliabilityScale::Probit => probit_to_surv,
     };
 
-    Ok(estimate.iter().map(|&e| inverse(e)).collect())
+    Ok(detach_if_python(move || {
+        estimate.iter().map(|&e| inverse(e)).collect()
+    }))
 }
 
 #[pyfunction]
@@ -268,28 +274,28 @@ pub fn hazard_to_reliability(time: Vec<f64>, hazard: Vec<f64>) -> PyResult<Relia
         ));
     }
 
-    let mut cumhaz = Vec::with_capacity(hazard.len());
-    let mut cum = 0.0;
-    for &h in &hazard {
-        cum += h;
-        cumhaz.push(cum);
-    }
+    Ok(detach_if_python(move || {
+        let mut surv = Vec::with_capacity(hazard.len());
+        let mut cum = 0.0;
+        for &h in &hazard {
+            cum += h;
+            surv.push((-cum).exp());
+        }
 
-    let surv: Vec<f64> = cumhaz.iter().map(|&h| (-h).exp()).collect();
-
-    Ok(ReliabilityResult {
-        time,
-        estimate: surv,
-        std_err: None,
-        lower: None,
-        upper: None,
-        scale: "surv".to_string(),
-    })
+        ReliabilityResult {
+            time,
+            estimate: surv,
+            std_err: None,
+            lower: None,
+            upper: None,
+            scale: "surv".to_string(),
+        }
+    }))
 }
 
 #[pyfunction]
 pub fn failure_probability(surv: Vec<f64>) -> Vec<f64> {
-    surv.iter().map(|&s| 1.0 - s).collect()
+    detach_if_python(move || surv.iter().map(|&s| 1.0 - s).collect())
 }
 
 #[pyfunction]
@@ -304,30 +310,32 @@ pub fn conditional_reliability(
         ));
     }
 
-    let s0 = time
-        .iter()
-        .zip(surv.iter())
-        .rev()
-        .find(|(t, _)| **t <= t0)
-        .map(|(_, s)| *s)
-        .unwrap_or(1.0);
+    detach_if_python(move || {
+        let s0 = time
+            .iter()
+            .zip(surv.iter())
+            .rev()
+            .find(|(t, _)| **t <= t0)
+            .map(|(_, s)| *s)
+            .unwrap_or(1.0);
 
-    if s0 <= 0.0 {
-        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "Survival probability at t0 is zero; cannot compute conditional reliability",
-        ));
-    }
+        if s0 <= 0.0 {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                "Survival probability at t0 is zero; cannot compute conditional reliability",
+            ));
+        }
 
-    let conditional: Vec<f64> = surv.iter().map(|&s| s / s0).collect();
-    let cond_time: Vec<f64> = time.iter().map(|&t| t - t0).collect();
+        let conditional: Vec<f64> = surv.iter().map(|&s| s / s0).collect();
+        let cond_time: Vec<f64> = time.iter().map(|&t| t - t0).collect();
 
-    Ok(ReliabilityResult {
-        time: cond_time,
-        estimate: conditional,
-        std_err: None,
-        lower: None,
-        upper: None,
-        scale: "conditional_surv".to_string(),
+        Ok(ReliabilityResult {
+            time: cond_time,
+            estimate: conditional,
+            std_err: None,
+            lower: None,
+            upper: None,
+            scale: "conditional_surv".to_string(),
+        })
     })
 }
 
@@ -345,30 +353,30 @@ pub fn mean_residual_life(time: Vec<f64>, surv: Vec<f64>, at_time: f64) -> PyRes
         ));
     }
 
-    let s_at = time
-        .iter()
-        .zip(surv.iter())
-        .rev()
-        .find(|(t, _)| **t <= at_time)
-        .map(|(_, s)| *s)
-        .unwrap_or(1.0);
+    Ok(detach_if_python(move || {
+        let s_at = time
+            .iter()
+            .zip(surv.iter())
+            .rev()
+            .find(|(t, _)| **t <= at_time)
+            .map(|(_, s)| *s)
+            .unwrap_or(1.0);
 
-    if s_at <= 0.0 {
-        return Ok(0.0);
-    }
-
-    let mut integral = 0.0;
-    for i in 0..time.len() - 1 {
-        if time[i] >= at_time {
-            let dt = time[i + 1] - time[i];
-            let s_i = surv[i];
-            let s_ip1 = surv[i + 1];
-            let avg_surv = (s_i + s_ip1) / 2.0;
-            integral += dt * avg_surv;
+        if s_at <= 0.0 {
+            return 0.0;
         }
-    }
 
-    Ok(integral / s_at)
+        let mut integral = 0.0;
+        for i in 0..time.len() - 1 {
+            if time[i] >= at_time {
+                let dt = time[i + 1] - time[i];
+                let avg_surv = (surv[i] + surv[i + 1]) * 0.5;
+                integral += dt * avg_surv;
+            }
+        }
+
+        integral / s_at
+    }))
 }
 
 #[cfg(test)]

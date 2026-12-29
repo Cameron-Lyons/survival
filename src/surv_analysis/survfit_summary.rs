@@ -3,10 +3,13 @@ use super::survfitkm::{SurvfitCounts, SurvfitInfluence, SurvfitKMResult};
 use crate::error::{SurvivalError, SurvivalResult};
 #[cfg(feature = "python")]
 use crate::internal::numpy_utils::FloatVec;
+use crate::internal::simd::{first_below, max_ignore_nan, sum_f64};
 use crate::internal::step::find_interval;
 use crate::internal::validation::validate_no_nan;
 use ndarray::{Array2, ShapeBuilder};
 use pyo3::prelude::*;
+use rayon::prelude::*;
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 fn r_tolerance() -> f64 {
@@ -269,15 +272,76 @@ pub struct SurvmeanTable {
 
 fn minmin(y: &[f64], x: &[f64], scale: f64) -> f64 {
     let tolerance = r_tolerance();
-    let Some(first) = y.iter().position(|&value| value < 0.5 + tolerance) else {
+    let Some(first) = first_below(y, 0.5 + tolerance) else {
         return f64::NAN;
     };
     if (y[first] - 0.5).abs() < tolerance
-        && let Some(below) = y[first..].iter().position(|&value| value < y[first])
+        && let Some(below) = first_below(&y[first..], y[first])
     {
         return (x[first] / scale + x[first + below] / scale) / 2.0;
     }
     x[first] / scale
+}
+
+#[inline(always)]
+fn varmean_step(tail: f64, d: f64, r: f64) -> f64 {
+    if d == 0.0 && tail.abs() <= 1e150 && (r >= 1e-150 || r == 0.0) {
+        0.0
+    } else {
+        let rem = r - d;
+        let h = if rem == 0.0 { 0.0 } else { d / (r * rem) };
+        tail * tail * h
+    }
+}
+
+#[inline(always)]
+fn scaled_time(t: f64, scale: f64) -> f64 {
+    if scale == 1.0 { t } else { t / scale }
+}
+
+#[inline(always)]
+fn suffix_varmean_range(
+    time: &[f64],
+    surv: &[f64],
+    n_event: &[f64],
+    n_risk: &[f64],
+    range: std::ops::Range<usize>,
+    keep: usize,
+    end_time: f64,
+    scale: f64,
+    mut tail: f64,
+) -> (f64, f64) {
+    let mut vm = 0.0;
+    if range.is_empty() {
+        return (tail, vm);
+    }
+    if scale == 1.0 {
+        let last_i = range.end - 1;
+        let body_end = if last_i == keep {
+            tail += (end_time - time[keep - 1]) * surv[keep - 1];
+            vm += varmean_step(tail, n_event[keep - 1], n_risk[keep - 1]);
+            last_i
+        } else {
+            range.end
+        };
+        if range.start < body_end {
+            let t = &time[..body_end];
+            let s = &surv[..body_end - 1];
+            let ev = &n_event[..body_end - 1];
+            let rk = &n_risk[..body_end - 1];
+            for i in (range.start..body_end).rev() {
+                tail += (t[i] - t[i - 1]) * s[i - 1];
+                vm += varmean_step(tail, ev[i - 1], rk[i - 1]);
+            }
+        }
+    } else {
+        for i in range.rev() {
+            let cur = if i == keep { end_time } else { time[i] / scale };
+            tail += (cur - time[i - 1] / scale) * surv[i - 1];
+            vm += varmean_step(tail, n_event[i - 1], n_risk[i - 1]);
+        }
+    }
+    (tail, vm)
 }
 
 fn survmean_row(
@@ -292,37 +356,110 @@ fn survmean_row(
     end_time: f64,
     nid: Option<f64>,
 ) -> [f64; 9] {
+    let mut precomputed_events: Option<f64> = None;
+    let mut precomputed_maxn: Option<f64> = None;
     let (mean, varmean) = if end_time.is_nan() {
         (0.0, 0.0)
     } else {
-        let hh = |i: usize| -> f64 {
-            if n_risk[i] - n_event[i] == 0.0 {
-                0.0
-            } else {
-                n_event[i] / (n_risk[i] * (n_risk[i] - n_event[i]))
+        let keep = time.partition_point(|&t| scaled_time(t, scale) <= end_time);
+        let first_current = if keep == 0 {
+            end_time
+        } else {
+            scaled_time(time[0], scale)
+        };
+        if keep >= 16_384 && rayon::current_num_threads() > 1 {
+            let n_chunks = (rayon::current_num_threads() * 2).min(keep / 4096).max(2);
+            let chunk_size = keep.div_ceil(n_chunks);
+            let chunk_ranges: Vec<std::ops::Range<usize>> = (0..n_chunks)
+                .filter_map(|c| {
+                    let s = 1 + c * chunk_size;
+                    (s <= keep).then(|| s..(s + chunk_size).min(keep + 1))
+                })
+                .collect();
+            let need_maxn = nid.is_none();
+            let pass1: Vec<(f64, f64, f64)> = chunk_ranges
+                .par_iter()
+                .map(|range| {
+                    let mut area = 0.0;
+                    if scale == 1.0 {
+                        let last_i = range.end - 1;
+                        let body_end = if last_i == keep { last_i } else { range.end };
+                        for i in range.start..body_end {
+                            area += (time[i] - time[i - 1]) * surv[i - 1];
+                        }
+                        if last_i == keep {
+                            area += (end_time - time[keep - 1]) * surv[keep - 1];
+                        }
+                    } else {
+                        for i in range.clone() {
+                            let cur = if i == keep { end_time } else { time[i] / scale };
+                            area += (cur - time[i - 1] / scale) * surv[i - 1];
+                        }
+                    }
+                    let (lo, hi) = (range.start - 1, range.end - 1);
+                    let ev = sum_f64(&n_event[lo..hi]);
+                    let mr = if need_maxn {
+                        max_ignore_nan(&n_risk[lo..hi])
+                    } else {
+                        f64::NAN
+                    };
+                    (area, ev, mr)
+                })
+                .collect();
+            let mut suffix_after = vec![0.0; chunk_ranges.len()];
+            let (mut acc, mut ev_sum, mut max_r) = (0.0, 0.0, f64::NAN);
+            for c in (0..chunk_ranges.len()).rev() {
+                suffix_after[c] = acc;
+                acc += pass1[c].0;
+                ev_sum += pass1[c].1;
+                max_r = max_r.max(pass1[c].2);
             }
-        };
-        let keep = time.partition_point(|&t| t / scale <= end_time);
-        let rectangle = |i: usize| {
-            let current = if i == keep { end_time } else { time[i] / scale };
-            let previous = if i == 0 {
-                start_time
-            } else {
-                time[i - 1] / scale
-            };
-            let height = if i == 0 { 1.0 } else { surv[i - 1] };
-            (current - previous) * height
-        };
-        let mean: f64 = (0..=keep).map(rectangle).sum();
-        let mut varmean = 0.0;
-        let mut tail = 0.0;
-        for i in (1..=keep).rev() {
-            tail += rectangle(i);
-            varmean += tail * tail * hh(i - 1);
+            if keep < time.len() {
+                ev_sum += sum_f64(&n_event[keep..]);
+                if need_maxn {
+                    max_r = max_r.max(max_ignore_nan(&n_risk[keep..]));
+                }
+            }
+            precomputed_events = Some(ev_sum);
+            if need_maxn {
+                precomputed_maxn = Some(max_r);
+            }
+            let varmean: f64 = chunk_ranges
+                .par_iter()
+                .enumerate()
+                .map(|(c, range)| {
+                    suffix_varmean_range(
+                        time,
+                        surv,
+                        n_event,
+                        n_risk,
+                        range.clone(),
+                        keep,
+                        end_time,
+                        scale,
+                        suffix_after[c],
+                    )
+                    .1
+                })
+                .sum();
+            (acc + (first_current - start_time), varmean)
+        } else {
+            let (tail, varmean) = suffix_varmean_range(
+                time,
+                surv,
+                n_event,
+                n_risk,
+                1..keep + 1,
+                keep,
+                end_time,
+                scale,
+                0.0,
+            );
+            (tail + (first_current - start_time), varmean)
         }
-        (mean, varmean)
     };
-    let maxn = nid.unwrap_or_else(|| n_risk.iter().copied().fold(f64::NAN, f64::max));
+    let maxn = nid.unwrap_or_else(|| precomputed_maxn.unwrap_or_else(|| max_ignore_nan(n_risk)));
+    let events_total = precomputed_events.unwrap_or_else(|| sum_f64(n_event));
     let med = minmin(surv, time, scale);
     let (lower, upper) = match limits {
         Some((lower, upper)) => (minmin(lower, time, scale), minmin(upper, time, scale)),
@@ -332,7 +469,7 @@ fn survmean_row(
         nused,
         maxn,
         n_risk.first().copied().unwrap_or(f64::NAN),
-        n_event.iter().sum(),
+        events_total,
         mean,
         varmean.sqrt(),
         med,
@@ -499,8 +636,20 @@ pub fn summary_survfit_times_with_counts(
     if times.is_empty() {
         return Err(SurvivalError::invalid_input("no values in times vector"));
     }
-    validate_no_nan(times, "times")?;
-    let increasing = times.windows(2).all(|pair| pair[1] > pair[0]);
+    let mut increasing = !times[0].is_nan();
+    if increasing {
+        let mut prev = times[0];
+        for &t in &times[1..] {
+            if t.partial_cmp(&prev) != Some(std::cmp::Ordering::Greater) {
+                increasing = false;
+                break;
+            }
+            prev = t;
+        }
+    }
+    if !increasing {
+        validate_no_nan(times, "times")?;
+    }
     let dosum = dosum.unwrap_or(increasing);
     if dosum && !increasing {
         return Err(SurvivalError::invalid_input(
@@ -509,21 +658,39 @@ pub fn summary_survfit_times_with_counts(
     }
     let ordered = increasing || times.windows(2).all(|pair| pair[1] >= pair[0]);
     let ranges = fit.curve_ranges();
+    let cap = if extend {
+        ranges.len().saturating_mul(times.len())
+    } else {
+        ranges
+            .iter()
+            .map(|range| {
+                let last = fit.time[range.clone()].last().copied().unwrap_or(fit.t0);
+                if ordered {
+                    times.partition_point(|&t| t <= last)
+                } else {
+                    times.iter().filter(|&&t| t <= last).count()
+                }
+            })
+            .sum()
+    };
     let mut out = SurvfitKMResult {
         n: fit.n.clone(),
-        time: Vec::new(),
-        n_risk: Vec::new(),
-        n_event: Vec::new(),
-        n_censor: Vec::new(),
-        n_enter: fit.n_enter.as_ref().map(|_| Vec::new()),
+        time: Vec::with_capacity(cap),
+        n_risk: Vec::with_capacity(cap),
+        n_event: Vec::with_capacity(cap),
+        n_censor: Vec::with_capacity(cap),
+        n_enter: fit.n_enter.as_ref().map(|_| Vec::with_capacity(cap)),
         counts: None,
-        surv: Vec::new(),
-        std_err: fit.std_err.as_ref().map(|_| Vec::new()),
-        cumhaz: Vec::new(),
-        std_chaz: fit.std_chaz.as_ref().map(|_| Vec::new()),
-        lower: fit.lower.as_ref().map(|_| Vec::new()),
-        upper: fit.upper.as_ref().map(|_| Vec::new()),
-        strata: fit.strata.as_ref().map(|_| Vec::new()),
+        surv: Vec::with_capacity(cap),
+        std_err: fit.std_err.as_ref().map(|_| Vec::with_capacity(cap)),
+        cumhaz: Vec::with_capacity(cap),
+        std_chaz: fit.std_chaz.as_ref().map(|_| Vec::with_capacity(cap)),
+        lower: fit.lower.as_ref().map(|_| Vec::with_capacity(cap)),
+        upper: fit.upper.as_ref().map(|_| Vec::with_capacity(cap)),
+        strata: fit
+            .strata
+            .as_ref()
+            .map(|_| Vec::with_capacity(ranges.len())),
         strata_codes: fit.strata_codes.clone(),
         n_id: fit.n_id.clone(),
         logse: false,
@@ -552,86 +719,506 @@ pub fn summary_survfit_times_with_counts(
             out.time.extend_from_slice(times);
         } else {
             let last = observed.last().copied().unwrap_or(fit.t0);
-            out.time
-                .extend(times.iter().copied().filter(|&t| t <= last));
-        }
-        let queries = &out.time[start..];
-        let (closed, open) = summary_time_indices(observed, queries, ordered);
-        let select = |out: &mut Vec<f64>, values: &[f64], initial: f64| {
-            let values = &values[range.clone()];
-            // R's ssub clamps an index before the first row to that row. It can
-            // already contain events when the first observed time equals t0.
-            let first = if has_origin { values[0] } else { initial };
-            out.extend(
-                closed
-                    .iter()
-                    .map(|&i| if i == 0 { first } else { values[i - 1] }),
-            );
-        };
-        select(&mut out.surv, &fit.surv, 1.0);
-        select(&mut out.cumhaz, &fit.cumhaz, 0.0);
-        for (target, source, initial) in [
-            (&mut out.std_err, &fit.std_err, 0.0),
-            (&mut out.std_chaz, &fit.std_chaz, 0.0),
-            (&mut out.lower, &fit.lower, 1.0),
-            (&mut out.upper, &fit.upper, 1.0),
-        ] {
-            if let (Some(target), Some(source)) = (target, source) {
-                select(target, source, initial);
-            }
-        }
-        let risk = &fit.n_risk[range.clone()];
-        out.n_risk.extend(
-            open.iter()
-                .map(|&i| risk.get(i - 1).copied().unwrap_or(0.0)),
-        );
-        let counts = |target: &mut Vec<f64>, values: &[f64]| {
-            if dosum {
-                let values = &values[range.clone()];
-                let mut previous = 0;
-                let mut total = 0.0;
-                target.extend(closed.iter().map(|&i| {
-                    let before = total;
-                    for &value in &values[previous..i] {
-                        total += value;
-                    }
-                    previous = i;
-                    total - before
-                }));
+            if ordered {
+                let kept = times.partition_point(|&t| t <= last);
+                out.time.extend_from_slice(&times[..kept]);
             } else {
-                select(target, values, 0.0);
+                out.time
+                    .extend(times.iter().copied().filter(|&t| t <= last));
             }
-        };
-        counts(&mut out.n_event, &fit.n_event);
-        counts(&mut out.n_censor, &fit.n_censor);
-        if let (Some(target), Some(source)) = (&mut out.n_enter, &fit.n_enter) {
-            counts(target, source);
+        }
+        let query_len = out.time.len() - start;
+        let depth = observed.len().max(2).ilog2() as usize;
+        if ordered
+            && increasing
+            && query_len > 0
+            && query_len > observed.len() / depth
+            && observed.len() < u32::MAX as usize
+        {
+            fill_dense_increasing_curve(fit, &range, observed, has_origin, start, dosum, &mut out);
+        } else {
+            let queries = &out.time[start..];
+            let (closed, open) = summary_time_indices_u32(observed, queries, ordered);
+
+            let select_into = |target: &mut Vec<f64>, values: &[f64], initial: f64| {
+                let values = &values[range.clone()];
+                // R's ssub clamps an index before the first row to that row. It can
+                // already contain events when the first observed time equals t0.
+                let first = if has_origin { values[0] } else { initial };
+                target.extend(closed.iter().map(|&i| {
+                    if i == 0 {
+                        first
+                    } else {
+                        values[i as usize - 1]
+                    }
+                }));
+            };
+            let counts_into = |target: &mut Vec<f64>, values: &[f64]| {
+                if dosum {
+                    let values = &values[range.clone()];
+                    let mut previous = 0usize;
+                    target.extend(closed.iter().map(|&idx| {
+                        let i = idx as usize;
+                        let span = i - previous;
+                        let delta = if span == 0 {
+                            0.0
+                        } else if span == 1 {
+                            values[previous]
+                        } else if span >= 16 {
+                            sum_f64(&values[previous..i])
+                        } else {
+                            let mut s = 0.0;
+                            for &value in &values[previous..i] {
+                                s += value;
+                            }
+                            s
+                        };
+                        previous = i;
+                        delta
+                    }));
+                } else {
+                    select_into(target, values, 0.0);
+                }
+            };
+
+            select_into(&mut out.surv, &fit.surv, 1.0);
+            select_into(&mut out.cumhaz, &fit.cumhaz, 0.0);
+            if let (Some(target), Some(source)) = (&mut out.std_err, &fit.std_err) {
+                if fit.logse {
+                    let values = &source[range.clone()];
+                    let first = if has_origin { values[0] } else { 0.0 };
+                    let surv_out = &out.surv[start..];
+                    target.extend(closed.iter().zip(surv_out).map(|(&i, &sv)| {
+                        let se = if i == 0 {
+                            first
+                        } else {
+                            values[i as usize - 1]
+                        };
+                        se * sv
+                    }));
+                } else {
+                    select_into(target, source, 0.0);
+                }
+            }
+            for (target, source, initial) in [
+                (&mut out.std_chaz, &fit.std_chaz, 0.0),
+                (&mut out.lower, &fit.lower, 1.0),
+                (&mut out.upper, &fit.upper, 1.0),
+            ] {
+                if let (Some(target), Some(source)) = (target, source) {
+                    select_into(target, source, initial);
+                }
+            }
+            let risk = &fit.n_risk[range.clone()];
+            out.n_risk.extend(
+                open.iter()
+                    .map(|&i| risk.get(i as usize - 1).copied().unwrap_or(0.0)),
+            );
+            counts_into(&mut out.n_event, &fit.n_event);
+            counts_into(&mut out.n_censor, &fit.n_censor);
+            if let (Some(target), Some(source)) = (&mut out.n_enter, &fit.n_enter) {
+                counts_into(target, source);
+            }
         }
         if let Some(strata) = &mut out.strata {
-            strata.push(queries.len());
-        }
-    }
-    if fit.logse
-        && let Some(std_err) = &mut out.std_err
-    {
-        for (se, surv) in std_err.iter_mut().zip(&out.surv) {
-            *se *= surv;
+            strata.push(query_len);
         }
     }
     Ok(out)
 }
 
+#[inline]
+fn write_select_uninit(
+    dst: &mut [MaybeUninit<f64>],
+    src: &[f64],
+    initial: f64,
+    has_origin: bool,
+    cl: &[u32],
+    nz: usize,
+) {
+    let first = if has_origin { src[0] } else { initial };
+    for slot in &mut dst[..nz] {
+        slot.write(first);
+    }
+    if nz < cl.len() {
+        debug_assert!(cl[nz..].windows(2).all(|w| w[0] <= w[1]));
+        assert!(cl[nz] >= 1 && (cl[cl.len() - 1] as usize) <= src.len());
+        for (slot, &i) in dst[nz..].iter_mut().zip(&cl[nz..]) {
+            // SAFETY: `cl` is non-decreasing with `1 <= cl[nz] <= i <= cl[last] <= src.len()`.
+            slot.write(unsafe { *src.get_unchecked(i as usize - 1) });
+        }
+    }
+}
+
+struct DenseChunkOut<'a> {
+    q_start: usize,
+    surv: &'a mut [MaybeUninit<f64>],
+    cumhaz: &'a mut [MaybeUninit<f64>],
+    n_risk: &'a mut [MaybeUninit<f64>],
+    n_event: &'a mut [MaybeUninit<f64>],
+    n_censor: &'a mut [MaybeUninit<f64>],
+    std_err: Option<&'a mut [MaybeUninit<f64>]>,
+    std_chaz: Option<&'a mut [MaybeUninit<f64>]>,
+    lower: Option<&'a mut [MaybeUninit<f64>]>,
+    upper: Option<&'a mut [MaybeUninit<f64>]>,
+    n_enter: Option<&'a mut [MaybeUninit<f64>]>,
+}
+
+#[inline]
+fn split_opt_uninit<'a>(
+    opt: &mut Option<&'a mut [MaybeUninit<f64>]>,
+    take: usize,
+) -> Option<&'a mut [MaybeUninit<f64>]> {
+    let slice = opt.take()?;
+    let (h, t) = slice.split_at_mut(take);
+    *opt = Some(t);
+    Some(h)
+}
+
+/// L1-tiled fused index + gather + interval-count pass for dense strictly-increasing
+/// query grids. Avoids allocating full-length index vectors and fuses all output fields
+/// into a single parallel barrier on large grids.
+fn fill_dense_increasing_curve(
+    fit: &SurvfitKMResult,
+    range: &std::ops::Range<usize>,
+    observed: &[f64],
+    has_origin: bool,
+    start: usize,
+    dosum: bool,
+    out: &mut SurvfitKMResult,
+) {
+    const TILE: usize = 2048;
+    let m = out.time.len() - start;
+    let obs_len = observed.len();
+    let surv_src = &fit.surv[range.clone()];
+    let cumhaz_src = &fit.cumhaz[range.clone()];
+    let risk_src = &fit.n_risk[range.clone()];
+    let event_src = &fit.n_event[range.clone()];
+    let censor_src = &fit.n_censor[range.clone()];
+    let se_src = fit.std_err.as_deref().map(|v| &v[range.clone()]);
+    let chaz_se_src = fit.std_chaz.as_deref().map(|v| &v[range.clone()]);
+    let lower_src = fit.lower.as_deref().map(|v| &v[range.clone()]);
+    let upper_src = fit.upper.as_deref().map(|v| &v[range.clone()]);
+    let enter_src = fit.n_enter.as_deref().map(|v| &v[range.clone()]);
+    let logse = fit.logse;
+    let old_len = out.surv.len();
+    for v in [
+        &mut out.surv,
+        &mut out.cumhaz,
+        &mut out.n_risk,
+        &mut out.n_event,
+        &mut out.n_censor,
+    ] {
+        v.reserve(m);
+    }
+    for v in [
+        &mut out.std_err,
+        &mut out.std_chaz,
+        &mut out.lower,
+        &mut out.upper,
+        &mut out.n_enter,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        v.reserve(m);
+    }
+
+    let queries = &out.time[start..];
+
+    let process_chunk = |mut chunk: DenseChunkOut<'_>, init_right: usize| {
+        let len = chunk.surv.len();
+        let mut closed_buf = [0u32; TILE];
+        let mut open_buf = [0u32; TILE];
+        let mut right = init_right;
+        let mut offset = 0usize;
+        while offset < len {
+            let tlen = (len - offset).min(TILE);
+            let q_slice = &queries[chunk.q_start + offset..chunk.q_start + offset + tlen];
+            let tile_range = offset..offset + tlen;
+            if dosum {
+                let ev_dst = &mut chunk.n_event[tile_range.clone()];
+                let ce_dst = &mut chunk.n_censor[tile_range.clone()];
+                let mut en_dst = chunk
+                    .n_enter
+                    .as_deref_mut()
+                    .map(|v| &mut v[tile_range.clone()]);
+                for k in 0..tlen {
+                    let time = q_slice[k];
+                    let (mut ev_acc, mut ce_acc, mut en_acc) = (0.0, 0.0, 0.0);
+                    let mut left = right;
+                    let mut set_left = false;
+                    while right < obs_len && observed[right] <= time {
+                        if !set_left && observed[right] == time {
+                            left = right;
+                            set_left = true;
+                        }
+                        ev_acc += event_src[right];
+                        ce_acc += censor_src[right];
+                        if let Some(en) = enter_src {
+                            en_acc += en[right];
+                        }
+                        right += 1;
+                    }
+                    if !set_left {
+                        left = right;
+                    }
+                    closed_buf[k] = right as u32;
+                    open_buf[k] = (left + 1) as u32;
+                    ev_dst[k].write(ev_acc);
+                    ce_dst[k].write(ce_acc);
+                    if let Some(dst) = en_dst.as_deref_mut() {
+                        dst[k].write(en_acc);
+                    }
+                }
+            } else {
+                for (k, &time) in q_slice.iter().enumerate() {
+                    while right < obs_len && observed[right] < time {
+                        right += 1;
+                    }
+                    let left = right;
+                    while right < obs_len && observed[right] == time {
+                        right += 1;
+                    }
+                    closed_buf[k] = right as u32;
+                    open_buf[k] = (left + 1) as u32;
+                }
+            }
+            let cl = &closed_buf[..tlen];
+            let op = &open_buf[..tlen];
+            let nz = cl.partition_point(|&i| i == 0);
+
+            write_select_uninit(
+                &mut chunk.surv[tile_range.clone()],
+                surv_src,
+                1.0,
+                has_origin,
+                cl,
+                nz,
+            );
+            write_select_uninit(
+                &mut chunk.cumhaz[tile_range.clone()],
+                cumhaz_src,
+                0.0,
+                has_origin,
+                cl,
+                nz,
+            );
+            if let (Some(dst), Some(src)) = (&mut chunk.std_err, se_src) {
+                let dst = &mut dst[tile_range.clone()];
+                if logse {
+                    let first_prod = if has_origin {
+                        src[0] * surv_src[0]
+                    } else {
+                        0.0
+                    };
+                    for slot in &mut dst[..nz] {
+                        slot.write(first_prod);
+                    }
+                    if nz < tlen {
+                        let surv_tile = &chunk.surv[tile_range.clone()];
+                        assert!(cl[nz] >= 1 && (cl[tlen - 1] as usize) <= src.len());
+                        for k in nz..tlen {
+                            let idx = cl[k] as usize - 1;
+                            // SAFETY: `surv_tile[k]` was initialized above and `idx < src.len()`.
+                            let sv = unsafe { surv_tile[k].assume_init() };
+                            let se = unsafe { *src.get_unchecked(idx) };
+                            dst[k].write(se * sv);
+                        }
+                    }
+                } else {
+                    write_select_uninit(dst, src, 0.0, has_origin, cl, nz);
+                }
+            }
+            for (dst, src, init) in [
+                (&mut chunk.std_chaz, chaz_se_src, 0.0),
+                (&mut chunk.lower, lower_src, 1.0),
+                (&mut chunk.upper, upper_src, 1.0),
+            ] {
+                if let (Some(dst), Some(src)) = (dst, src) {
+                    write_select_uninit(
+                        &mut dst[tile_range.clone()],
+                        src,
+                        init,
+                        has_origin,
+                        cl,
+                        nz,
+                    );
+                }
+            }
+            {
+                let dst = &mut chunk.n_risk[tile_range.clone()];
+                let in_bounds = op.partition_point(|&i| (i as usize) <= obs_len);
+                if in_bounds > 0 {
+                    assert!(op[0] >= 1 && (op[in_bounds - 1] as usize) <= risk_src.len());
+                    for (slot, &i) in dst[..in_bounds].iter_mut().zip(&op[..in_bounds]) {
+                        // SAFETY: `op` is non-decreasing with `1 <= i <= risk_src.len()`.
+                        slot.write(unsafe { *risk_src.get_unchecked(i as usize - 1) });
+                    }
+                }
+                for slot in &mut dst[in_bounds..] {
+                    slot.write(0.0);
+                }
+            }
+            if !dosum {
+                write_select_uninit(
+                    &mut chunk.n_event[tile_range.clone()],
+                    event_src,
+                    0.0,
+                    has_origin,
+                    cl,
+                    nz,
+                );
+                write_select_uninit(
+                    &mut chunk.n_censor[tile_range.clone()],
+                    censor_src,
+                    0.0,
+                    has_origin,
+                    cl,
+                    nz,
+                );
+                if let (Some(dst), Some(src)) = (&mut chunk.n_enter, enter_src) {
+                    write_select_uninit(&mut dst[tile_range], src, 0.0, has_origin, cl, nz);
+                }
+            }
+            offset += tlen;
+        }
+    };
+
+    macro_rules! take_uninit {
+        ($rem:ident, $len:expr) => {{
+            let (h, t) = $rem.split_at_mut($len);
+            $rem = t;
+            h
+        }};
+    }
+
+    {
+        let mut surv_rem = &mut out.surv.spare_capacity_mut()[..m];
+        let mut cumhaz_rem = &mut out.cumhaz.spare_capacity_mut()[..m];
+        let mut risk_rem = &mut out.n_risk.spare_capacity_mut()[..m];
+        let mut event_rem = &mut out.n_event.spare_capacity_mut()[..m];
+        let mut censor_rem = &mut out.n_censor.spare_capacity_mut()[..m];
+        let mut se_rem = out
+            .std_err
+            .as_mut()
+            .map(|v| &mut v.spare_capacity_mut()[..m]);
+        let mut chaz_se_rem = out
+            .std_chaz
+            .as_mut()
+            .map(|v| &mut v.spare_capacity_mut()[..m]);
+        let mut lower_rem = out.lower.as_mut().map(|v| &mut v.spare_capacity_mut()[..m]);
+        let mut upper_rem = out.upper.as_mut().map(|v| &mut v.spare_capacity_mut()[..m]);
+        let mut enter_rem = out
+            .n_enter
+            .as_mut()
+            .map(|v| &mut v.spare_capacity_mut()[..m]);
+
+        if m >= 8_192 && rayon::current_num_threads() > 1 {
+            let n_chunks = (rayon::current_num_threads() * 3).min(m / 2048).max(2);
+            let chunk_size = m.div_ceil(n_chunks);
+            let mut chunks = Vec::with_capacity(n_chunks);
+            let mut q_start = 0usize;
+            while q_start < m {
+                let take = (m - q_start).min(chunk_size);
+                chunks.push(DenseChunkOut {
+                    q_start,
+                    surv: take_uninit!(surv_rem, take),
+                    cumhaz: take_uninit!(cumhaz_rem, take),
+                    n_risk: take_uninit!(risk_rem, take),
+                    n_event: take_uninit!(event_rem, take),
+                    n_censor: take_uninit!(censor_rem, take),
+                    std_err: split_opt_uninit(&mut se_rem, take),
+                    std_chaz: split_opt_uninit(&mut chaz_se_rem, take),
+                    lower: split_opt_uninit(&mut lower_rem, take),
+                    upper: split_opt_uninit(&mut upper_rem, take),
+                    n_enter: split_opt_uninit(&mut enter_rem, take),
+                });
+                q_start += take;
+            }
+            chunks.into_par_iter().for_each(|chunk| {
+                let q0 = chunk.q_start;
+                let init_right = if q0 == 0 {
+                    0
+                } else if dosum {
+                    observed.partition_point(|&v| v <= queries[q0 - 1])
+                } else {
+                    observed.partition_point(|&v| v < queries[q0])
+                };
+                process_chunk(chunk, init_right);
+            });
+        } else {
+            process_chunk(
+                DenseChunkOut {
+                    q_start: 0,
+                    surv: surv_rem,
+                    cumhaz: cumhaz_rem,
+                    n_risk: risk_rem,
+                    n_event: event_rem,
+                    n_censor: censor_rem,
+                    std_err: se_rem,
+                    std_chaz: chaz_se_rem,
+                    lower: lower_rem,
+                    upper: upper_rem,
+                    n_enter: enter_rem,
+                },
+                0,
+            );
+        }
+    }
+
+    // SAFETY: Every element in `old_len..old_len + m` across all output vectors was
+    // initialized by `process_chunk` above (`f64` is `Copy`).
+    unsafe {
+        let new_len = old_len + m;
+        for v in [
+            &mut out.surv,
+            &mut out.cumhaz,
+            &mut out.n_risk,
+            &mut out.n_event,
+            &mut out.n_censor,
+        ] {
+            v.set_len(new_len);
+        }
+        for v in [
+            &mut out.std_err,
+            &mut out.std_chaz,
+            &mut out.lower,
+            &mut out.upper,
+            &mut out.n_enter,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            v.set_len(new_len);
+        }
+    }
+}
+
+#[cfg(test)]
 fn summary_time_indices(
     observed: &[f64],
     times: &[f64],
     ordered: bool,
+    _strictly_increasing: bool,
 ) -> (Vec<usize>, Vec<usize>) {
-    let mut closed = Vec::with_capacity(times.len());
-    let mut open = Vec::with_capacity(times.len());
+    let (closed, open) = summary_time_indices_u32(observed, times, ordered);
+    (
+        closed.into_iter().map(|i| i as usize).collect(),
+        open.into_iter().map(|i| i as usize).collect(),
+    )
+}
+
+fn summary_time_indices_u32(
+    observed: &[f64],
+    times: &[f64],
+    ordered: bool,
+) -> (Vec<u32>, Vec<u32>) {
     let depth = observed.len().max(2).ilog2() as usize;
     if ordered && times.len() > observed.len() / depth {
-        let mut right = 0;
-        let mut left = 0;
+        let mut closed = Vec::with_capacity(times.len());
+        let mut open = Vec::with_capacity(times.len());
+        let (mut right, mut left) = (0usize, 0usize);
         let mut previous = None;
         for &time in times {
             if previous != Some(time) {
@@ -644,14 +1231,16 @@ fn summary_time_indices(
                 }
                 previous = Some(time);
             }
-            closed.push(right);
-            open.push(left + 1);
+            closed.push(right as u32);
+            open.push((left + 1) as u32);
         }
-    } else {
-        for &time in times {
-            closed.push(find_interval(observed, time, false));
-            open.push(1 + find_interval(observed, time, true));
-        }
+        return (closed, open);
+    }
+    let mut closed = Vec::with_capacity(times.len());
+    let mut open = Vec::with_capacity(times.len());
+    for &time in times {
+        closed.push(find_interval(observed, time, false) as u32);
+        open.push((1 + find_interval(observed, time, true)) as u32);
     }
     (closed, open)
 }
@@ -1187,7 +1776,7 @@ mod tests {
                 (&reversed, false),
                 (&vec![-4.0, 0.0, 10000.0], true),
             ] {
-                let (closed, open) = summary_time_indices(&observed, times, ordered);
+                let (closed, open) = summary_time_indices(&observed, times, ordered, false);
                 for ((&time, &closed), &open) in times.iter().zip(&closed).zip(&open) {
                     assert_eq!(closed, find_interval(&observed, time, false));
                     assert_eq!(open, 1 + find_interval(&observed, time, true));
@@ -1349,5 +1938,134 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn survmean_infinite_endpoint_with_censoring_produces_nan_se() {
+        // Two-stratum `RmeanOption::Common` gives curve 0 a finite curve with
+        // `end_time == +inf`, so `tail == +inf` and `tail * tail * 0.0 = NaN`
+        // across both serial and parallel (`>= 16_384`) paths and `scale` values.
+        for (time0, status0) in [
+            (vec![1.0, 2.0], vec![0, 0]),
+            (vec![1.0, 2.0], vec![1, 0]),
+            ((1..=17_000).map(|i| i as f64).collect(), vec![0; 17_000]),
+            (
+                (1..=17_000).map(|i| i as f64).collect(),
+                (1..=17_000).map(|i| i32::from(i == 1)).collect(),
+            ),
+        ] {
+            let n0 = time0.len();
+            let mut time = time0;
+            let mut status = status0;
+            time.extend([1.0, f64::INFINITY]);
+            status.extend([0, 0]);
+            let mut strata = vec![0i32; n0];
+            strata.extend([1, 1]);
+            let data =
+                SurvfitKMData::try_new(None, time, status, None, Some(strata), None, None).unwrap();
+            let fit = survfitkm(&data, &SurvfitKMOptions::default()).unwrap();
+            for scale in [1.0, 2.0] {
+                let table = survmean(&fit, scale, RmeanOption::Common).unwrap();
+                assert_eq!(table.rmean.as_ref().unwrap()[0], f64::INFINITY);
+                assert!(
+                    table.se_rmean.as_ref().unwrap()[0].is_nan(),
+                    "expected NaN se_rmean for finite curve with end_time=+inf (n={n0}, scale={scale})"
+                );
+                assert!(table.rmean.as_ref().unwrap()[1].is_nan());
+                assert!(table.se_rmean.as_ref().unwrap()[1].is_nan());
+            }
+        }
+
+        // Single curve whose own last time is `+inf` (`end_time - time[last] = NaN`).
+        for (time, status) in [
+            (vec![1.0, 2.0, f64::INFINITY], vec![0, 0, 0]),
+            (vec![1.0, 2.0, f64::INFINITY], vec![1, 0, 0]),
+            (
+                (1..=17_000)
+                    .map(|i| if i == 17_000 { f64::INFINITY } else { i as f64 })
+                    .collect(),
+                (1..=17_000).map(|i| i32::from(i == 1)).collect(),
+            ),
+        ] {
+            let data = SurvfitKMData::right_censored(time, status).unwrap();
+            let fit = survfitkm(&data, &SurvfitKMOptions::default()).unwrap();
+            for option in [RmeanOption::Common, RmeanOption::Individual] {
+                let table = survmean(&fit, 1.0, option).unwrap();
+                assert!(table.rmean.as_ref().unwrap()[0].is_nan());
+                assert!(table.se_rmean.as_ref().unwrap()[0].is_nan());
+            }
+        }
+
+        // Huge finite truncation time where `tail * tail` overflows to `+inf`.
+        let data = SurvfitKMData::right_censored(vec![1.0, 2.0], vec![0, 0]).unwrap();
+        let fit = survfitkm(&data, &SurvfitKMOptions::default()).unwrap();
+        let table = survmean(&fit, 1.0, RmeanOption::At(1e200)).unwrap();
+        assert!(table.rmean.as_ref().unwrap()[0].is_finite());
+        assert!(table.se_rmean.as_ref().unwrap()[0].is_nan());
+    }
+
+    #[test]
+    fn dense_increasing_summary_parallel_matches_serial_across_options() {
+        let n = 20_000;
+        let start: Vec<f64> = (0..n).map(|i| (i % 5) as f64 * 0.25).collect();
+        let time: Vec<f64> = (0..n)
+            .map(|i| (i % 5) as f64 * 0.25 + (i as f64 + 1.0) * 0.5)
+            .collect();
+        let status: Vec<i32> = (0..n).map(|i| i32::from(i % 3 != 0)).collect();
+        let strata: Vec<i32> = (0..n).map(|i| i % 2).collect();
+        let data =
+            SurvfitKMData::try_new(Some(start), time, status, None, Some(strata), None, None)
+                .unwrap();
+        let fit = survfitkm(
+            &data,
+            &SurvfitKMOptions {
+                entry: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let queries: Vec<f64> = (0..16_000).map(|i| -1.0 + i as f64 * 0.7).collect();
+        let single_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        for (extend, dosum) in [
+            (true, Some(true)),
+            (true, Some(false)),
+            (false, Some(true)),
+            (false, Some(false)),
+        ] {
+            let par = summary_survfit_times_with_counts(&fit, &queries, extend, dosum).unwrap();
+            let ser = single_pool
+                .install(|| summary_survfit_times_with_counts(&fit, &queries, extend, dosum))
+                .unwrap();
+            let assert_bits = |a: &[f64], b: &[f64]| {
+                assert_eq!(a.len(), b.len());
+                for (&x, &y) in a.iter().zip(b) {
+                    assert_eq!(x.to_bits(), y.to_bits());
+                }
+            };
+            let assert_opt_bits = |a: &Option<Vec<f64>>, b: &Option<Vec<f64>>| {
+                assert_eq!(a.is_some(), b.is_some());
+                if let (Some(av), Some(bv)) = (a, b) {
+                    assert_bits(av, bv);
+                }
+            };
+            assert_bits(&par.time, &ser.time);
+            assert_eq!(par.strata, ser.strata);
+            assert_bits(&par.n_risk, &ser.n_risk);
+            assert_bits(&par.n_event, &ser.n_event);
+            assert_bits(&par.n_censor, &ser.n_censor);
+            assert_opt_bits(&par.n_enter, &ser.n_enter);
+            assert_bits(&par.surv, &ser.surv);
+            assert_bits(&par.cumhaz, &ser.cumhaz);
+            assert_opt_bits(&par.std_err, &ser.std_err);
+            assert_opt_bits(&par.std_chaz, &ser.std_chaz);
+            assert_opt_bits(&par.lower, &ser.lower);
+            assert_opt_bits(&par.upper, &ser.upper);
+        }
+        let mut with_nan = queries;
+        with_nan[12_000] = f64::NAN;
+        assert!(summary_survfit_times_with_counts(&fit, &with_nan, true, Some(true)).is_err());
     }
 }

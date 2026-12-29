@@ -1,10 +1,14 @@
-use crate::core::strata_order::order_within_strata;
 use crate::error::SurvivalResult;
 use crate::internal::typed_inputs::SurvivalData;
 use crate::internal::validation::validate_binary_i32;
 use crate::regression::TieMethod;
-use crate::scoring::{gather_rows, scatter_rows, validate_score_inputs};
+use crate::scoring::{
+    apply_score_death_group, bucket_rows_by_strata, f64_total_key, gather_rows,
+    order_by_stratum_time_status, scatter_rows, scatter_stratum_blocks, sorted_strata_ranges,
+    validate_score_inputs,
+};
 use ndarray::{Array2, ArrayView2};
+use rayon::prelude::*;
 
 pub fn coxscore2(
     survival: &SurvivalData,
@@ -41,14 +45,74 @@ pub(crate) fn coxscore2_rows(
     strata: &[i32],
     method: TieMethod,
 ) -> Array2<f64> {
-    let order = order_within_strata(strata, |a, b| {
-        time[a]
-            .total_cmp(&time[b])
-            .then_with(|| status[b].cmp(&status[a]))
-    });
+    let n = time.len();
+    let nvar = covariates.ncols();
+    if (4096..(1 << 31)).contains(&n)
+        && let Some(groups) = bucket_rows_by_strata(strata)
+    {
+        let covar_std = covariates.as_standard_layout();
+        let covar_src = covar_std.as_slice().expect("standard layout is contiguous");
+        let per_stratum: Vec<(Vec<usize>, Vec<f64>)> = groups
+            .into_par_iter()
+            .map(|rows| {
+                let m = rows.len();
+                let mut keys: Vec<(u64, u32)> = rows
+                    .iter()
+                    .map(|&r| {
+                        let cens_bit = ((1 - status[r]) as u32) << 31;
+                        (f64_total_key(time[r]), cens_bit | (r as u32))
+                    })
+                    .collect();
+                if m >= 8192 {
+                    keys.par_sort_unstable();
+                } else {
+                    keys.sort_unstable();
+                }
+                let ord_s: Vec<usize> = keys
+                    .into_iter()
+                    .map(|(_, packed)| (packed & 0x7fff_ffff) as usize)
+                    .collect();
+                let res_s = run_coxscore2_subset(
+                    &ord_s, time, status, covar_src, score, weights, nvar, method,
+                );
+                (ord_s, res_s)
+            })
+            .collect();
+        return scatter_stratum_blocks(n, nvar, per_stratum);
+    }
+
+    let order = order_by_stratum_time_status(strata, time, status);
     coxscore2_rows_ordered(
         &order, time, status, covariates, score, weights, strata, method,
     )
+}
+
+fn run_coxscore2_subset(
+    ord_s: &[usize],
+    time: &[f64],
+    status: &[i32],
+    covar_src: &[f64],
+    score: &[f64],
+    weights: &[f64],
+    nvar: usize,
+    method: TieMethod,
+) -> Vec<f64> {
+    let m = ord_s.len();
+    let mut t_s = Vec::with_capacity(m);
+    let mut st_s = Vec::with_capacity(m);
+    let mut sc_s = Vec::with_capacity(m);
+    let mut w_s = Vec::with_capacity(m);
+    let mut x_s = vec![0.0; m * nvar];
+    for (pos, &row) in ord_s.iter().enumerate() {
+        t_s.push(time[row]);
+        st_s.push(status[row]);
+        sc_s.push(score[row]);
+        w_s.push(weights[row]);
+        x_s[pos * nvar..(pos + 1) * nvar].copy_from_slice(&covar_src[row * nvar..(row + 1) * nvar]);
+    }
+    let mut res_s = vec![0.0; m * nvar];
+    coxscore2_stratum(&t_s, &st_s, &x_s, &sc_s, &w_s, nvar, method, &mut res_s);
+    res_s
 }
 
 /// [`coxscore2_rows`] for rows already in its (stratum, time, status
@@ -64,13 +128,34 @@ pub(crate) fn coxscore2_rows_ordered(
     strata: &[i32],
     method: TieMethod,
 ) -> Array2<f64> {
+    let n = order.len();
+    let nvar = covariates.ncols();
+    if n == 0 {
+        return Array2::zeros((0, nvar));
+    }
+    let sorted_strata: Vec<i32> = order.iter().map(|&i| strata[i]).collect();
+    let ranges = sorted_strata_ranges(&sorted_strata);
+    if ranges.len() >= 2 && n >= 4096 {
+        let covar_std = covariates.as_standard_layout();
+        let covar_src = covar_std.as_slice().expect("standard layout is contiguous");
+        let per_stratum: Vec<(&[usize], Vec<f64>)> = ranges
+            .into_par_iter()
+            .map(|range| {
+                let ord_s = &order[range];
+                let res_s = run_coxscore2_subset(
+                    ord_s, time, status, covar_src, score, weights, nvar, method,
+                );
+                (ord_s, res_s)
+            })
+            .collect();
+        return scatter_stratum_blocks(n, nvar, per_stratum);
+    }
+
     let sorted_time: Vec<f64> = order.iter().map(|&i| time[i]).collect();
     let sorted_status: Vec<i32> = order.iter().map(|&i| status[i]).collect();
-    let sorted_strata: Vec<i32> = order.iter().map(|&i| strata[i]).collect();
     let sorted_score: Vec<f64> = order.iter().map(|&i| score[i]).collect();
     let sorted_weights: Vec<f64> = order.iter().map(|&i| weights[i]).collect();
     let sorted_covar = gather_rows(covariates, order);
-
     let sorted = coxscore2_sorted(
         &sorted_time,
         &sorted_status,
@@ -98,105 +183,113 @@ pub(crate) fn coxscore2_sorted(
     if n == 0 {
         return resid;
     }
+    let covar_std = covar.as_standard_layout();
+    let covar_flat = covar_std.as_slice().expect("standard layout is contiguous");
+    let resid_flat = resid.as_slice_mut().expect("zeros are contiguous");
+    for range in sorted_strata_ranges(strata) {
+        let (s, e) = (range.start, range.end);
+        coxscore2_stratum(
+            &time[s..e],
+            &status[s..e],
+            &covar_flat[s * nvar..e * nvar],
+            &score[s..e],
+            &weights[s..e],
+            nvar,
+            method,
+            &mut resid_flat[s * nvar..e * nvar],
+        );
+    }
+    resid
+}
+
+fn coxscore2_stratum(
+    time: &[f64],
+    status: &[i32],
+    covar_flat: &[f64],
+    score: &[f64],
+    weights: &[f64],
+    nvar: usize,
+    method: TieMethod,
+    resid_flat: &mut [f64],
+) {
+    let n = time.len();
+    if n == 0 {
+        return;
+    }
     let mut a = vec![0.0; nvar];
     let mut a2 = vec![0.0; nvar];
     let mut xhaz = vec![0.0; nvar];
+    let mut xbar = vec![0.0; nvar];
     let mut mh2 = vec![0.0; nvar];
     let mut mh3 = vec![0.0; nvar];
     let mut denom = 0.0;
     let mut cumhaz = 0.0;
-    let mut stratastart = n - 1;
-    let mut currentstrata = strata[n - 1];
 
-    let mut i = n as isize - 1;
-    while i >= 0 {
-        let newtime = time[i as usize];
-        let mut deaths = 0.0;
+    let mut i = n;
+    while i > 0 {
+        let newtime = time[i - 1];
+        let mut deaths = 0usize;
         let mut e_denom = 0.0;
         let mut meanwt = 0.0;
-        let mut group_size = 0;
+        let group_end = i;
         a2.fill(0.0);
-        while i >= 0 {
-            let row = i as usize;
-            if time[row] != newtime || strata[row] != currentstrata {
-                break;
-            }
-            group_size += 1;
-            let risk = score[row] * weights[row];
+        while i > 0 && time[i - 1] == newtime {
+            i -= 1;
+            let row = i;
+            let sc = score[row];
+            let risk = sc * weights[row];
             denom += risk;
+            let c_row = &covar_flat[row * nvar..(row + 1) * nvar];
+            let r_row = &mut resid_flat[row * nvar..(row + 1) * nvar];
             for j in 0..nvar {
-                resid[[row, j]] = score[row] * (covar[[row, j]] * cumhaz - xhaz[j]);
-                a[j] += risk * covar[[row, j]];
+                let x = c_row[j];
+                r_row[j] = sc * (x * cumhaz - xhaz[j]);
+                a[j] += risk * x;
             }
             if status[row] == 1 {
-                deaths += 1.0;
+                deaths += 1;
                 e_denom += risk;
                 meanwt += weights[row];
                 for j in 0..nvar {
-                    a2[j] += risk * covar[[row, j]];
-                }
-            }
-            i -= 1;
-        }
-        let group_start = (i + 1) as usize;
-        let group_end = group_start + group_size;
-        let death_rows = || (group_start..group_end).filter(|&k| status[k] == 1);
-
-        if deaths > 0.0 {
-            if deaths < 2.0 || !method.is_efron() {
-                let hazard = meanwt / denom;
-                cumhaz += hazard;
-                for j in 0..nvar {
-                    let xbar = a[j] / denom;
-                    xhaz[j] += xbar * hazard;
-                    for k in death_rows() {
-                        resid[[k, j]] += covar[[k, j]] - xbar;
-                    }
-                }
-            } else {
-                meanwt /= deaths;
-                let mut mh1 = 0.0;
-                mh2.fill(0.0);
-                mh3.fill(0.0);
-                for dd in 0..deaths as usize {
-                    let downwt = dd as f64 / deaths;
-                    let temp = denom - downwt * e_denom;
-                    let hazard = meanwt / temp;
-                    cumhaz += hazard;
-                    mh1 += hazard * downwt;
-                    for j in 0..nvar {
-                        let xbar = (a[j] - downwt * a2[j]) / temp;
-                        xhaz[j] += xbar * hazard;
-                        mh2[j] += xbar * hazard * downwt;
-                        mh3[j] += xbar / deaths;
-                    }
-                }
-                for k in death_rows() {
-                    for j in 0..nvar {
-                        resid[[k, j]] +=
-                            (covar[[k, j]] - mh3[j]) + score[k] * (covar[[k, j]] * mh1 - mh2[j]);
-                    }
+                    a2[j] += risk * c_row[j];
                 }
             }
         }
+        let group_start = i;
 
-        if i < 0 || strata[i as usize] != currentstrata {
-            for k in group_start..=stratastart {
-                for j in 0..nvar {
-                    resid[[k, j]] += score[k] * (xhaz[j] - covar[[k, j]] * cumhaz);
-                }
-            }
-            denom = 0.0;
-            cumhaz = 0.0;
-            a.fill(0.0);
-            xhaz.fill(0.0);
-            if i >= 0 {
-                stratastart = i as usize;
-                currentstrata = strata[i as usize];
-            }
+        if deaths > 0 {
+            apply_score_death_group(
+                group_start,
+                group_end,
+                deaths,
+                meanwt,
+                denom,
+                e_denom,
+                method,
+                status,
+                covar_flat,
+                score,
+                nvar,
+                &a,
+                &a2,
+                &mut cumhaz,
+                &mut xhaz,
+                &mut xbar,
+                &mut mh2,
+                &mut mh3,
+                resid_flat,
+            );
         }
     }
-    resid
+
+    for k in 0..n {
+        let sc = score[k];
+        let c_row = &covar_flat[k * nvar..(k + 1) * nvar];
+        let r_row = &mut resid_flat[k * nvar..(k + 1) * nvar];
+        for j in 0..nvar {
+            r_row[j] += sc * (xhaz[j] - c_row[j] * cumhaz);
+        }
+    }
 }
 
 #[cfg(test)]

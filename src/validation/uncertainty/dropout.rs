@@ -94,66 +94,72 @@ fn validate_probability_prediction_cube(
 pub fn mc_dropout_uncertainty(predictions: Vec<Vec<Vec<f64>>>) -> PyResult<UncertaintyResult> {
     let (n_samples, n_obs, n_times) = validate_probability_prediction_cube(&predictions)?;
 
-    let mean_prediction: Vec<Vec<f64>> = (0..n_obs)
+    let inv_samples = 1.0 / n_samples as f64;
+    let inv_times = 1.0 / n_times as f64;
+
+    type ObsDropoutStats = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, f64, f64);
+    let per_obs: Vec<ObsDropoutStats> = (0..n_obs)
         .into_par_iter()
         .map(|i| {
-            (0..n_times)
-                .map(|t| predictions.iter().map(|p| p[i][t]).sum::<f64>() / n_samples as f64)
-                .collect()
+            let mut mean_row = vec![0.0; n_times];
+            let mut std_row = vec![0.0; n_times];
+            let mut lower_row = vec![0.0; n_times];
+            let mut upper_row = vec![0.0; n_times];
+
+            for p in &predictions {
+                let src = &p[i];
+                for t in 0..n_times {
+                    mean_row[t] += src[t];
+                }
+            }
+            for m in &mut mean_row {
+                *m *= inv_samples;
+            }
+            for p in &predictions {
+                let src = &p[i];
+                for t in 0..n_times {
+                    let diff = src[t] - mean_row[t];
+                    std_row[t] += diff * diff;
+                }
+            }
+
+            let mut epistemic_sum = 0.0;
+            let mut aleatoric_sum = 0.0;
+            for t in 0..n_times {
+                let m = mean_row[t];
+                let s = (std_row[t] * inv_samples).sqrt();
+                std_row[t] = s;
+                lower_row[t] = (m - NORMAL_CI_Z_SCORE * s).clamp(0.0, 1.0);
+                upper_row[t] = (m + NORMAL_CI_Z_SCORE * s).clamp(0.0, 1.0);
+                epistemic_sum += s;
+                aleatoric_sum += m * (1.0 - m);
+            }
+
+            (
+                mean_row,
+                std_row,
+                lower_row,
+                upper_row,
+                epistemic_sum * inv_times,
+                (aleatoric_sum * inv_times).sqrt(),
+            )
         })
         .collect();
 
-    let std_prediction: Vec<Vec<f64>> = (0..n_obs)
-        .into_par_iter()
-        .map(|i| {
-            (0..n_times)
-                .map(|t| {
-                    let mean = mean_prediction[i][t];
-                    let var: f64 = predictions
-                        .iter()
-                        .map(|p| (p[i][t] - mean).powi(2))
-                        .sum::<f64>()
-                        / n_samples as f64;
-                    var.sqrt()
-                })
-                .collect()
-        })
-        .collect();
-
-    let lower_ci: Vec<Vec<f64>> = mean_prediction
-        .iter()
-        .zip(std_prediction.iter())
-        .map(|(m, s)| {
-            m.iter()
-                .zip(s.iter())
-                .map(|(&mi, &si)| (mi - NORMAL_CI_Z_SCORE * si).clamp(0.0, 1.0))
-                .collect()
-        })
-        .collect();
-
-    let upper_ci: Vec<Vec<f64>> = mean_prediction
-        .iter()
-        .zip(std_prediction.iter())
-        .map(|(m, s)| {
-            m.iter()
-                .zip(s.iter())
-                .map(|(&mi, &si)| (mi + NORMAL_CI_Z_SCORE * si).clamp(0.0, 1.0))
-                .collect()
-        })
-        .collect();
-
-    let epistemic_uncertainty: Vec<f64> = std_prediction
-        .iter()
-        .map(|s| s.iter().sum::<f64>() / s.len() as f64)
-        .collect();
-
-    let aleatoric_uncertainty: Vec<f64> = mean_prediction
-        .iter()
-        .map(|m| {
-            let var: f64 = m.iter().map(|&mi| mi * (1.0 - mi)).sum::<f64>() / m.len() as f64;
-            var.sqrt()
-        })
-        .collect();
+    let mut mean_prediction = Vec::with_capacity(n_obs);
+    let mut std_prediction = Vec::with_capacity(n_obs);
+    let mut lower_ci = Vec::with_capacity(n_obs);
+    let mut upper_ci = Vec::with_capacity(n_obs);
+    let mut epistemic_uncertainty = Vec::with_capacity(n_obs);
+    let mut aleatoric_uncertainty = Vec::with_capacity(n_obs);
+    for (m, s, l, u, ep, al) in per_obs {
+        mean_prediction.push(m);
+        std_prediction.push(s);
+        lower_ci.push(l);
+        upper_ci.push(u);
+        epistemic_uncertainty.push(ep);
+        aleatoric_uncertainty.push(al);
+    }
 
     Ok(UncertaintyResult {
         mean_prediction,

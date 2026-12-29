@@ -103,13 +103,11 @@ impl TimeAwareEmbedding {
     }
 
     fn forward(&self, x: Tensor<3>, mask: Tensor<3>, time_delta: Tensor<3>) -> Tensor<3> {
-        let [batch_size, max_seq_len, n_features] = x.dims();
+        let [batch_size, max_seq_len, _n_features] = x.dims();
         let device = x.device();
 
-        let mut embedded: Tensor<4> = Tensor::zeros(
-            [batch_size, max_seq_len, n_features, self.embedding_dim],
-            &device,
-        );
+        let mut summed: Tensor<3> =
+            Tensor::zeros([batch_size, max_seq_len, self.embedding_dim], &device);
 
         for f in 0..self.n_features {
             let x_f: Tensor<3> = x.clone().slice([0..batch_size, 0..max_seq_len, f..f + 1]);
@@ -154,29 +152,9 @@ impl TimeAwareEmbedding {
             let mask_inv: Tensor<3> = mask_3d.clone().neg().add_scalar(1.0);
 
             let feature_emb: Tensor<3> = decayed_proj * mask_3d + missing_emb_3d * mask_inv;
-
-            for b in 0..batch_size {
-                for t in 0..max_seq_len {
-                    for d in 0..self.embedding_dim {
-                        let val_tensor = feature_emb.clone().slice([b..b + 1, t..t + 1, d..d + 1]);
-                        let val_data = val_tensor.into_data();
-                        let val_vec: Vec<f32> = val_data.try_to_vec().unwrap_or_default();
-                        if !val_vec.is_empty() {
-                            let update_data = burn::tensor::TensorData::new(val_vec, [1, 1, 1, 1]);
-                            let update_tensor: Tensor<4> = Tensor::from_data(update_data, &device);
-                            embedded = embedded.slice_assign(
-                                [b..b + 1, t..t + 1, f..f + 1, d..d + 1],
-                                update_tensor,
-                            );
-                        }
-                    }
-                }
-            }
+            summed = summed + feature_emb.detach();
         }
 
-        let summed_4d: Tensor<4> = embedded.sum_dim(2);
-        let [b, s, _, e] = summed_4d.dims();
-        let summed: Tensor<3> = summed_4d.reshape([b, s, e]);
         summed
     }
 }
@@ -407,7 +385,14 @@ impl TracerNetwork {
             hidden = layer.forward(hidden, training);
         }
 
-        let mut pooled = Vec::with_capacity(batch_size);
+        let hidden_vec: Vec<f32> = hidden
+            .without_autodiff()
+            .into_data()
+            .try_to_vec()
+            .unwrap_or_else(|_| vec![0.0; batch_size * max_seq_len * self.embedding_dim]);
+
+        let emb_dim = self.embedding_dim;
+        let mut pooled_flat = vec![0.0f32; batch_size * emb_dim];
         for i in 0..batch_size {
             let seq_len = seq_lengths
                 .get(i)
@@ -415,22 +400,22 @@ impl TracerNetwork {
                 .unwrap_or(max_seq_len)
                 .min(max_seq_len);
             if seq_len == 0 {
-                pooled.push(vec![0.0f32; self.embedding_dim]);
-            } else {
-                let seq_slice: Tensor<2> = hidden
-                    .clone()
-                    .slice([i..i + 1, 0..seq_len, 0..self.embedding_dim])
-                    .reshape([seq_len, self.embedding_dim]);
-                let mean_pooled: Tensor<1> = seq_slice.mean_dim(0).reshape([self.embedding_dim]);
-                let data = mean_pooled.into_data();
-                let vec: Vec<f32> = data
-                    .try_to_vec()
-                    .unwrap_or_else(|_| vec![0.0; self.embedding_dim]);
-                pooled.push(vec);
+                continue;
+            }
+            let dst = &mut pooled_flat[i * emb_dim..(i + 1) * emb_dim];
+            let sample_base = i * max_seq_len * emb_dim;
+            for t in 0..seq_len {
+                let src = &hidden_vec[sample_base + t * emb_dim..sample_base + (t + 1) * emb_dim];
+                for (d_val, &s_val) in dst.iter_mut().zip(src.iter()) {
+                    *d_val += s_val;
+                }
+            }
+            let inv_len = 1.0 / seq_len as f32;
+            for d_val in dst.iter_mut() {
+                *d_val *= inv_len;
             }
         }
 
-        let pooled_flat: Vec<f32> = pooled.into_iter().flatten().collect();
         let pooled_data =
             burn::tensor::TensorData::new(pooled_flat, [batch_size, self.embedding_dim]);
         let pooled_tensor: Tensor<2> = Tensor::from_data(pooled_data, &device);

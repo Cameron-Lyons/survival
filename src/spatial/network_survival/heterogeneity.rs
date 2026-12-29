@@ -1,4 +1,3 @@
-
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct NetworkHeterogeneityResult {
@@ -33,231 +32,210 @@ pub fn network_heterogeneity_survival(
     }
 
     let k = n_communities.unwrap_or(3);
-    let (communities, modularity) = detect_communities(&adjacency_matrix, n_nodes, k);
+    if k == 0 {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "n_communities must be positive",
+        ));
+    }
 
-    let mut community_hazard_ratios: Vec<f64> = if k > PARALLEL_THRESHOLD_MEDIUM {
-        (0..k)
-            .into_par_iter()
-            .map(|c| {
-                let mut n_events = 0.0;
-                let mut total_time = 0.0;
-                let mut n_members = 0usize;
-                for i in 0..n {
-                    if communities[i] == c {
-                        n_members += 1;
-                        n_events += event[i] as f64;
-                        total_time += time[i];
-                    }
-                }
-                if n_members == 0 {
-                    1.0
-                } else if total_time > 0.0 {
-                    n_events / total_time
-                } else {
-                    0.0
-                }
-            })
-            .collect()
-    } else {
-        let mut vals = vec![0.0; k];
-        for (c, value) in vals.iter_mut().enumerate().take(k) {
-            let mut n_events = 0.0;
-            let mut total_time = 0.0;
-            let mut n_members = 0usize;
-            for i in 0..n {
-                if communities[i] == c {
-                    n_members += 1;
-                    n_events += event[i] as f64;
-                    total_time += time[i];
-                }
-            }
-            *value = if n_members == 0 {
+    Ok(detach_if_python(move || {
+        let csr = CsrWeighted::from_nonzero_dense(&adjacency_matrix, n_nodes);
+        let (communities, modularity) = detect_communities_csr(&csr, n_nodes, k);
+
+        // Single O(n) pass for community hazard ratios.
+        let mut comm_events = vec![0.0; k];
+        let mut comm_time = vec![0.0; k];
+        let mut comm_members = vec![0usize; k];
+        let mut total_events = 0.0;
+        let mut total_time_all = 0.0;
+        for i in 0..n {
+            let c = communities[i];
+            let ev = event[i] as f64;
+            let ti = time[i];
+            comm_members[c] += 1;
+            comm_events[c] += ev;
+            comm_time[c] += ti;
+            total_events += ev;
+            total_time_all += ti;
+        }
+
+        let overall_rate = total_events / total_time_all;
+        let mut community_hazard_ratios = Vec::with_capacity(k);
+        for c in 0..k {
+            let mut rate = if comm_members[c] == 0 {
                 1.0
-            } else if total_time > 0.0 {
-                n_events / total_time
+            } else if comm_time[c] > 0.0 {
+                comm_events[c] / comm_time[c]
             } else {
                 0.0
             };
+            if overall_rate > 0.0 {
+                rate /= overall_rate;
+            }
+            community_hazard_ratios.push(rate);
         }
-        vals
-    };
 
-    let overall_rate: f64 = event.iter().map(|&e| e as f64).sum::<f64>() / time.iter().sum::<f64>();
-    for hr in community_hazard_ratios.iter_mut() {
-        if overall_rate > 0.0 {
-            *hr /= overall_rate;
+        let within_correlation =
+            compute_within_community_correlation_csr(&time, &event, &communities, &csr, n_nodes);
+        let between_effect =
+            compute_between_community_effect_csr(&time, &event, &communities, &csr, n_nodes);
+        let log_lik =
+            compute_community_loglik(&time, &event, &communities, &community_hazard_ratios);
+
+        NetworkHeterogeneityResult {
+            community_hazard_ratios,
+            within_community_correlation: within_correlation,
+            between_community_effect: between_effect,
+            modularity,
+            community_assignments: communities,
+            log_likelihood: log_lik,
         }
-    }
-
-    let within_correlation = compute_within_community_correlation(
-        &time,
-        &event,
-        &communities,
-        &adjacency_matrix,
-        n_nodes,
-    );
-    let between_effect =
-        compute_between_community_effect(&time, &event, &communities, &adjacency_matrix, n_nodes);
-
-    let log_lik = compute_community_loglik(&time, &event, &communities, &community_hazard_ratios);
-
-    Ok(NetworkHeterogeneityResult {
-        community_hazard_ratios,
-        within_community_correlation: within_correlation,
-        between_community_effect: between_effect,
-        modularity,
-        community_assignments: communities,
-        log_likelihood: log_lik,
-    })
+    }))
 }
 
-fn detect_communities(adjacency: &[f64], n: usize, k: usize) -> (Vec<usize>, f64) {
+fn detect_communities_csr(csr: &CsrWeighted, n: usize, k: usize) -> (Vec<usize>, f64) {
     let mut communities = vec![0; n];
     for (i, community) in communities.iter_mut().enumerate().take(n) {
         *community = i % k;
     }
 
-    let degree: Vec<f64> = (0..n)
-        .map(|i| (0..n).map(|j| adjacency[i * n + j]).sum())
-        .collect();
-    let total_edges: f64 = degree.iter().sum::<f64>() / 2.0;
+    let mut degree = vec![0.0; n];
+    let mut degree_sum = 0.0;
+    for (i, deg_slot) in degree.iter_mut().enumerate().take(n) {
+        let d: f64 = csr.vals[csr.offsets[i]..csr.offsets[i + 1]].iter().sum();
+        *deg_slot = d;
+        degree_sum += d;
+    }
+    let total_edges = degree_sum / 2.0;
+    let two_m = 2.0 * total_edges;
 
-    for _ in 0..50 {
-        let mut changed = false;
-        for i in 0..n {
-            let current_community = communities[i];
-            let mut best_community = current_community;
-            let mut best_delta = 0.0;
+    let mut sum_tot = vec![0.0; k];
+    let mut sum_in_by_c = vec![0.0; k];
 
-            for c in 0..k {
-                if c == current_community {
-                    continue;
+    if total_edges >= 1e-10 {
+        for _ in 0..50 {
+            // Refresh community degree sums cleanly once per outer pass to avoid drift.
+            sum_tot.fill(0.0);
+            for i in 0..n {
+                sum_tot[communities[i]] += degree[i];
+            }
+
+            let mut changed = false;
+            for i in 0..n {
+                let current_community = communities[i];
+                let k_i = degree[i];
+
+                sum_in_by_c.fill(0.0);
+                let start = csr.offsets[i];
+                let end = csr.offsets[i + 1];
+                for edge_idx in start..end {
+                    let j = csr.cols[edge_idx];
+                    sum_in_by_c[communities[j]] += csr.vals[edge_idx];
                 }
 
-                let delta = compute_modularity_delta(
-                    adjacency,
-                    &degree,
-                    &communities,
-                    i,
-                    current_community,
-                    c,
-                    n,
-                    total_edges,
-                );
+                let mut best_community = current_community;
+                let mut best_delta = 0.0;
 
-                if delta > best_delta {
-                    best_delta = delta;
-                    best_community = c;
+                for c in 0..k {
+                    if c == current_community {
+                        continue;
+                    }
+                    let delta = (sum_in_by_c[c] - k_i * sum_tot[c] / two_m) / two_m;
+                    if delta > best_delta {
+                        best_delta = delta;
+                        best_community = c;
+                    }
+                }
+
+                if best_community != current_community {
+                    sum_tot[current_community] -= k_i;
+                    sum_tot[best_community] += k_i;
+                    communities[i] = best_community;
+                    changed = true;
                 }
             }
 
-            if best_community != current_community {
-                communities[i] = best_community;
-                changed = true;
+            if !changed {
+                break;
             }
-        }
-
-        if !changed {
-            break;
         }
     }
 
-    let modularity = compute_modularity(adjacency, &degree, &communities, n, total_edges, k);
-
+    let modularity = compute_modularity_csr(csr, &degree, &communities, n, total_edges, k);
     (communities, modularity)
 }
 
-fn compute_modularity_delta(
-    adjacency: &[f64],
+fn compute_modularity_csr(
+    csr: &CsrWeighted,
     degree: &[f64],
     communities: &[usize],
-    node: usize,
-    _from_community: usize,
-    to_community: usize,
     n: usize,
     total_edges: f64,
+    k: usize,
 ) -> f64 {
     if total_edges < 1e-10 {
         return 0.0;
     }
 
-    let k_i = degree[node];
+    let two_m = 2.0 * total_edges;
+    let mut sum_tot = vec![0.0; k];
+    let mut within_edge_weight = 0.0;
 
-    let mut sum_in = 0.0;
-    let mut sum_tot = 0.0;
-    for j in 0..n {
-        if communities[j] == to_community {
-            sum_in += adjacency[node * n + j];
-            sum_tot += degree[j];
-        }
-    }
-
-    (sum_in - k_i * sum_tot / (2.0 * total_edges)) / (2.0 * total_edges)
-}
-
-fn compute_modularity(
-    adjacency: &[f64],
-    degree: &[f64],
-    communities: &[usize],
-    n: usize,
-    total_edges: f64,
-    _k: usize,
-) -> f64 {
-    if total_edges < 1e-10 {
-        return 0.0;
-    }
-
-    let mut q = 0.0;
     for i in 0..n {
-        for j in 0..n {
-            if communities[i] == communities[j] {
-                q += adjacency[i * n + j] - degree[i] * degree[j] / (2.0 * total_edges);
+        let ci = communities[i];
+        sum_tot[ci] += degree[i];
+        let start = csr.offsets[i];
+        let end = csr.offsets[i + 1];
+        for edge_idx in start..end {
+            if communities[csr.cols[edge_idx]] == ci {
+                within_edge_weight += csr.vals[edge_idx];
             }
         }
     }
 
-    q / (2.0 * total_edges)
+    let expected_within: f64 = sum_tot.iter().map(|&s| s * s).sum::<f64>() / two_m;
+    (within_edge_weight - expected_within) / two_m
 }
 
-fn compute_within_community_correlation(
+fn compute_within_community_correlation_csr(
     time: &[f64],
     event: &[i32],
     communities: &[usize],
-    adjacency: &[f64],
+    csr: &CsrWeighted,
     n: usize,
 ) -> f64 {
+    let eval_node = |i: usize| -> (f64, f64) {
+        let mut local_pairs = 0.0;
+        let mut local_concordant = 0.0;
+        let ci = communities[i];
+        let ti = time[i];
+        let ei = event[i];
+        let start = csr.offsets[i];
+        let end = csr.offsets[i + 1];
+        for edge_idx in start..end {
+            let j = csr.cols[edge_idx];
+            if j > i && csr.vals[edge_idx] > 0.0 && communities[j] == ci {
+                local_pairs += 1.0;
+                if (ti < time[j] && ei == 1) || (time[j] < ti && event[j] == 1) {
+                    local_concordant += 1.0;
+                }
+            }
+        }
+        (local_pairs, local_concordant)
+    };
+
     let (within_pairs, within_concordant) = if n > PARALLEL_THRESHOLD_MEDIUM {
         (0..n)
             .into_par_iter()
-            .map(|i| {
-                let mut local_pairs = 0.0;
-                let mut local_concordant = 0.0;
-                for j in (i + 1)..n {
-                    if communities[i] == communities[j] && adjacency[i * n + j] > 0.0 {
-                        local_pairs += 1.0;
-                        if (time[i] < time[j] && event[i] == 1)
-                            || (time[j] < time[i] && event[j] == 1)
-                        {
-                            local_concordant += 1.0;
-                        }
-                    }
-                }
-                (local_pairs, local_concordant)
-            })
+            .map(eval_node)
             .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1))
     } else {
         let mut pairs = 0.0;
         let mut concordant = 0.0;
         for i in 0..n {
-            for j in (i + 1)..n {
-                if communities[i] == communities[j] && adjacency[i * n + j] > 0.0 {
-                    pairs += 1.0;
-                    if (time[i] < time[j] && event[i] == 1) || (time[j] < time[i] && event[j] == 1)
-                    {
-                        concordant += 1.0;
-                    }
-                }
-            }
+            let (p, c) = eval_node(i);
+            pairs += p;
+            concordant += c;
         }
         (pairs, concordant)
     };
@@ -269,56 +247,52 @@ fn compute_within_community_correlation(
     }
 }
 
-fn compute_between_community_effect(
+fn compute_between_community_effect_csr(
     time: &[f64],
     event: &[i32],
     communities: &[usize],
-    adjacency: &[f64],
+    csr: &CsrWeighted,
     n: usize,
 ) -> f64 {
+    let eval_node = |i: usize| -> (f64, f64) {
+        let ci = communities[i];
+        let ti = time[i];
+        let mut n_between_neighbors_events = 0.0;
+        let mut n_between_neighbors = 0.0;
+
+        let start = csr.offsets[i];
+        let end = csr.offsets[i + 1];
+        for edge_idx in start..end {
+            if csr.vals[edge_idx] > 0.0 {
+                let j = csr.cols[edge_idx];
+                if communities[j] != ci {
+                    n_between_neighbors += 1.0;
+                    if event[j] == 1 && time[j] <= ti {
+                        n_between_neighbors_events += 1.0;
+                    }
+                }
+            }
+        }
+
+        if n_between_neighbors > 0.0 {
+            (n_between_neighbors_events / n_between_neighbors, 1.0)
+        } else {
+            (0.0, 0.0)
+        }
+    };
+
     let (between_effect, n_between) = if n > PARALLEL_THRESHOLD_MEDIUM {
         (0..n)
             .into_par_iter()
-            .map(|i| {
-                let mut n_between_neighbors_events = 0.0;
-                let mut n_between_neighbors = 0.0;
-
-                for j in 0..n {
-                    if adjacency[i * n + j] > 0.0 && communities[i] != communities[j] {
-                        n_between_neighbors += 1.0;
-                        if event[j] == 1 && time[j] <= time[i] {
-                            n_between_neighbors_events += 1.0;
-                        }
-                    }
-                }
-
-                if n_between_neighbors > 0.0 {
-                    (n_between_neighbors_events / n_between_neighbors, 1.0)
-                } else {
-                    (0.0, 0.0)
-                }
-            })
+            .map(eval_node)
             .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1))
     } else {
         let mut effect = 0.0;
         let mut count = 0.0;
         for i in 0..n {
-            let mut n_between_neighbors_events = 0.0;
-            let mut n_between_neighbors = 0.0;
-
-            for j in 0..n {
-                if adjacency[i * n + j] > 0.0 && communities[i] != communities[j] {
-                    n_between_neighbors += 1.0;
-                    if event[j] == 1 && time[j] <= time[i] {
-                        n_between_neighbors_events += 1.0;
-                    }
-                }
-            }
-
-            if n_between_neighbors > 0.0 {
-                effect += n_between_neighbors_events / n_between_neighbors;
-                count += 1.0;
-            }
+            let (e, c) = eval_node(i);
+            effect += e;
+            count += c;
         }
         (effect, count)
     };
@@ -360,4 +334,3 @@ fn compute_community_loglik(
         log_lik
     }
 }
-

@@ -1,7 +1,7 @@
 use crate::constants::{
     COX_CONVERGENCE_TOLERANCE, COX_MAX_ITER, COX_RANK_TOLERANCE, DEFAULT_MAX_ITER,
-    PARALLEL_THRESHOLD_SMALL,
 };
+use crate::internal::fenwick::FenwickTree;
 use crate::internal::numpy_utils::{extract_optional_vec_f64, extract_vec_f64, extract_vec_i32};
 use crate::internal::statistical::lcg64_shuffle_per_index_seed;
 use crate::internal::validation::{
@@ -158,6 +158,108 @@ fn covariate_rows_for_indices(
     rows
 }
 
+fn cv_concordance_counts(
+    time: &[f64],
+    status: &[i32],
+    test_indices: &[usize],
+    linear_predictor: &[f64],
+) -> (f64, f64, f64) {
+    let test_n = test_indices.len();
+    if test_n < 2 {
+        return (0.0, 0.0, 0.0);
+    }
+
+    if linear_predictor.iter().any(|v| v.is_nan()) {
+        let mut concordant = 0.0;
+        let mut discordant = 0.0;
+        let mut tied = 0.0;
+        for i in 0..test_n {
+            let orig_i = test_indices[i];
+            if status[orig_i] != 1 {
+                continue;
+            }
+            for j in 0..test_n {
+                let orig_j = test_indices[j];
+                if i != j && time[orig_j] > time[orig_i] {
+                    if linear_predictor[i] > linear_predictor[j] {
+                        concordant += 1.0;
+                    } else if linear_predictor[i] < linear_predictor[j] {
+                        discordant += 1.0;
+                    } else {
+                        tied += 1.0;
+                    }
+                }
+            }
+        }
+        return (concordant, discordant, tied);
+    }
+
+    let mut lp_order: Vec<(f64, usize)> = linear_predictor
+        .iter()
+        .enumerate()
+        .map(|(i, &lp)| (lp, i))
+        .collect();
+    lp_order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut ranks = vec![0usize; test_n];
+    let mut n_ranks = 0usize;
+    let mut prev_lp = f64::NAN;
+    for &(lp, idx) in &lp_order {
+        if n_ranks == 0 || lp != prev_lp {
+            n_ranks += 1;
+            prev_lp = lp;
+        }
+        ranks[idx] = n_ranks - 1;
+    }
+
+    let mut subjects: Vec<(f64, usize, i32)> = test_indices
+        .iter()
+        .enumerate()
+        .map(|(i, &orig_idx)| (time[orig_idx], ranks[i], status[orig_idx]))
+        .collect();
+    subjects.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut fenwick = FenwickTree::new(n_ranks);
+    let mut at_rank = vec![0.0; n_ranks];
+    let mut total_later = 0.0;
+    let mut concordant = 0.0;
+    let mut discordant = 0.0;
+    let mut tied = 0.0;
+
+    let mut end = test_n;
+    while end > 0 {
+        let cur_t = subjects[end - 1].0;
+        let mut start = end - 1;
+        while start > 0 && subjects[start - 1].0 == cur_t {
+            start -= 1;
+        }
+        if total_later > 0.0 {
+            for &(_, rank, st) in &subjects[start..end] {
+                if st == 1 {
+                    let lower = if rank > 0 {
+                        fenwick.prefix_sum(rank - 1)
+                    } else {
+                        0.0
+                    };
+                    let eq = at_rank[rank];
+                    let higher = total_later - lower - eq;
+                    concordant += lower;
+                    tied += eq;
+                    discordant += higher;
+                }
+            }
+        }
+        for &(_, rank, _) in &subjects[start..end] {
+            fenwick.update(rank, 1.0);
+            at_rank[rank] += 1.0;
+            total_later += 1.0;
+        }
+        end = start;
+    }
+
+    (concordant, discordant, tied)
+}
+
 pub(crate) fn cv_cox(
     time: &[f64],
     status: &[i32],
@@ -225,54 +327,8 @@ pub(crate) fn cv_cox(
                 })
                 .collect();
 
-            let (concordant, discordant, tied) = if test_n > PARALLEL_THRESHOLD_SMALL {
-                (0..test_n)
-                    .into_par_iter()
-                    .filter(|&i| status[test_indices[i]] == 1)
-                    .map(|i| {
-                        let mut c = 0.0;
-                        let mut d = 0.0;
-                        let mut t = 0.0;
-                        let orig_i = test_indices[i];
-                        for j in 0..test_n {
-                            let orig_j = test_indices[j];
-                            if i != j && time[orig_j] > time[orig_i] {
-                                if linear_predictor[i] > linear_predictor[j] {
-                                    c += 1.0;
-                                } else if linear_predictor[i] < linear_predictor[j] {
-                                    d += 1.0;
-                                } else {
-                                    t += 1.0;
-                                }
-                            }
-                        }
-                        (c, d, t)
-                    })
-                    .reduce(|| (0.0, 0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2))
-            } else {
-                let mut concordant = 0.0;
-                let mut discordant = 0.0;
-                let mut tied = 0.0;
-                for i in 0..test_n {
-                    let orig_i = test_indices[i];
-                    if status[orig_i] != 1 {
-                        continue;
-                    }
-                    for j in 0..test_n {
-                        let orig_j = test_indices[j];
-                        if i != j && time[orig_j] > time[orig_i] {
-                            if linear_predictor[i] > linear_predictor[j] {
-                                concordant += 1.0;
-                            } else if linear_predictor[i] < linear_predictor[j] {
-                                discordant += 1.0;
-                            } else {
-                                tied += 1.0;
-                            }
-                        }
-                    }
-                }
-                (concordant, discordant, tied)
-            };
+            let (concordant, discordant, tied) =
+                cv_concordance_counts(time, status, test_indices, &linear_predictor);
             let total = concordant + discordant + tied;
             let c_index = if total > 0.0 {
                 (concordant + 0.5 * tied) / total
@@ -308,6 +364,7 @@ pub fn cv_cox_concordance(
     shuffle: Option<bool>,
     seed: Option<u64>,
 ) -> PyResult<CVResult> {
+    let py = time.py();
     let time = extract_vec_f64(time)?;
     let status = extract_vec_i32(status)?;
     let weights = extract_optional_vec_f64(weights)?;
@@ -331,7 +388,7 @@ pub fn cv_cox_concordance(
         seed,
     };
     let weights_ref = weights.as_deref();
-    cv_cox(&time, &status, &cov_array, weights_ref, &config)
+    py.detach(|| cv_cox(&time, &status, &cov_array, weights_ref, &config))
         .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("{}", e)))
 }
 pub(crate) fn cv_survreg(
@@ -430,6 +487,7 @@ pub fn cv_survreg_loglik(
     shuffle: Option<bool>,
     seed: Option<u64>,
 ) -> PyResult<CVResult> {
+    let py = time.py();
     let time = extract_vec_f64(time)?;
     let status = extract_vec_f64(status)?;
     let n = time.len();
@@ -451,7 +509,7 @@ pub fn cv_survreg_loglik(
         seed,
     };
     let dist = distribution.unwrap_or("weibull");
-    cv_survreg(&time, &status, &cov_array, dist, &config)
+    py.detach(|| cv_survreg(&time, &status, &cov_array, dist, &config))
         .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("{}", e)))
 }
 

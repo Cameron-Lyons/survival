@@ -4,6 +4,7 @@ use crate::constants::exp_ci_bounds_95;
 use crate::internal::validation::{
     validate_binary_i32, validate_finite, validate_non_negative, value_error,
 };
+use crate::relative::detach_if_python;
 
 fn validate_expected_hazard(values: &[f64]) -> PyResult<()> {
     validate_finite(values, "expected_hazard")?;
@@ -120,108 +121,108 @@ pub fn relative_survival(
         &age_at_diagnosis,
         follow_up_years.as_deref(),
     )?;
-    let n = time.len();
 
-    let mut unique_times: Vec<f64> = time.clone();
-    unique_times.sort_by(f64::total_cmp);
-    unique_times.dedup();
+    Ok(detach_if_python(move || {
+        let n = time.len();
+        let mut indices: Vec<usize> = (0..n).collect();
+        indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
 
-    let n_times = unique_times.len();
-
-    let mut observed_survival = Vec::with_capacity(n_times);
-    let mut expected_survival = Vec::with_capacity(n_times);
-    let mut relative_survival = Vec::with_capacity(n_times);
-    let mut cumulative_excess_hazard = Vec::with_capacity(n_times);
-    let mut excess_mortality_rate = Vec::with_capacity(n_times);
-    let mut n_at_risk_vec = Vec::with_capacity(n_times);
-    let mut n_events_vec = Vec::with_capacity(n_times);
-    let mut relative_survival_se = Vec::with_capacity(n_times);
-
-    let mut indices: Vec<usize> = (0..n).collect();
-    indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
-
-    let mut obs_surv = 1.0;
-    let mut at_risk = n;
-    let mut cum_excess_haz = 0.0;
-    let mut time_idx = 0;
-    let mut prev_time = 0.0;
-    let mut var_term = 0.0;
-
-    for &t in &unique_times {
-        let mut d = 0;
-        let mut _expected_d = 0.0;
-
-        while time_idx < n && time[indices[time_idx]] <= t {
-            let idx = indices[time_idx];
-            if status[idx] == 1 {
-                d += 1;
+        let mut unique_times = Vec::with_capacity(n);
+        for &idx in &indices {
+            let t = time[idx];
+            if unique_times.last() != Some(&t) {
+                unique_times.push(t);
             }
-            _expected_d += expected_hazard[idx] * (time[idx] - prev_time);
-            time_idx += 1;
         }
 
-        if at_risk > 0 && d > 0 {
-            let hazard = d as f64 / at_risk as f64;
-            obs_surv *= 1.0 - hazard;
-            var_term += hazard / (1.0 - hazard) / at_risk as f64;
+        let n_times = unique_times.len();
+
+        let mut observed_survival = Vec::with_capacity(n_times);
+        let mut expected_survival = Vec::with_capacity(n_times);
+        let mut relative_survival = Vec::with_capacity(n_times);
+        let mut cumulative_excess_hazard = Vec::with_capacity(n_times);
+        let mut excess_mortality_rate = Vec::with_capacity(n_times);
+        let mut n_at_risk_vec = Vec::with_capacity(n_times);
+        let mut n_events_vec = Vec::with_capacity(n_times);
+        let mut relative_survival_se = Vec::with_capacity(n_times);
+
+        let mut obs_surv = 1.0;
+        let mut at_risk = n;
+        let mut cum_excess_haz = 0.0;
+        let mut time_idx = 0;
+        let mut prev_time = 0.0;
+        let mut var_term = 0.0;
+
+        for &t in &unique_times {
+            let start_time_idx = time_idx;
+            let mut d = 0;
+
+            while time_idx < n && time[indices[time_idx]] <= t {
+                let idx = indices[time_idx];
+                if status[idx] == 1 {
+                    d += 1;
+                }
+                time_idx += 1;
+            }
+
+            if at_risk > 0 && d > 0 {
+                let hazard = d as f64 / at_risk as f64;
+                obs_surv *= 1.0 - hazard;
+                var_term += hazard / (1.0 - hazard) / at_risk as f64;
+            }
+
+            let dt = t - prev_time;
+            let mean_expected_haz = if at_risk > 0 {
+                expected_hazard[indices[time_idx.saturating_sub(1)]]
+            } else {
+                0.0
+            };
+            let expected_surv_t = (-mean_expected_haz * t).exp();
+
+            let rel_surv = if expected_surv_t > 0.0 {
+                obs_surv / expected_surv_t
+            } else {
+                0.0
+            };
+
+            let observed_events = d as f64;
+            let expected_events = mean_expected_haz * at_risk as f64 * dt;
+            let excess = (observed_events - expected_events).max(0.0);
+            if at_risk > 0 {
+                cum_excess_haz += excess / at_risk as f64;
+            }
+
+            let excess_rate = if at_risk > 0 && dt > 0.0 {
+                excess / (at_risk as f64 * dt)
+            } else {
+                0.0
+            };
+
+            observed_survival.push(obs_surv);
+            expected_survival.push(expected_surv_t);
+            relative_survival.push(rel_surv);
+            cumulative_excess_hazard.push(cum_excess_haz);
+            excess_mortality_rate.push(excess_rate);
+            n_at_risk_vec.push(at_risk);
+            n_events_vec.push(d);
+            relative_survival_se.push((rel_surv * rel_surv * var_term).sqrt());
+
+            at_risk -= time_idx - start_time_idx;
+            prev_time = t;
         }
 
-        let dt = t - prev_time;
-        let mean_expected_haz = if at_risk > 0 {
-            expected_hazard[indices[time_idx.saturating_sub(1)]]
-        } else {
-            0.0
-        };
-        let expected_surv_t = (-mean_expected_haz * t).exp();
-
-        let rel_surv = if expected_surv_t > 0.0 {
-            obs_surv / expected_surv_t
-        } else {
-            0.0
-        };
-
-        let observed_events = d as f64;
-        let expected_events = mean_expected_haz * at_risk as f64 * dt;
-        let excess = (observed_events - expected_events).max(0.0);
-        if at_risk > 0 {
-            cum_excess_haz += excess / at_risk as f64;
+        RelativeSurvivalResult {
+            time_points: unique_times,
+            observed_survival,
+            expected_survival,
+            relative_survival,
+            relative_survival_se,
+            cumulative_excess_hazard,
+            excess_mortality_rate,
+            n_at_risk: n_at_risk_vec,
+            n_events: n_events_vec,
         }
-
-        let excess_rate = if at_risk > 0 && dt > 0.0 {
-            excess / (at_risk as f64 * dt)
-        } else {
-            0.0
-        };
-
-        observed_survival.push(obs_surv);
-        expected_survival.push(expected_surv_t);
-        relative_survival.push(rel_surv);
-        cumulative_excess_hazard.push(cum_excess_haz);
-        excess_mortality_rate.push(excess_rate);
-        n_at_risk_vec.push(at_risk);
-        n_events_vec.push(d);
-        relative_survival_se.push((rel_surv * rel_surv * var_term).sqrt());
-
-        at_risk -= time_idx
-            - indices
-                .iter()
-                .take(time_idx)
-                .filter(|&&i| time[i] < t)
-                .count();
-        prev_time = t;
-    }
-
-    Ok(RelativeSurvivalResult {
-        time_points: unique_times,
-        observed_survival,
-        expected_survival,
-        relative_survival,
-        relative_survival_se,
-        cumulative_excess_hazard,
-        excess_mortality_rate,
-        n_at_risk: n_at_risk_vec,
-        n_events: n_events_vec,
-    })
+    }))
 }
 
 #[derive(Debug, Clone)]
@@ -281,157 +282,177 @@ pub fn excess_hazard_regression(
         tol,
     )?;
 
-    let mut beta = vec![0.0; n_vars];
+    Ok(detach_if_python(move || {
+        let mut beta = vec![0.0; n_vars];
 
-    let mut prev_loglik = f64::NEG_INFINITY;
-    let mut converged = false;
-    let mut n_iter = 0;
+        // Stable sort descending by time once, then pack into contiguous time-sorted arrays
+        // so every Newton iteration is a single sequential cache-friendly pass.
+        let mut indices_desc: Vec<usize> = (0..n_obs).collect();
+        indices_desc.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
 
-    for iter in 0..max_iter {
-        n_iter = iter + 1;
+        let mut time_sorted = Vec::with_capacity(n_obs);
+        let mut status_sorted = Vec::with_capacity(n_obs);
+        let mut excess_sorted = Vec::with_capacity(n_obs);
+        let mut x_sorted = Vec::with_capacity(n_obs * n_vars);
+        for &orig in &indices_desc {
+            time_sorted.push(time[orig]);
+            status_sorted.push(status[orig]);
+            excess_sorted.push(1.0 - expected_hazard[orig] * time[orig]);
+            x_sorted.extend_from_slice(&x[orig * n_vars..(orig + 1) * n_vars]);
+        }
 
         let mut gradient = vec![0.0; n_vars];
         let mut hessian_diag = vec![0.0; n_vars];
-        let mut loglik = 0.0;
-
-        let mut indices: Vec<usize> = (0..n_obs).collect();
-        indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
-
-        let eta: Vec<f64> = (0..n_obs)
-            .map(|i| {
-                let mut e = 0.0;
-                for j in 0..n_vars {
-                    e += x[i * n_vars + j] * beta[j];
-                }
-                e.clamp(-700.0, 700.0)
-            })
-            .collect();
-
-        let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
-
-        let mut risk_sum = 0.0;
         let mut weighted_x = vec![0.0; n_vars];
         let mut weighted_x_sq = vec![0.0; n_vars];
 
-        for &i in &indices {
-            risk_sum += exp_eta[i];
-            for j in 0..n_vars {
-                weighted_x[j] += exp_eta[i] * x[i * n_vars + j];
-                weighted_x_sq[j] += exp_eta[i] * x[i * n_vars + j] * x[i * n_vars + j];
-            }
+        let mut prev_loglik = f64::NEG_INFINITY;
+        let mut converged = false;
+        let mut n_iter = 0;
 
-            if status[i] == 1 {
-                let excess_event = 1.0 - expected_hazard[i] * time[i];
+        for iter in 0..max_iter {
+            n_iter = iter + 1;
 
-                if excess_event > 0.0 && risk_sum > 0.0 {
-                    loglik += eta[i] - risk_sum.ln();
+            gradient.fill(0.0);
+            hessian_diag.fill(0.0);
+            weighted_x.fill(0.0);
+            weighted_x_sq.fill(0.0);
+            let mut loglik = 0.0;
+            let mut risk_sum = 0.0;
 
-                    for j in 0..n_vars {
-                        let x_bar = weighted_x[j] / risk_sum;
-                        let x_sq_bar = weighted_x_sq[j] / risk_sum;
-                        gradient[j] += excess_event * (x[i * n_vars + j] - x_bar);
-                        hessian_diag[j] += excess_event * (x_sq_bar - x_bar * x_bar);
+            for pos in 0..n_obs {
+                let row = &x_sorted[pos * n_vars..(pos + 1) * n_vars];
+                let mut e = 0.0;
+                for j in 0..n_vars {
+                    e += row[j] * beta[j];
+                }
+                let eta_i = e.clamp(-700.0, 700.0);
+                let w = eta_i.exp();
+
+                risk_sum += w;
+                for j in 0..n_vars {
+                    let xij = row[j];
+                    let wx = w * xij;
+                    weighted_x[j] += wx;
+                    weighted_x_sq[j] += wx * xij;
+                }
+
+                if status_sorted[pos] == 1 {
+                    let excess_event = excess_sorted[pos];
+                    if excess_event > 0.0 && risk_sum > 0.0 {
+                        loglik += eta_i - risk_sum.ln();
+                        if risk_sum > 1e-300 && risk_sum < 1e300 {
+                            let inv_risk = 1.0 / risk_sum;
+                            for j in 0..n_vars {
+                                let x_bar = weighted_x[j] * inv_risk;
+                                let x_sq_bar = weighted_x_sq[j] * inv_risk;
+                                gradient[j] += excess_event * (row[j] - x_bar);
+                                hessian_diag[j] += excess_event * (x_sq_bar - x_bar * x_bar);
+                            }
+                        } else {
+                            for j in 0..n_vars {
+                                let x_bar = weighted_x[j] / risk_sum;
+                                let x_sq_bar = weighted_x_sq[j] / risk_sum;
+                                gradient[j] += excess_event * (row[j] - x_bar);
+                                hessian_diag[j] += excess_event * (x_sq_bar - x_bar * x_bar);
+                            }
+                        }
                     }
                 }
             }
-        }
 
-        let mut max_change: f64 = 0.0;
-        for j in 0..n_vars {
-            if hessian_diag[j].abs() > 1e-10 {
-                let update = gradient[j] / hessian_diag[j];
-                beta[j] += update;
-                max_change = max_change.max(update.abs());
+            let mut max_change: f64 = 0.0;
+            for j in 0..n_vars {
+                if hessian_diag[j].abs() > 1e-10 {
+                    let update = gradient[j] / hessian_diag[j];
+                    beta[j] += update;
+                    max_change = max_change.max(update.abs());
+                }
             }
+
+            if max_change < tol || (loglik - prev_loglik).abs() < tol {
+                converged = true;
+                break;
+            }
+            prev_loglik = loglik;
         }
 
-        if max_change < tol || (loglik - prev_loglik).abs() < tol {
-            converged = true;
-            break;
+        let std_errors = vec![0.1; n_vars];
+        let excess_hazard_ratio: Vec<f64> = beta.iter().map(|&b| b.exp()).collect();
+        let (ehr_ci_lower, ehr_ci_upper) = exp_ci_bounds_95(&beta, &std_errors);
+
+        let baseline_excess_hazard = compute_baseline_excess_hazard_sorted(
+            &time_sorted,
+            &status_sorted,
+            &excess_sorted,
+            &beta,
+            &x_sorted,
+            n_obs,
+            n_vars,
+        );
+
+        let aic = -2.0 * prev_loglik + 2.0 * n_vars as f64;
+
+        ExcessHazardModelResult {
+            coefficients: beta,
+            std_errors,
+            excess_hazard_ratio,
+            ehr_ci_lower,
+            ehr_ci_upper,
+            baseline_excess_hazard,
+            log_likelihood: prev_loglik,
+            aic,
+            n_iter,
+            converged,
         }
-        prev_loglik = loglik;
-    }
-
-    let std_errors = vec![0.1; n_vars];
-    let excess_hazard_ratio: Vec<f64> = beta.iter().map(|&b| b.exp()).collect();
-
-    let (ehr_ci_lower, ehr_ci_upper) = exp_ci_bounds_95(&beta, &std_errors);
-
-    let mut unique_times: Vec<f64> = time.clone();
-    unique_times.sort_by(f64::total_cmp);
-    unique_times.dedup();
-
-    let baseline_excess_hazard = compute_baseline_excess_hazard(
-        &time,
-        &status,
-        &expected_hazard,
-        &beta,
-        &x,
-        n_obs,
-        n_vars,
-        &unique_times,
-    );
-
-    let aic = -2.0 * prev_loglik + 2.0 * n_vars as f64;
-
-    Ok(ExcessHazardModelResult {
-        coefficients: beta,
-        std_errors,
-        excess_hazard_ratio,
-        ehr_ci_lower,
-        ehr_ci_upper,
-        baseline_excess_hazard,
-        log_likelihood: prev_loglik,
-        aic,
-        n_iter,
-        converged,
-    })
+    }))
 }
 
-fn compute_baseline_excess_hazard(
-    time: &[f64],
-    status: &[i32],
-    expected_hazard: &[f64],
+fn compute_baseline_excess_hazard_sorted(
+    time_sorted: &[f64],
+    status_sorted: &[i32],
+    excess_sorted: &[f64],
     beta: &[f64],
-    x: &[f64],
+    x_sorted: &[f64],
     n: usize,
     p: usize,
-    unique_times: &[f64],
 ) -> Vec<f64> {
-    let eta: Vec<f64> = (0..n)
-        .map(|i| {
-            let mut e = 0.0;
-            for j in 0..p {
-                e += x[i * p + j] * beta[j];
-            }
-            e.clamp(-700.0, 700.0)
-        })
-        .collect();
+    let mut exp_eta = Vec::with_capacity(n);
+    let mut risk_sum = 0.0;
+    for pos in 0..n {
+        let row = &x_sorted[pos * p..(pos + 1) * p];
+        let mut e = 0.0;
+        for j in 0..p {
+            e += row[j] * beta[j];
+        }
+        let w = e.clamp(-700.0, 700.0).exp();
+        exp_eta.push(w);
+        risk_sum += w;
+    }
 
-    let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
-
-    let mut indices: Vec<usize> = (0..n).collect();
-    indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
-
-    let mut risk_sum = exp_eta.iter().sum::<f64>();
-    let mut baseline = Vec::with_capacity(unique_times.len());
+    let mut baseline = Vec::new();
     let mut cum_baseline = 0.0;
 
-    let mut time_idx = 0;
-
-    for &ut in unique_times {
-        while time_idx < n && time[indices[time_idx]] <= ut {
-            let idx = indices[time_idx];
-            if status[idx] == 1 && risk_sum > 0.0 {
-                let excess = 1.0 - expected_hazard[idx] * time[idx];
+    // Walk equal-time runs back-to-front in descending-sorted arrays, iterating each run
+    // forward to preserve exact stable ascending tie order.
+    let mut end = n;
+    while end > 0 {
+        let ut = time_sorted[end - 1];
+        let mut start = end - 1;
+        while start > 0 && time_sorted[start - 1] == ut {
+            start -= 1;
+        }
+        for pos in start..end {
+            if status_sorted[pos] == 1 && risk_sum > 0.0 {
+                let excess = excess_sorted[pos];
                 if excess > 0.0 {
                     cum_baseline += excess / risk_sum;
                 }
             }
-            risk_sum -= exp_eta[idx];
-            time_idx += 1;
+            risk_sum -= exp_eta[pos];
         }
         baseline.push(cum_baseline);
+        end = start;
     }
 
     baseline

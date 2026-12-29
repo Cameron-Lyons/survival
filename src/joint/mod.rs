@@ -1,6 +1,8 @@
 pub(crate) mod dynamic;
 pub(crate) mod shared_parameter;
 
+pub(crate) use crate::causal::detach_gil;
+
 pub use dynamic::{
     DynamicCIndexResult, DynamicPredictionResult, IPCWAUCResult, SuperLandmarkResult,
     TimeDependentROCResult, TimeVaryingAUCResult, dynamic_auc, dynamic_brier_score,

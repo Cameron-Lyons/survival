@@ -1,4 +1,6 @@
 use pyo3::prelude::*;
+use rayon::prelude::*;
+use std::collections::BTreeMap;
 
 use crate::constants::{DIVISION_FLOOR, normal_ci_95};
 use crate::internal::statistical::normal_sf;
@@ -70,120 +72,221 @@ fn create_folds(n: usize, n_folds: usize, rng: &mut crate::internal::rng::Rng) -
     folds
 }
 
-fn fit_nuisance_model(
-    x: &[Vec<f64>],
+fn fit_nuisance_predict_test(
+    x_flat: &[f64],
+    n_features: usize,
     y: &[f64],
     train_idx: &[usize],
-    _test_idx: &[usize],
-) -> Vec<f64> {
+    test_idx: &[usize],
+) -> Vec<(usize, f64)> {
     let n_train = train_idx.len();
-    let n_features = x[0].len();
+    let inv_n_train = 1.0 / n_train as f64;
 
     let mut x_mean = vec![0.0; n_features];
     let mut y_mean = 0.0;
 
     for &i in train_idx {
-        for (j, &xij) in x[i].iter().enumerate() {
-            x_mean[j] += xij;
+        let row = &x_flat[i * n_features..(i + 1) * n_features];
+        for j in 0..n_features {
+            x_mean[j] += row[j];
         }
         y_mean += y[i];
     }
 
     for m in &mut x_mean {
-        *m /= n_train as f64;
+        *m *= inv_n_train;
     }
-    y_mean /= n_train as f64;
+    y_mean *= inv_n_train;
 
-    let mut xtx = vec![vec![0.0; n_features]; n_features];
+    // Only diagonal xtx[j][j] is used, so compute in O(n_train * p) with zero per-row allocations.
+    let mut xtx_diag = vec![0.01; n_features];
     let mut xty = vec![0.0; n_features];
 
     for &i in train_idx {
-        let xi_centered: Vec<f64> = x[i]
-            .iter()
-            .zip(x_mean.iter())
-            .map(|(&a, &b)| a - b)
-            .collect();
+        let row = &x_flat[i * n_features..(i + 1) * n_features];
         let yi_centered = y[i] - y_mean;
-
         for j in 0..n_features {
-            for k in 0..n_features {
-                xtx[j][k] += xi_centered[j] * xi_centered[k];
-            }
-            xty[j] += xi_centered[j] * yi_centered;
+            let x_c = row[j] - x_mean[j];
+            xtx_diag[j] += x_c * x_c;
+            xty[j] += x_c * yi_centered;
         }
-    }
-    for (j, row) in xtx.iter_mut().enumerate().take(n_features) {
-        row[j] += 0.01;
     }
 
     let mut beta = vec![0.0; n_features];
     for j in 0..n_features {
-        if xtx[j][j].abs() > crate::constants::DIVISION_FLOOR {
-            beta[j] = xty[j] / xtx[j][j];
+        if xtx_diag[j].abs() > crate::constants::DIVISION_FLOOR {
+            beta[j] = xty[j] / xtx_diag[j];
         }
     }
 
-    x.iter()
-        .map(|xi| {
-            let pred: f64 = xi
-                .iter()
-                .zip(x_mean.iter())
-                .zip(beta.iter())
-                .map(|((&xij, &mj), &bj)| (xij - mj) * bj)
-                .sum();
-            pred + y_mean
+    let intercept = y_mean
+        - x_mean
+            .iter()
+            .zip(beta.iter())
+            .map(|(&m, &b)| m * b)
+            .sum::<f64>();
+
+    test_idx
+        .iter()
+        .map(|&i| {
+            let row = &x_flat[i * n_features..(i + 1) * n_features];
+            let mut pred = intercept;
+            for j in 0..n_features {
+                pred += row[j] * beta[j];
+            }
+            (i, y[i] - pred)
         })
         .collect()
 }
 
-fn fit_propensity_model(x: &[Vec<f64>], d: &[i32], train_idx: &[usize], trimming: f64) -> Vec<f64> {
-    let n_train = train_idx.len();
-    let n_features = x[0].len();
-
+fn fit_propensity_model_flat(
+    x_flat: &[f64],
+    n: usize,
+    n_features: usize,
+    d: &[i32],
+    trimming: f64,
+) -> Vec<f64> {
+    let inv_n = 1.0 / n as f64;
     let mut x_mean = vec![0.0; n_features];
     let mut d_mean = 0.0;
 
-    for &i in train_idx {
-        for (j, &xij) in x[i].iter().enumerate() {
-            x_mean[j] += xij;
+    for i in 0..n {
+        let row = &x_flat[i * n_features..(i + 1) * n_features];
+        for j in 0..n_features {
+            x_mean[j] += row[j];
         }
         d_mean += d[i] as f64;
     }
 
     for m in &mut x_mean {
-        *m /= n_train as f64;
+        *m *= inv_n;
     }
-    d_mean /= n_train as f64;
+    d_mean *= inv_n;
+
+    let mut num = vec![0.0; n_features];
+    let mut denom = vec![0.0; n_features];
+    for i in 0..n {
+        let row = &x_flat[i * n_features..(i + 1) * n_features];
+        let d_c = d[i] as f64 - d_mean;
+        for j in 0..n_features {
+            let x_c = row[j] - x_mean[j];
+            num[j] += x_c * d_c;
+            denom[j] += x_c * x_c;
+        }
+    }
 
     let mut beta = vec![0.0; n_features];
     for j in 0..n_features {
-        let mut num = 0.0;
-        let mut denom = 0.0;
-
-        for &i in train_idx {
-            let xij_centered = x[i][j] - x_mean[j];
-            let di = d[i] as f64;
-            num += xij_centered * (di - d_mean);
-            denom += xij_centered * xij_centered;
-        }
-
-        if denom.abs() > crate::constants::DIVISION_FLOOR {
-            beta[j] = num / denom;
+        if denom[j].abs() > crate::constants::DIVISION_FLOOR {
+            beta[j] = num[j] / denom[j];
         }
     }
 
-    x.iter()
-        .map(|xi| {
-            let logit: f64 = xi
-                .iter()
-                .zip(x_mean.iter())
-                .zip(beta.iter())
-                .map(|((&xij, &mj), &bj)| (xij - mj) * bj)
-                .sum();
+    let intercept = -x_mean
+        .iter()
+        .zip(beta.iter())
+        .map(|(&m, &b)| m * b)
+        .sum::<f64>();
+
+    (0..n)
+        .map(|i| {
+            let row = &x_flat[i * n_features..(i + 1) * n_features];
+            let mut logit = intercept;
+            for j in 0..n_features {
+                logit += row[j] * beta[j];
+            }
             let prob = 1.0 / (1.0 + (-logit).exp());
             prob.clamp(trimming, 1.0 - trimming)
         })
         .collect()
+}
+
+fn double_ml_survival_core(
+    x_flat: &[f64],
+    n: usize,
+    n_features: usize,
+    treatment: &[i32],
+    outcome: &[f64],
+    config: &DoubleMLConfig,
+) -> DoubleMLResult {
+    let mut rng = crate::internal::rng::Rng::new();
+    if let Some(seed) = config.seed {
+        rng.seed(seed);
+    }
+
+    let propensity =
+        fit_propensity_model_flat(x_flat, n, n_features, treatment, config.trimming_threshold);
+    let weights: Vec<f64> = (0..n)
+        .map(|i| {
+            if treatment[i] == 1 {
+                1.0 / propensity[i]
+            } else {
+                -1.0 / (1.0 - propensity[i])
+            }
+        })
+        .collect();
+
+    let all_folds: Vec<Vec<Vec<usize>>> = (0..config.n_rep)
+        .map(|_| create_folds(n, config.n_folds, &mut rng))
+        .collect();
+
+    let parallel_work = n * n_features.max(1) >= 2048;
+    let eval_rep = |folds: &Vec<Vec<usize>>| {
+        let eval_fold = |fold_idx: usize| {
+            let test_fold = &folds[fold_idx];
+            let mut train_idx = Vec::with_capacity(n - test_fold.len());
+            for (i, f) in folds.iter().enumerate() {
+                if i != fold_idx {
+                    train_idx.extend_from_slice(f);
+                }
+            }
+            fit_nuisance_predict_test(x_flat, n_features, outcome, &train_idx, test_fold)
+        };
+        let fold_resids: Vec<Vec<(usize, f64)>> = if parallel_work {
+            (0..folds.len()).into_par_iter().map(eval_fold).collect()
+        } else {
+            (0..folds.len()).map(eval_fold).collect()
+        };
+
+        let mut scores = vec![0.0; n];
+        for resids in fold_resids {
+            for (i, y_resid) in resids {
+                scores[i] = y_resid * weights[i];
+            }
+        }
+        scores
+    };
+    let rep_scores: Vec<Vec<f64>> = if parallel_work && all_folds.len() > 1 {
+        all_folds.par_iter().map(eval_rep).collect()
+    } else {
+        all_folds.iter().map(eval_rep).collect()
+    };
+
+    let mut all_scores = Vec::with_capacity(n * config.n_rep);
+    for s in rep_scores {
+        all_scores.extend(s);
+    }
+
+    let ate = all_scores.iter().sum::<f64>() / all_scores.len() as f64;
+
+    let var: f64 =
+        all_scores.iter().map(|&s| (s - ate).powi(2)).sum::<f64>() / (all_scores.len() - 1) as f64;
+    let se = (var / all_scores.len() as f64).sqrt();
+
+    let z = ate / se.max(DIVISION_FLOOR);
+    let pvalue = 2.0 * normal_sf(z.abs());
+
+    let (ci_lower, ci_upper) = normal_ci_95(ate, se);
+
+    DoubleMLResult {
+        ate,
+        se,
+        ci_lower,
+        ci_upper,
+        pvalue,
+        n_obs: n,
+        scores: all_scores,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -249,78 +352,16 @@ pub fn double_ml_survival(
         ));
     }
 
-    let mut rng = crate::internal::rng::Rng::new();
-    if let Some(seed) = config.seed {
-        rng.seed(seed);
-    }
-
-    let mut all_scores = Vec::new();
-
-    for _rep in 0..config.n_rep {
-        let folds = create_folds(n, config.n_folds, &mut rng);
-
-        let mut y_residuals = vec![0.0; n];
-        let mut d_residuals = vec![0.0; n];
-
-        for (fold_idx, test_fold) in folds.iter().enumerate() {
-            let train_idx: Vec<usize> = folds
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i != fold_idx)
-                .flat_map(|(_, f)| f.iter().copied())
-                .collect();
-
-            let y_pred = fit_nuisance_model(&covariates, &outcome, &train_idx, test_fold);
-            let d_float: Vec<f64> = treatment.iter().map(|&d| d as f64).collect();
-            let d_pred = fit_nuisance_model(&covariates, &d_float, &train_idx, test_fold);
-
-            for &i in test_fold {
-                y_residuals[i] = outcome[i] - y_pred[i];
-                d_residuals[i] = treatment[i] as f64 - d_pred[i];
-            }
+    Ok(crate::causal::detach_gil(move || {
+        let n_features = covariates[0].len();
+        let mut x_flat = Vec::with_capacity(n * n_features);
+        for row in &covariates {
+            x_flat.extend_from_slice(&row[..n_features]);
         }
+        drop(covariates);
 
-        let propensity = fit_propensity_model(
-            &covariates,
-            &treatment,
-            &(0..n).collect::<Vec<_>>(),
-            config.trimming_threshold,
-        );
-
-        let scores: Vec<f64> = (0..n)
-            .map(|i| {
-                let weight = if treatment[i] == 1 {
-                    1.0 / propensity[i]
-                } else {
-                    -1.0 / (1.0 - propensity[i])
-                };
-                y_residuals[i] * weight
-            })
-            .collect();
-
-        all_scores.extend(scores);
-    }
-
-    let ate = all_scores.iter().sum::<f64>() / all_scores.len() as f64;
-
-    let var: f64 =
-        all_scores.iter().map(|&s| (s - ate).powi(2)).sum::<f64>() / (all_scores.len() - 1) as f64;
-    let se = (var / all_scores.len() as f64).sqrt();
-
-    let z = ate / se.max(DIVISION_FLOOR);
-    let pvalue = 2.0 * normal_sf(z.abs());
-
-    let (ci_lower, ci_upper) = normal_ci_95(ate, se);
-
-    Ok(DoubleMLResult {
-        ate,
-        se,
-        ci_lower,
-        ci_upper,
-        pvalue,
-        n_obs: n,
-        scores: all_scores,
-    })
+        double_ml_survival_core(&x_flat, n, n_features, &treatment, &outcome, &config)
+    }))
 }
 
 #[derive(Debug, Clone)]
@@ -374,54 +415,59 @@ pub fn double_ml_cate(
         ));
     }
 
-    let mut unique_groups: Vec<i32> = group_variable.clone();
-    unique_groups.sort();
-    unique_groups.dedup();
+    let _ = (&time, &event);
 
-    let mut cate_estimates = Vec::new();
-    let mut cate_se = Vec::new();
-    let mut group_labels = Vec::new();
-    let mut group_sizes = Vec::new();
+    Ok(crate::causal::detach_gil(move || {
+        let n_features = covariates[0].len();
+        let mut groups: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
+        for (i, &g) in group_variable.iter().enumerate() {
+            groups.entry(g).or_default().push(i);
+        }
 
-    for group in unique_groups {
-        let indices: Vec<usize> = group_variable
-            .iter()
-            .enumerate()
-            .filter(|(_, g)| **g == group)
-            .map(|(i, _)| i)
+        let eligible_groups: Vec<(i32, Vec<usize>)> = groups
+            .into_iter()
+            .filter(|(_, idx)| idx.len() >= 10)
             .collect();
 
-        if indices.len() < 10 {
-            continue;
+        let eval_group = |(group, indices): &(i32, Vec<usize>)| {
+            let m = indices.len();
+            let mut gx = Vec::with_capacity(m * n_features);
+            let mut gt = Vec::with_capacity(m);
+            let mut go = Vec::with_capacity(m);
+            for &i in indices {
+                gx.extend_from_slice(&covariates[i][..n_features]);
+                gt.push(treatment[i]);
+                go.push(outcome[i]);
+            }
+            let res = double_ml_survival_core(&gx, m, n_features, &gt, &go, &config);
+            (res.ate, res.se, format!("group_{}", group), m)
+        };
+        let group_results: Vec<(f64, f64, String, usize)> =
+            if eligible_groups.len() > 1 && n * n_features.max(1) >= 2048 {
+                eligible_groups.par_iter().map(eval_group).collect()
+            } else {
+                eligible_groups.iter().map(eval_group).collect()
+            };
+
+        let mut cate_estimates = Vec::with_capacity(group_results.len());
+        let mut cate_se = Vec::with_capacity(group_results.len());
+        let mut group_labels = Vec::with_capacity(group_results.len());
+        let mut group_sizes = Vec::with_capacity(group_results.len());
+
+        for (est, se, label, sz) in group_results {
+            cate_estimates.push(est);
+            cate_se.push(se);
+            group_labels.push(label);
+            group_sizes.push(sz);
         }
 
-        let group_cov: Vec<Vec<f64>> = indices.iter().map(|&i| covariates[i].clone()).collect();
-        let group_treat: Vec<i32> = indices.iter().map(|&i| treatment[i]).collect();
-        let group_outcome: Vec<f64> = indices.iter().map(|&i| outcome[i]).collect();
-        let group_time: Vec<f64> = indices.iter().map(|&i| time[i]).collect();
-        let group_event: Vec<i32> = indices.iter().map(|&i| event[i]).collect();
-
-        if let Ok(result) = double_ml_survival(
-            group_cov,
-            group_treat,
-            group_outcome,
-            group_time,
-            group_event,
-            Some(config.clone()),
-        ) {
-            cate_estimates.push(result.ate);
-            cate_se.push(result.se);
-            group_labels.push(format!("group_{}", group));
-            group_sizes.push(indices.len());
+        CATEResult {
+            cate_estimates,
+            cate_se,
+            group_labels,
+            group_sizes,
         }
-    }
-
-    Ok(CATEResult {
-        cate_estimates,
-        cate_se,
-        group_labels,
-        group_sizes,
-    })
+    }))
 }
 
 #[cfg(test)]

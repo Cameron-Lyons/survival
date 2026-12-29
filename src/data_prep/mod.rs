@@ -13,7 +13,6 @@ pub(crate) mod tcut;
 pub(crate) mod tmerge;
 pub(crate) mod totimeline;
 
-pub(crate) use aeq_surv::aeq_counting_cow;
 #[cfg(feature = "python")]
 pub(crate) use aeq_surv::aeq_surv_py;
 pub use aeq_surv::{AeqSurvResult, DEFAULT_TOLERANCE, aeq_counting, aeq_surv, aeq_times};

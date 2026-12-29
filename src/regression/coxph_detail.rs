@@ -101,9 +101,16 @@ pub fn coxph_detail(fit: &CoxPHFit, riskmat: bool) -> SurvivalResult<CoxphDetail
     }
     let nvar = fit.nvar();
     let efron = fit.method == TieMethod::Efron;
-    let mut x = fit.x.clone();
-    for (mut column, &center) in x.columns_mut().into_iter().zip(&fit.means) {
-        column -= center;
+    let mut x = Array2::zeros((fit.n, nvar));
+    if nvar > 0 {
+        let fit_x_layout = fit.x.as_standard_layout();
+        let src = fit_x_layout.as_slice().expect("standard layout");
+        let dst = x.as_slice_mut().expect("new array is contiguous");
+        for (dst_row, src_row) in dst.chunks_exact_mut(nvar).zip(src.chunks_exact(nvar)) {
+            for ((out, &val), &center) in dst_row.iter_mut().zip(src_row).zip(&fit.means) {
+                *out = val - center;
+            }
+        }
     }
     if fit.diagnostic_risk_scales().is_some()
         || needs_log_risk(&fit.linear_predictors, &fit.weights)
@@ -139,6 +146,8 @@ pub fn coxph_detail(fit: &CoxPHFit, riskmat: bool) -> SurvivalResult<CoxphDetail
     let mut score = Vec::new();
     let mut imat = Vec::new();
     let mut strata = Vec::new();
+    let x_slice = x.as_slice().expect("contiguous");
+    let mut xbar = vec![0.0; nvar];
     for stratum in 0..fit.sorted.nstrata() {
         let (start, end) = fit.sorted.bounds[stratum];
         let sweep = StratumSweep {
@@ -153,7 +162,7 @@ pub fn coxph_detail(fit: &CoxPHFit, riskmat: bool) -> SurvivalResult<CoxphDetail
         };
         let risk_scale = shift[stratum].exp();
         let first = time.len();
-        sweep.for_each_death_time(|death| {
+        sweep.for_each_death_time_opts(efron, |death| {
             let d = death.ndead();
             let d_f = d as f64;
             // Breslow uses the same risk set for every tied death, so its
@@ -164,44 +173,69 @@ pub fn coxph_detail(fit: &CoxPHFit, riskmat: bool) -> SurvivalResult<CoxphDetail
             let mut haz = 0.0;
             let mut var = 0.0;
             let mut mean = vec![0.0; nvar];
-            let mut u: Vec<f64> = (0..nvar)
-                .map(|i| {
-                    death
-                        .deaths
-                        .iter()
-                        .map(|&row| fit.weights[row] * x[(row, i)])
-                        .sum()
-                })
-                .collect();
+            let mut u = vec![0.0; nvar];
+            for &row in death.deaths {
+                let w = fit.weights[row];
+                let xr = &x_slice[row * nvar..(row + 1) * nvar];
+                for (ui, &xi) in u.iter_mut().zip(xr) {
+                    *ui += w * xi;
+                }
+            }
             let mut info = vec![vec![0.0; nvar]; nvar];
-            let mut xbar = vec![0.0; nvar];
             // A risk set of one subject has no covariate variance; its moment
             // difference would leave only the rounding of `(r x) / r`.
             let lone = death.risk_set.count == 1;
-            for step in 0..steps {
-                let d2 = death.efron_denom(step);
+            if steps == 1 {
+                let d2 = death.risk_set.denom;
                 let increment = step_weight / d2;
-                haz += increment;
-                // R sums squares of the per-death hazard increments; a
-                // combined Breslow increment therefore retains a 1/d factor.
-                var += increment * (increment * (steps_f / d_f));
-                for (i, value) in xbar.iter_mut().enumerate() {
-                    *value = death.efron_a(step, i) / d2;
-                }
+                haz = increment;
+                var = increment * (increment / d_f);
+                let inv_d2 = 1.0 / d2;
+                let a = &death.risk_set.a;
+                let cmat = &death.risk_set.cmat;
                 for i in 0..nvar {
-                    mean[i] += (fit.means[i] + xbar[i]) / steps_f;
-                    u[i] -= step_weight * xbar[i];
-                    if lone {
-                        continue;
+                    let xb = a[i] * inv_d2;
+                    xbar[i] = xb;
+                    mean[i] = fit.means[i] + xb;
+                    u[i] -= step_weight * xb;
+                }
+                if !lone {
+                    for i in 0..nvar {
+                        let xb_i = xbar[i];
+                        let c_row = &cmat[i * nvar..i * nvar + i + 1];
+                        for k in 0..=i {
+                            let value = increment * (c_row[k] - xb_i * a[k]);
+                            info[i][k] = value;
+                            if k < i {
+                                info[k][i] = value;
+                            }
+                        }
                     }
-                    for k in 0..=i {
-                        // Normalize the weight first: a tied death weight can
-                        // overflow the raw moment even when information is finite.
-                        let value = increment
-                            * (death.efron_cmat(step, i, k) - xbar[i] * death.efron_a(step, k));
-                        info[i][k] += value;
-                        if k < i {
-                            info[k][i] += value;
+                }
+            } else {
+                for step in 0..steps {
+                    let d2 = death.efron_denom(step);
+                    let increment = step_weight / d2;
+                    haz += increment;
+                    var += increment * (increment * (steps_f / d_f));
+                    for (i, value) in xbar.iter_mut().enumerate() {
+                        *value = death.efron_a(step, i) / d2;
+                    }
+                    for i in 0..nvar {
+                        mean[i] += (fit.means[i] + xbar[i]) / steps_f;
+                        u[i] -= step_weight * xbar[i];
+                        if lone {
+                            continue;
+                        }
+                        for k in 0..=i {
+                            // Normalize the weight first: a tied death weight can
+                            // overflow the raw moment even when information is finite.
+                            let value = increment
+                                * (death.efron_cmat(step, i, k) - xbar[i] * death.efron_a(step, k));
+                            info[i][k] += value;
+                            if k < i {
+                                info[k][i] += value;
+                            }
                         }
                     }
                 }
@@ -279,6 +313,11 @@ fn log_detail(fit: &CoxPHFit, riskmat: bool, x: &Array2<f64>) -> SurvivalResult<
         riskmat: None,
     };
     let mut codes = Vec::new();
+    let x_slice = x.as_slice().expect("contiguous");
+    let mut info = Array2::zeros((p, p));
+    let mut covariance = Array2::zeros((p, p));
+    let mut xbar = vec![0.; p];
+    let efron = fit.method.is_efron();
     for (stratum, &(start, end)) in fit.sorted.bounds.iter().enumerate() {
         let rows = &fit.sorted.order[start..end];
         let origin = origins.map_or_else(|| LogScale::from_log(0.), |values| values[stratum]);
@@ -296,7 +335,7 @@ fn log_detail(fit: &CoxPHFit, riskmat: bool, x: &Array2<f64>) -> SurvivalResult<
             if d == 0 {
                 return Ok(());
             }
-            let steps = if fit.method.is_efron() { d } else { 1 };
+            let steps = if efron { d } else { 1 };
             let steps_f = steps as f64;
             let step_weight = event.death_weight / steps_f;
             let log_steps = steps_f.ln();
@@ -304,18 +343,15 @@ fn log_detail(fit: &CoxPHFit, riskmat: bool, x: &Array2<f64>) -> SurvivalResult<
             let mut hazard = LogMoments::new(0);
             let mut variance = LogMoments::new_with_degree(0, 2.0);
             let mut mean = vec![0.; p];
-            let mut score: Vec<f64> = (0..p)
-                .map(|j| {
-                    event
-                        .deaths
-                        .iter()
-                        .map(|&row| fit.weights[row] * x[(row, j)])
-                        .sum()
-                })
-                .collect();
-            let mut info = Array2::zeros((p, p));
-            let mut covariance = Array2::zeros((p, p));
-            let mut xbar = vec![0.; p];
+            let mut score = vec![0.; p];
+            for &row in event.deaths {
+                let w = fit.weights[row];
+                let xr = &x_slice[row * p..(row + 1) * p];
+                for (s, &xv) in score.iter_mut().zip(xr) {
+                    *s += w * xv;
+                }
+            }
+            info.fill(0.0);
             for step in 0..steps {
                 let increment = event
                     .efron_denom(step)
@@ -376,11 +412,7 @@ fn log_detail(fit: &CoxPHFit, riskmat: bool, x: &Array2<f64>) -> SurvivalResult<
             codes.push(fit.sorted.codes[stratum]);
             Ok(())
         };
-        if let Some(scales) = scales {
-            sweep.for_each_time_with_covariance_scales(scales, callback)?;
-        } else {
-            sweep.for_each_time_with_covariance(callback)?;
-        }
+        sweep.for_each_time_with_covariance_mode(scales, efron, callback)?;
     }
     if riskmat {
         detail.riskmat = Some(

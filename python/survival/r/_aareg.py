@@ -123,7 +123,13 @@ def aareg(
             else [list(row) for row in raw.robust_test_variance]
         ),
         formula=formula,
-        weights=frame.weights,
+        weights=(
+            None
+            if frame.weights is None
+            else frame.weights.tolist()
+            if isinstance(frame.weights, np.ndarray)
+            else frame.weights
+        ),
         cluster=cluster_values,
         cluster_levels=None
         if cluster_values is None

@@ -107,6 +107,17 @@ fn concordancefit_counting_py(
     })?)
 }
 
+fn array2_to_rows(matrix: &ndarray::Array2<f64>) -> Vec<Vec<f64>> {
+    let (n, p) = matrix.dim();
+    if p == 0 {
+        return vec![Vec::new(); n];
+    }
+    if let Some(slice) = matrix.as_slice() {
+        return slice.chunks_exact(p).map(<[f64]>::to_vec).collect();
+    }
+    matrix.outer_iter().map(|row| row.to_vec()).collect()
+}
+
 #[doc = " `coxscore2`: score residuals (`n x p`) of a right-censored Cox model."]
 #[pyfunction(name = "coxscore2")]
 #[pyo3(signature = (survival, covariates, score, weights=None, strata=None, ties="efron"))]
@@ -121,17 +132,17 @@ fn coxscore2_py(
 ) -> PyResult<Vec<Vec<f64>>> {
     let covariates = covariate_view(covariates)?;
     let ties = kernel_ties(ties)?;
-    let resid = py.detach(|| {
-        crate::scoring::coxscore2(
+    Ok(py.detach(|| -> crate::SurvivalResult<Vec<Vec<f64>>> {
+        let resid = crate::scoring::coxscore2(
             survival,
             covariates,
             &score,
             weights.map(|w| w.values.as_slice()),
             strata.as_deref(),
             ties,
-        )
-    })?;
-    Ok(resid.outer_iter().map(|row| row.to_vec()).collect())
+        )?;
+        Ok(array2_to_rows(&resid))
+    })?)
 }
 
 #[doc = " `agscore3`: score residuals (`n x p`) of a Cox model on (start, stop] data."]
@@ -148,17 +159,17 @@ fn agscore3_py(
 ) -> PyResult<Vec<Vec<f64>>> {
     let covariates = covariate_view(covariates)?;
     let ties = kernel_ties(ties)?;
-    let resid = py.detach(|| {
-        crate::scoring::agscore3(
+    Ok(py.detach(|| -> crate::SurvivalResult<Vec<Vec<f64>>> {
+        let resid = crate::scoring::agscore3(
             counting,
             covariates,
             &score,
             weights.map(|w| w.values.as_slice()),
             strata.as_deref(),
             ties,
-        )
-    })?;
-    Ok(resid.outer_iter().map(|row| row.to_vec()).collect())
+        )?;
+        Ok(array2_to_rows(&resid))
+    })?)
 }
 
 #[doc = " `coxscho`: Schoenfeld residuals of a right-censored Cox model."]

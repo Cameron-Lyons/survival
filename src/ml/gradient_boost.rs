@@ -7,7 +7,7 @@ use super::config_validation::{
 use super::input_validation::{
     validate_prediction_input, validate_training_shape, validate_training_values,
 };
-use super::utils::compute_baseline_hazard;
+use super::utils::detach_gil;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[pyclass(module = "survival._survival", from_py_object)]
@@ -138,165 +138,352 @@ impl RegressionTreeNode {
     }
 }
 
-fn compute_cox_gradient_hessian(
-    time: &[f64],
+fn compute_cox_gradient_hessian_into(
     status: &[i32],
     predictions: &[f64],
+    time_order_desc: &[usize],
     indices: &[usize],
-) -> (Vec<f64>, Vec<f64>) {
+    is_full_sample: bool,
+    mult: &mut [u32],
+    gradient: &mut [f64],
+    hessian: &mut [f64],
+) {
     let n = indices.len();
-    let mut gradient = vec![0.0; n];
-    let mut hessian = vec![0.0; n];
-
     if n == 0 {
-        return (gradient, hessian);
+        return;
     }
-
-    let mut sorted_indices = indices.to_vec();
-    sorted_indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
 
     let mut risk_sum = 0.0;
-    let mut risk_sum_sq = 0.0;
 
-    let max_idx = indices.iter().copied().max().unwrap_or(0) + 1;
-    let mut idx_to_pos = vec![usize::MAX; max_idx];
-    for (pos, &idx) in indices.iter().enumerate() {
-        idx_to_pos[idx] = pos;
+    if is_full_sample {
+        for &idx in time_order_desc {
+            let exp_pred = predictions[idx].clamp(-700.0, 700.0).exp();
+            risk_sum += exp_pred;
+            let ratio = exp_pred / risk_sum.max(1e-10);
+            gradient[idx] = if status[idx] == 1 {
+                1.0 - ratio
+            } else {
+                -ratio
+            };
+            hessian[idx] = ratio * (1.0 - ratio);
+        }
+    } else {
+        mult.fill(0);
+        for &idx in indices {
+            mult[idx] += 1;
+        }
+        for &idx in time_order_desc {
+            let count = mult[idx];
+            if count == 0 {
+                continue;
+            }
+            let exp_pred = predictions[idx].clamp(-700.0, 700.0).exp();
+            risk_sum += (count as f64) * exp_pred;
+            let ratio = exp_pred / risk_sum.max(1e-10);
+            gradient[idx] = if status[idx] == 1 {
+                1.0 - ratio
+            } else {
+                -ratio
+            };
+            hessian[idx] = ratio * (1.0 - ratio);
+        }
     }
+}
 
-    let mut cumulative_risk = vec![0.0; n];
-    let mut cumulative_risk_sq = vec![0.0; n];
+struct PreparedGBFeatures {
+    x_cols: Vec<Vec<f64>>,
+    sorted_cols: Vec<Vec<(f64, usize)>>,
+    n_obs: usize,
+    n_vars: usize,
+}
 
-    let mut sorted_pos_map = vec![usize::MAX; max_idx];
-    for (sorted_pos, &idx) in sorted_indices.iter().enumerate() {
-        let exp_pred = predictions[idx].clamp(-700.0, 700.0).exp();
-        risk_sum += exp_pred;
-        risk_sum_sq += exp_pred * exp_pred;
-        cumulative_risk[sorted_pos] = risk_sum;
-        cumulative_risk_sq[sorted_pos] = risk_sum_sq;
-        sorted_pos_map[idx] = sorted_pos;
+impl PreparedGBFeatures {
+    fn new(x: &[f64], n_obs: usize, n_vars: usize) -> Self {
+        let (x_cols, sorted_cols) = (0..n_vars)
+            .into_par_iter()
+            .map(|var| {
+                let mut col = Vec::with_capacity(n_obs);
+                let mut sorted = Vec::with_capacity(n_obs);
+                for i in 0..n_obs {
+                    let v = x[i * n_vars + var];
+                    col.push(v);
+                    sorted.push((v, i));
+                }
+                sorted.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                (col, sorted)
+            })
+            .unzip();
+
+        Self {
+            x_cols,
+            sorted_cols,
+            n_obs,
+            n_vars,
+        }
     }
+}
 
-    for &idx in indices {
-        let pos = idx_to_pos[idx];
-        let sorted_pos = sorted_pos_map[idx];
+const GB_LEAF_REG_LAMBDA: f64 = 1.0;
 
-        let exp_pred = predictions[idx].clamp(-700.0, 700.0).exp();
-        let risk_at_time = cumulative_risk[sorted_pos];
+#[inline]
+fn eval_feature_presorted(
+    sorted_col: &[(f64, usize)],
+    node_mult: &[u32],
+    gradient: &[f64],
+    hessian: &[f64],
+    n_node: usize,
+    total_grad: f64,
+    total_hess: f64,
+    total_term: f64,
+    min_samples_leaf: usize,
+) -> Option<(f64, f64)> {
+    let mut best_gain = f64::NEG_INFINITY;
+    let mut best_split_val = 0.0;
 
-        if status[idx] == 1 {
-            gradient[pos] = 1.0 - exp_pred / risk_at_time.max(1e-10);
-            hessian[pos] =
-                exp_pred / risk_at_time.max(1e-10) * (1.0 - exp_pred / risk_at_time.max(1e-10));
-        } else {
-            gradient[pos] = -exp_pred / risk_at_time.max(1e-10);
-            hessian[pos] =
-                exp_pred / risk_at_time.max(1e-10) * (1.0 - exp_pred / risk_at_time.max(1e-10));
+    let mut left_count = 0usize;
+    let mut left_grad = 0.0;
+    let mut left_hess = 0.0;
+    let mut prev_val = f64::NAN;
+    let mut has_prev = false;
+    let max_left = n_node - min_samples_leaf;
+
+    for &(val, obs) in sorted_col {
+        let m = node_mult[obs] as usize;
+        if m == 0 {
+            continue;
+        }
+
+        if has_prev && val > prev_val && left_count >= min_samples_leaf && left_count <= max_left {
+            let right_hess = total_hess - left_hess;
+            if left_hess >= 1e-10 && right_hess >= 1e-10 {
+                let split_value = (prev_val + val) * 0.5;
+                if prev_val <= split_value && split_value < val {
+                    let right_grad = total_grad - left_grad;
+                    let gain = 0.5
+                        * (left_grad * left_grad / (left_hess + GB_LEAF_REG_LAMBDA)
+                            + right_grad * right_grad / (right_hess + GB_LEAF_REG_LAMBDA)
+                            - total_term);
+                    if gain > best_gain {
+                        best_gain = gain;
+                        best_split_val = split_value;
+                    }
+                }
+            }
+        }
+
+        let mf = m as f64;
+        left_count += m;
+        left_grad += mf * gradient[obs];
+        left_hess += mf * hessian[obs];
+        prev_val = val;
+        has_prev = true;
+
+        if left_count == n_node {
+            break;
         }
     }
 
-    (gradient, hessian)
+    if best_gain > f64::NEG_INFINITY {
+        Some((best_gain, best_split_val))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn eval_feature_local_sort(
+    col: &[f64],
+    indices: &[usize],
+    gradient: &[f64],
+    hessian: &[f64],
+    total_grad: f64,
+    total_hess: f64,
+    total_term: f64,
+    min_samples_leaf: usize,
+) -> Option<(f64, f64)> {
+    let n_node = indices.len();
+    let mut pairs: Vec<(f64, usize)> = Vec::with_capacity(n_node);
+    for &i in indices {
+        pairs.push((col[i], i));
+    }
+    pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut best_gain = f64::NEG_INFINITY;
+    let mut best_split_val = 0.0;
+    let mut left_grad = 0.0;
+    let mut left_hess = 0.0;
+    let limit = n_node - min_samples_leaf;
+
+    for i in 0..limit {
+        let (val, idx) = pairs[i];
+        left_grad += gradient[idx];
+        left_hess += hessian[idx];
+
+        if i + 1 < min_samples_leaf {
+            continue;
+        }
+
+        let next_val = pairs[i + 1].0;
+        if val >= next_val {
+            continue;
+        }
+
+        let right_hess = total_hess - left_hess;
+        if left_hess < 1e-10 || right_hess < 1e-10 {
+            continue;
+        }
+
+        let split_value = (val + next_val) * 0.5;
+        if !(val <= split_value && split_value < next_val) {
+            continue;
+        }
+
+        let right_grad = total_grad - left_grad;
+        let gain = 0.5
+            * (left_grad * left_grad / (left_hess + GB_LEAF_REG_LAMBDA)
+                + right_grad * right_grad / (right_hess + GB_LEAF_REG_LAMBDA)
+                - total_term);
+        if gain > best_gain {
+            best_gain = gain;
+            best_split_val = split_value;
+        }
+    }
+
+    if best_gain > f64::NEG_INFINITY {
+        Some((best_gain, best_split_val))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn select_best_candidate_var(
+    candidate_vars: &[usize],
+    use_par: bool,
+    eval: impl Fn(usize) -> Option<(f64, f64)> + Sync + Send,
+) -> Option<(usize, f64)> {
+    let best = if use_par {
+        candidate_vars
+            .par_iter()
+            .enumerate()
+            .filter_map(|(pos, &var)| {
+                eval(var).map(|(gain, split_val)| (gain, pos, var, split_val))
+            })
+            .reduce_with(|a, b| {
+                if b.0 > a.0 || (b.0 == a.0 && b.1 < a.1) {
+                    b
+                } else {
+                    a
+                }
+            })
+    } else {
+        let mut acc: Option<(f64, usize, usize, f64)> = None;
+        for (pos, &var) in candidate_vars.iter().enumerate() {
+            if let Some((gain, split_val)) = eval(var)
+                && acc.is_none_or(|cur| gain > cur.0)
+            {
+                acc = Some((gain, pos, var, split_val));
+            }
+        }
+        acc
+    };
+    best.map(|(_, _, var, split_val)| (var, split_val))
 }
 
 fn find_best_split_regression(
-    x: &[f64],
-    _n: usize,
-    p: usize,
+    features: &PreparedGBFeatures,
     gradient: &[f64],
     hessian: &[f64],
     indices: &[usize],
+    total_grad: f64,
+    total_hess: f64,
     max_features: usize,
     min_samples_leaf: usize,
     rng: &mut crate::internal::rng::Rng,
-) -> Option<(usize, f64, Vec<usize>, Vec<usize>)> {
-    if indices.len() / 2 < min_samples_leaf {
+    node_mult: &mut [u32],
+) -> Option<(usize, f64)> {
+    let n_node = indices.len();
+    if n_node / 2 < min_samples_leaf || features.n_vars == 0 {
         return None;
     }
 
-    let max_idx = indices.iter().copied().max().unwrap_or(0) + 1;
-    let mut idx_to_pos = vec![usize::MAX; max_idx];
-    for (pos, &idx) in indices.iter().enumerate() {
-        idx_to_pos[idx] = pos;
-    }
-
-    let mut candidate_vars: Vec<usize> = (0..p).collect();
+    let mut candidate_vars: Vec<usize> = (0..features.n_vars).collect();
     for i in (1..candidate_vars.len()).rev() {
         let j = rng.usize(0..=i);
         candidate_vars.swap(i, j);
     }
     candidate_vars.truncate(max_features);
 
-    let mut best_gain = f64::NEG_INFINITY;
-    let mut best_split: Option<(usize, f64, Vec<usize>, Vec<usize>)> = None;
+    let total_term = total_grad * total_grad / (total_hess + GB_LEAF_REG_LAMBDA);
+    let use_presorted = n_node * 8 >= features.n_obs;
+    let use_par = candidate_vars.len() > 1 && n_node >= 128;
 
-    let total_grad: f64 = indices.iter().map(|&i| gradient[idx_to_pos[i]]).sum();
-    let total_hess: f64 = indices.iter().map(|&i| hessian[idx_to_pos[i]]).sum();
+    if use_presorted {
+        node_mult.fill(0);
+        for &idx in indices {
+            node_mult[idx] += 1;
+        }
+        let mult_ref: &[u32] = node_mult;
+        select_best_candidate_var(&candidate_vars, use_par, |var| {
+            eval_feature_presorted(
+                &features.sorted_cols[var],
+                mult_ref,
+                gradient,
+                hessian,
+                n_node,
+                total_grad,
+                total_hess,
+                total_term,
+                min_samples_leaf,
+            )
+        })
+    } else {
+        select_best_candidate_var(&candidate_vars, use_par, |var| {
+            eval_feature_local_sort(
+                &features.x_cols[var],
+                indices,
+                gradient,
+                hessian,
+                total_grad,
+                total_hess,
+                total_term,
+                min_samples_leaf,
+            )
+        })
+    }
+}
 
-    for &var in &candidate_vars {
-        let mut var_indices: Vec<(f64, usize)> =
-            indices.iter().map(|&i| (x[i * p + var], i)).collect();
-        var_indices.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-        let mut left_grad = 0.0;
-        let mut left_hess = 0.0;
-
-        for i in 0..(var_indices.len() - min_samples_leaf) {
-            let (_, idx) = var_indices[i];
-            let pos = idx_to_pos[idx];
-            left_grad += gradient[pos];
-            left_hess += hessian[pos];
-
-            if i + 1 < min_samples_leaf {
-                continue;
-            }
-
-            let right_grad = total_grad - left_grad;
-            let right_hess = total_hess - left_hess;
-
-            if left_hess < 1e-10 || right_hess < 1e-10 {
-                continue;
-            }
-
-            let gain = 0.5
-                * (left_grad * left_grad / left_hess + right_grad * right_grad / right_hess
-                    - total_grad * total_grad / total_hess);
-
-            if gain > best_gain {
-                let split_value = (var_indices[i].0 + var_indices[i + 1].0) / 2.0;
-                let left_idx: Vec<usize> = var_indices[..=i].iter().map(|(_, idx)| *idx).collect();
-                let right_idx: Vec<usize> =
-                    var_indices[i + 1..].iter().map(|(_, idx)| *idx).collect();
-
-                best_gain = gain;
-                best_split = Some((var, split_value, left_idx, right_idx));
-            }
+#[inline]
+fn partition_gb_in_place(indices: &mut [usize], col: &[f64], split_val: f64) -> usize {
+    let mut write = 0usize;
+    for read in 0..indices.len() {
+        let obs = indices[read];
+        if col[obs] <= split_val {
+            indices.swap(write, read);
+            write += 1;
         }
     }
-
-    best_split
+    write
 }
 
 fn build_regression_tree(
-    x: &[f64],
-    n: usize,
-    p: usize,
+    features: &PreparedGBFeatures,
     gradient: &[f64],
     hessian: &[f64],
-    indices: &[usize],
+    indices: &mut [usize],
     config: &GradientBoostSurvivalConfig,
     depth: usize,
     rng: &mut crate::internal::rng::Rng,
+    node_mult: &mut [u32],
 ) -> RegressionTreeNode {
-    let max_idx = indices.iter().copied().max().unwrap_or(0) + 1;
-    let mut idx_to_pos = vec![usize::MAX; max_idx];
-    for (pos, &idx) in indices.iter().enumerate() {
-        idx_to_pos[idx] = pos;
+    let mut sum_grad = 0.0;
+    let mut sum_hess = 0.0;
+    for &i in indices.iter() {
+        sum_grad += gradient[i];
+        sum_hess += hessian[i];
     }
-
-    let sum_grad: f64 = indices.iter().map(|&i| gradient[idx_to_pos[i]]).sum();
-    let sum_hess: f64 = indices.iter().map(|&i| hessian[idx_to_pos[i]]).sum();
     let leaf_value = if sum_hess.abs() > 1e-10 {
-        -sum_grad / sum_hess
+        -sum_grad / (sum_hess + GB_LEAF_REG_LAMBDA)
     } else {
         0.0
     };
@@ -305,43 +492,50 @@ fn build_regression_tree(
         return RegressionTreeNode::new_leaf(leaf_value, indices.len());
     }
 
-    let max_features = config.max_features.unwrap_or(p);
+    let max_features = config.max_features.unwrap_or(features.n_vars);
 
     let best_split = find_best_split_regression(
-        x,
-        n,
-        p,
+        features,
         gradient,
         hessian,
         indices,
+        sum_grad,
+        sum_hess,
         max_features,
         config.min_samples_leaf,
         rng,
+        node_mult,
     );
 
     match best_split {
-        Some((split_var, split_value, left_idx, right_idx)) => {
+        Some((split_var, split_value)) => {
+            let split_pos =
+                partition_gb_in_place(indices, &features.x_cols[split_var], split_value);
+            if split_pos < config.min_samples_leaf
+                || indices.len() - split_pos < config.min_samples_leaf
+            {
+                return RegressionTreeNode::new_leaf(leaf_value, indices.len());
+            }
+            let (left_idx, right_idx) = indices.split_at_mut(split_pos);
             let left_child = build_regression_tree(
-                x,
-                n,
-                p,
+                features,
                 gradient,
                 hessian,
-                &left_idx,
+                left_idx,
                 config,
                 depth + 1,
                 rng,
+                node_mult,
             );
             let right_child = build_regression_tree(
-                x,
-                n,
-                p,
+                features,
                 gradient,
                 hessian,
-                &right_idx,
+                right_idx,
                 config,
                 depth + 1,
                 rng,
+                node_mult,
             );
 
             RegressionTreeNode {
@@ -365,44 +559,85 @@ fn fit_gradient_boost_inner(
     status: &[i32],
     config: &GradientBoostSurvivalConfig,
 ) -> GradientBoostSurvival {
-    let mut unique_times: Vec<f64> = time.to_vec();
-    unique_times.sort_by(f64::total_cmp);
-    unique_times.dedup();
+    let mut time_order_asc: Vec<usize> = (0..n_obs).collect();
+    time_order_asc.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
+
+    let mut unique_times: Vec<f64> = Vec::with_capacity(n_obs);
+    for &i in &time_order_asc {
+        let t = time[i];
+        if unique_times.last().copied() != Some(t) {
+            unique_times.push(t);
+        }
+    }
+
+    let mut time_order_desc: Vec<usize> = (0..n_obs).collect();
+    time_order_desc.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
+
+    let features = PreparedGBFeatures::new(x, n_obs, n_vars);
 
     let mut predictions = vec![0.0; n_obs];
     let mut trees = Vec::with_capacity(config.n_estimators);
     let mut train_loss = Vec::with_capacity(config.n_estimators);
     let mut feature_importance = vec![0.0; n_vars];
 
+    let mut gradient = vec![0.0; n_obs];
+    let mut hessian = vec![0.0; n_obs];
+    let mut mult = vec![0u32; n_obs];
+    let mut node_mult = vec![0u32; n_obs];
+
     let base_seed = config.seed.unwrap_or(crate::constants::DEFAULT_RANDOM_SEED);
+    let sample_size = (n_obs as f64 * config.subsample).ceil() as usize;
+    let is_full_sample = config.subsample >= 1.0;
+    let mut indices = vec![0usize; if is_full_sample { n_obs } else { sample_size }];
 
     for iter in 0..config.n_estimators {
         let mut rng = crate::internal::rng::Rng::with_seed(base_seed.wrapping_add(iter as u64));
 
-        let sample_size = (n_obs as f64 * config.subsample).ceil() as usize;
-        let indices: Vec<usize> = if config.subsample < 1.0 {
-            (0..sample_size).map(|_| rng.usize(0..n_obs)).collect()
+        if is_full_sample {
+            for (i, slot) in indices.iter_mut().enumerate() {
+                *slot = i;
+            }
         } else {
-            (0..n_obs).collect()
-        };
+            for slot in &mut indices {
+                *slot = rng.usize(0..n_obs);
+            }
+        }
 
-        let (gradient, hessian) = match config.loss {
-            GBSurvLoss::CoxPH => compute_cox_gradient_hessian(time, status, &predictions, &indices),
-            _ => compute_cox_gradient_hessian(time, status, &predictions, &indices),
-        };
+        compute_cox_gradient_hessian_into(
+            status,
+            &predictions,
+            &time_order_desc,
+            &indices,
+            is_full_sample,
+            &mut mult,
+            &mut gradient,
+            &mut hessian,
+        );
 
         let tree = build_regression_tree(
-            x, n_obs, n_vars, &gradient, &hessian, &indices, config, 0, &mut rng,
+            &features,
+            &gradient,
+            &hessian,
+            &mut indices,
+            config,
+            0,
+            &mut rng,
+            &mut node_mult,
         );
 
         update_feature_importance(&tree, &mut feature_importance);
 
-        for i in 0..n_obs {
-            let x_row: Vec<f64> = (0..n_vars).map(|j| x[i * n_vars + j]).collect();
-            predictions[i] += config.learning_rate * predict_regression_tree(&tree, &x_row);
+        let lr = config.learning_rate;
+        let update_pred = |(i, pred): (usize, &mut f64)| {
+            *pred += lr * predict_regression_tree(&tree, &x[i * n_vars..(i + 1) * n_vars]);
+        };
+        if n_obs >= 256 {
+            predictions.par_iter_mut().enumerate().for_each(update_pred);
+        } else {
+            predictions.iter_mut().enumerate().for_each(update_pred);
         }
 
-        let loss = compute_cox_loss(time, status, &predictions);
+        let loss = compute_cox_loss_sorted(status, &predictions, &time_order_desc);
         train_loss.push(loss);
 
         trees.push(tree);
@@ -415,7 +650,8 @@ fn fit_gradient_boost_inner(
         }
     }
 
-    let baseline_hazard = compute_baseline_hazard(time, status, &predictions, &unique_times);
+    let baseline_hazard =
+        compute_baseline_hazard_sorted(time, status, &predictions, &unique_times, &time_order_asc);
 
     GradientBoostSurvival {
         trees,
@@ -428,20 +664,21 @@ fn fit_gradient_boost_inner(
     }
 }
 
-fn predict_regression_tree(node: &RegressionTreeNode, x_row: &[f64]) -> f64 {
-    match (&node.split_var, &node.split_value) {
-        (Some(var), Some(val)) => {
-            if x_row[*var] <= *val {
-                if let Some(ref left) = node.left {
-                    return predict_regression_tree(left, x_row);
-                }
-            } else if let Some(ref right) = node.right {
-                return predict_regression_tree(right, x_row);
+#[inline]
+fn predict_regression_tree(mut node: &RegressionTreeNode, x_row: &[f64]) -> f64 {
+    while let (Some(var), Some(val)) = (node.split_var, node.split_value) {
+        if x_row[var] <= val {
+            if let Some(ref left) = node.left {
+                node = left;
+                continue;
             }
-            node.prediction
+        } else if let Some(ref right) = node.right {
+            node = right;
+            continue;
         }
-        _ => node.prediction,
+        break;
     }
+    node.prediction
 }
 
 #[derive(Debug, Clone)]
@@ -459,6 +696,18 @@ pub struct GradientBoostSurvival {
     #[pyo3(get)]
     pub train_loss: Vec<f64>,
     n_vars: usize,
+}
+
+impl GradientBoostSurvival {
+    #[inline]
+    fn predict_row_risk(&self, x_new: &[f64], i: usize) -> f64 {
+        let x_row = &x_new[i * self.n_vars..(i + 1) * self.n_vars];
+        let mut risk = 0.0;
+        for tree in &self.trees {
+            risk += self.learning_rate * predict_regression_tree(tree, x_row);
+        }
+        risk
+    }
 }
 
 #[pymethods]
@@ -485,39 +734,29 @@ impl GradientBoostSurvival {
     #[pyo3(signature = (x_new, n_new))]
     pub fn predict_risk(&self, x_new: Vec<f64>, n_new: usize) -> PyResult<Vec<f64>> {
         validate_prediction_input(&x_new, n_new, self.n_vars)?;
-
-        let predictions: Vec<f64> = (0..n_new)
-            .into_par_iter()
-            .map(|i| {
-                let x_row: Vec<f64> = (0..self.n_vars)
-                    .map(|j| x_new[i * self.n_vars + j])
-                    .collect();
-                let mut pred = 0.0;
-                for tree in &self.trees {
-                    pred += self.learning_rate * predict_regression_tree(tree, &x_row);
-                }
-                pred
-            })
-            .collect();
-
-        Ok(predictions)
+        Ok(detach_gil(|| {
+            (0..n_new)
+                .into_par_iter()
+                .map(|i| self.predict_row_risk(&x_new, i))
+                .collect()
+        }))
     }
 
     #[pyo3(signature = (x_new, n_new))]
     pub fn predict_survival(&self, x_new: Vec<f64>, n_new: usize) -> PyResult<Vec<Vec<f64>>> {
-        let risk_scores = self.predict_risk(x_new, n_new)?;
-
-        let survival: Vec<Vec<f64>> = risk_scores
-            .par_iter()
-            .map(|&risk| {
-                self.baseline_hazard
-                    .iter()
-                    .map(|&h| (-h * risk.exp()).exp())
-                    .collect()
-            })
-            .collect();
-
-        Ok(survival)
+        validate_prediction_input(&x_new, n_new, self.n_vars)?;
+        Ok(detach_gil(|| {
+            (0..n_new)
+                .into_par_iter()
+                .map(|i| {
+                    let neg_exp_risk = -self.predict_row_risk(&x_new, i).clamp(-700.0, 700.0).exp();
+                    self.baseline_hazard
+                        .iter()
+                        .map(|&h| (h * neg_exp_risk).exp())
+                        .collect()
+                })
+                .collect()
+        }))
     }
 
     #[pyo3(signature = (x_new, n_new))]
@@ -526,19 +765,16 @@ impl GradientBoostSurvival {
         x_new: Vec<f64>,
         n_new: usize,
     ) -> PyResult<Vec<Vec<f64>>> {
-        let risk_scores = self.predict_risk(x_new, n_new)?;
-
-        let cumhaz: Vec<Vec<f64>> = risk_scores
-            .par_iter()
-            .map(|&risk| {
-                self.baseline_hazard
-                    .iter()
-                    .map(|&h| h * risk.exp())
-                    .collect()
-            })
-            .collect();
-
-        Ok(cumhaz)
+        validate_prediction_input(&x_new, n_new, self.n_vars)?;
+        Ok(detach_gil(|| {
+            (0..n_new)
+                .into_par_iter()
+                .map(|i| {
+                    let exp_risk = self.predict_row_risk(&x_new, i).clamp(-700.0, 700.0).exp();
+                    self.baseline_hazard.iter().map(|&h| h * exp_risk).collect()
+                })
+                .collect()
+        }))
     }
 
     #[getter]
@@ -558,22 +794,22 @@ impl GradientBoostSurvival {
                 "percentile must be between 0 and 1",
             ));
         }
+        validate_prediction_input(&x_new, n_new, self.n_vars)?;
 
-        let survival = self.predict_survival(x_new, n_new)?;
-
-        let times: Vec<Option<f64>> = survival
-            .par_iter()
-            .map(|surv| {
-                for (i, &s) in surv.iter().enumerate() {
-                    if s <= percentile && i < self.unique_times.len() {
-                        return Some(self.unique_times[i]);
-                    }
-                }
-                None
-            })
-            .collect();
-
-        Ok(times)
+        let n_times = self.baseline_hazard.len().min(self.unique_times.len());
+        Ok(detach_gil(|| {
+            (0..n_new)
+                .into_par_iter()
+                .map(|i| {
+                    let neg_exp_risk = -self.predict_row_risk(&x_new, i).clamp(-700.0, 700.0).exp();
+                    (0..n_times)
+                        .find(|&t_idx| {
+                            (self.baseline_hazard[t_idx] * neg_exp_risk).exp() <= percentile
+                        })
+                        .map(|t_idx| self.unique_times[t_idx])
+                })
+                .collect()
+        }))
     }
 
     #[pyo3(signature = (x_new, n_new))]
@@ -601,24 +837,56 @@ fn update_feature_importance(node: &RegressionTreeNode, importance: &mut [f64]) 
     }
 }
 
-fn compute_cox_loss(time: &[f64], status: &[i32], predictions: &[f64]) -> f64 {
-    let n = time.len();
-    let mut indices: Vec<usize> = (0..n).collect();
-    indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
-
+fn compute_cox_loss_sorted(status: &[i32], predictions: &[f64], time_order_desc: &[usize]) -> f64 {
     let mut loglik = 0.0;
     let mut risk_sum = 0.0;
 
-    for &i in &indices {
-        let exp_pred = predictions[i].clamp(-700.0, 700.0).exp();
+    for &i in time_order_desc {
+        let pred = predictions[i];
+        let exp_pred = pred.clamp(-700.0, 700.0).exp();
         risk_sum += exp_pred;
 
         if status[i] == 1 {
-            loglik += predictions[i] - risk_sum.ln();
+            loglik += pred - risk_sum.ln();
         }
     }
 
     -loglik
+}
+
+fn compute_baseline_hazard_sorted(
+    time: &[f64],
+    status: &[i32],
+    predictions: &[f64],
+    unique_times: &[f64],
+    time_order_asc: &[usize],
+) -> Vec<f64> {
+    let n = time.len();
+
+    let exp_preds: Vec<f64> = predictions
+        .iter()
+        .map(|&p| p.clamp(-700.0, 700.0).exp())
+        .collect();
+
+    let mut risk_sum = exp_preds.iter().sum::<f64>();
+    let mut baseline_hazard = Vec::with_capacity(unique_times.len());
+    let mut cum_haz = 0.0;
+
+    let mut time_idx = 0;
+
+    for &ut in unique_times {
+        while time_idx < n && time[time_order_asc[time_idx]] <= ut {
+            let idx = time_order_asc[time_idx];
+            if status[idx] == 1 && risk_sum > 0.0 {
+                cum_haz += 1.0 / risk_sum;
+            }
+            risk_sum -= exp_preds[idx];
+            time_idx += 1;
+        }
+        baseline_hazard.push(cum_haz);
+    }
+
+    baseline_hazard
 }
 
 #[pyfunction]

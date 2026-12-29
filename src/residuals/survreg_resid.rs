@@ -4,11 +4,12 @@ use crate::internal::match_arg::match_arg;
 use crate::internal::validation::validate_length;
 use crate::regression::parametric_survival::SurvregFit;
 use crate::regression::survreg_distributions::{
-    SurvregDensity, SurvregDistribution, SurvregFamily,
+    SurvregDensity, SurvregDistribution, SurvregFamily, SurvregTransform,
 };
 use crate::regression::survreg_kernels::{BuiltinKernel, with_builtin_kernel};
 use ndarray::{Array2, ArrayView1};
 use pyo3::prelude::*;
+use rayon::prelude::*;
 
 #[doc = " The `type` argument of `residuals.survreg`."]
 #[pyclass(module = "survival._survival", eq, eq_int, from_py_object)]
@@ -108,6 +109,7 @@ pub(crate) fn survreg_deriv<K: BuiltinKernel>(
 /// The `dg` and `ddg` columns of [`survreg_deriv`] alone, which is all that
 /// `survreg`'s starting values read: the logarithm and the scale derivatives
 /// are not computed.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn location_deriv<K: BuiltinKernel>(
     kernel: K,
@@ -126,6 +128,89 @@ pub(crate) fn location_deriv<K: BuiltinKernel>(
     };
     let (_, dg, ddg) = LocationTerms::new(dmat, dmat2, z, status).derivatives(sigma);
     (dg, ddg - dg * dg)
+}
+
+/// Bitwise-identical to [`location_deriv`], reusing precomputed `d0 = kernel.density(0.0)`
+/// whenever `z == +0.0` (which occurs on every non-interval row of `derfun`).
+#[inline(always)]
+pub(crate) fn location_deriv_with_zero<K: BuiltinKernel>(
+    kernel: K,
+    d0: SurvregDensity,
+    y1: f64,
+    y2: f64,
+    status: i32,
+    eta: f64,
+    sigma: f64,
+) -> (f64, f64) {
+    let z = (y1 - eta) / sigma;
+    let dmat = if z.to_bits() == 0.0_f64.to_bits() {
+        d0
+    } else {
+        kernel.density(z)
+    };
+    let dmat2 = if status == 3 {
+        let z2 = (y2 - eta) / sigma;
+        if z2.to_bits() == 0.0_f64.to_bits() {
+            d0
+        } else {
+            kernel.density(z2)
+        }
+    } else {
+        dmat
+    };
+    let (_, dg, ddg) = LocationTerms::new(dmat, dmat2, z, status).derivatives(sigma);
+    (dg, ddg - dg * dg)
+}
+
+/// The `(dg, ds)` columns of [`survreg_deriv`] alone (all that `Dfbeta`,
+/// `Dfbetas`, and `Ldcase` read): skips `g` (`ln`), `ddg`, `dds`, `dsg`, and
+/// unused distribution tails while staying bitwise identical to `(d[1], d[3])`.
+#[inline(always)]
+fn score_deriv<K: BuiltinKernel>(
+    kernel: K,
+    y1: f64,
+    y2: f64,
+    status: i32,
+    eta: f64,
+    sigma: f64,
+) -> (f64, f64) {
+    let z = (y1 - eta) / sigma;
+    match status {
+        1 => {
+            let score = kernel.score_density_exact(z);
+            let dg = -(1.0 / sigma) * score;
+            let ds = dg * sigma * z;
+            (dg, ds - 1.0)
+        }
+        0 => {
+            let (surv, pdf) = kernel.score_density_right(z);
+            let tdenom = 1.0 / surv;
+            let dg = -(tdenom / sigma) * (-pdf);
+            let ds = dg * sigma * z;
+            (dg, ds)
+        }
+        2 => {
+            let (cdf, pdf) = kernel.score_density_left(z);
+            let tdenom = 1.0 / cdf;
+            let dg = -(tdenom / sigma) * pdf;
+            let ds = dg * sigma * z;
+            (dg, ds)
+        }
+        _ => {
+            let dmat = kernel.density(z);
+            let z2 = (y2 - eta) / sigma;
+            let dmat2 = kernel.density(z2);
+            let raw_denom = if z > 0.0 {
+                dmat.survival - dmat2.survival
+            } else {
+                dmat2.cdf - dmat.cdf
+            };
+            let tdenom = 1.0 / raw_denom;
+            let dg = -(tdenom / sigma) * (dmat2.pdf - dmat.pdf);
+            let ds = tdenom * (z * dmat.pdf - z2 * dmat2.pdf);
+            (dg, ds)
+        }
+    }
 }
 
 /// What every column of the derivative matrix is built from: the probability
@@ -255,18 +340,6 @@ fn r_sign(value: f64) -> f64 {
     if value == 0.0 { 0.0 } else { value.signum() }
 }
 
-/// `out = score %*% matrix`, for the leading `out.len()` columns.
-fn row_times_matrix_into(out: &mut [f64], score: &[f64], matrix: &[Vec<f64>]) {
-    // Each output column accumulates in score order while each covariance
-    // row is read contiguously. Match the initial value of f64::sum.
-    out.fill(-0.0);
-    for (&s, row) in score.iter().zip(matrix) {
-        for (value, &v) in out.iter_mut().zip(row) {
-            *value += s * v;
-        }
-    }
-}
-
 /// Writes one observation's score row into `row`: `eta_part` times its
 /// covariates, then, when the row has `Log(scale)` columns, `scale_part` in its
 /// stratum's column and zero in the others.
@@ -355,6 +428,140 @@ pub fn residuals_survreg(
     })
 }
 
+/// `out = score %*% flat_v`, where `flat_v` is row-major `score.len() x out.len()`.
+#[inline]
+fn row_times_flat_matrix_into(out: &mut [f64], score: &[f64], flat_v: &[f64], width: usize) {
+    out.fill(-0.0);
+    for (k, &s) in score.iter().enumerate() {
+        let vrow = &flat_v[k * width..(k + 1) * width];
+        for (value, &v) in out.iter_mut().zip(vrow) {
+            *value += s * v;
+        }
+    }
+}
+
+fn flatten_variance(variance: &[Vec<f64>], width: usize) -> Vec<f64> {
+    let mut flat = Vec::with_capacity(width * width);
+    for row in variance.iter().take(width) {
+        flat.extend_from_slice(&row[..width]);
+    }
+    flat
+}
+
+fn visit_collapsed_dfbeta_builtin<K: BuiltinKernel>(
+    fit: &SurvregFit,
+    kernel: K,
+    groups: &DenseGroups,
+    weights: Option<&[f64]>,
+    flat_v: &[f64],
+    width: usize,
+    standardize: Option<&[f64]>,
+    mut visit: impl FnMut(&[f64]),
+) -> SurvivalResult<()> {
+    let n = fit.n;
+    let nvar = fit.nvar();
+    let has_scale_cols = width > nvar;
+    let ngroups = groups.count;
+    let x_std = fit.covariates.as_standard_layout();
+    let x_slice = x_std.as_slice().expect("standard layout");
+    let eta = &fit.linear_predictors;
+    let status = &fit.status;
+    let strata = &fit.strata;
+    let scales = &fit.scale;
+    let ranks = &groups.ids;
+
+    // Fast path for log/identity transform without callbacks and without interval
+    // endpoints avoids allocating temporary `y1`/`y2`/`sigma`/`deriv` vectors.
+    let transform = fit.distribution.transform;
+    let inline_transform =
+        fit.distribution.transform_callbacks.is_none() && transform != SurvregTransform::Custom;
+    let (y1_buf, y2_buf);
+    let precomputed_y: Option<(&[f64], &[f64])> = if inline_transform {
+        None
+    } else {
+        (y1_buf, y2_buf) =
+            fit.distribution
+                .transformed_endpoints(&fit.time, fit.time2.as_deref(), status)?;
+        Some((&y1_buf, &y2_buf))
+    };
+
+    let row_endpoints = |i: usize| -> (f64, f64) {
+        if let Some((y1, y2)) = precomputed_y {
+            (y1[i], y2[i])
+        } else {
+            let t1 = fit.time[i];
+            let y1 = if transform == SurvregTransform::Log {
+                t1.ln()
+            } else {
+                t1
+            };
+            let y2 = if status[i] == 3 {
+                let t2 = fit.time2.as_deref().expect("interval rows have time2")[i];
+                if transform == SurvregTransform::Log {
+                    t2.ln()
+                } else {
+                    t2
+                }
+            } else {
+                y1
+            };
+            (y1, y2)
+        }
+    };
+
+    // Collapse weighted scores into `G x width` FIRST, then multiply ONLY the
+    // `G` group score rows by `V` (64x fewer matvecs for G=64, n=4096).
+    let accumulate_range = |start: usize, end: usize| -> Vec<f64> {
+        let mut sums = vec![0.0; ngroups * width];
+        for i in start..end {
+            let s_idx = strata[i];
+            let (y1, y2) = row_endpoints(i);
+            let (dg, ds) = score_deriv(kernel, y1, y2, status[i], eta[i], scales[s_idx]);
+            let w = weights.map_or(1.0, |ws| ws[i]);
+            let w_dg = w * dg;
+            let g_base = ranks[i] * width;
+            let dst = &mut sums[g_base..g_base + width];
+            let x_row = &x_slice[i * nvar..(i + 1) * nvar];
+            for (acc, &xv) in dst[..nvar].iter_mut().zip(x_row) {
+                *acc += w_dg * xv;
+            }
+            if has_scale_cols {
+                dst[nvar + s_idx] += w * ds;
+            }
+        }
+        sums
+    };
+    let group_scores: Vec<f64> = if n >= 2048 && ngroups * width <= 65_536 {
+        let partials: Vec<Vec<f64>> = (0..n)
+            .into_par_iter()
+            .step_by(1024)
+            .map(|start| accumulate_range(start, (start + 1024).min(n)))
+            .collect();
+        let mut total = vec![0.0; ngroups * width];
+        for part in partials {
+            for (a, b) in total.iter_mut().zip(&part) {
+                *a += b;
+            }
+        }
+        total
+    } else {
+        accumulate_range(0, n)
+    };
+
+    let mut out_row = vec![0.0; width];
+    for g in 0..ngroups {
+        let score_row = &group_scores[g * width..(g + 1) * width];
+        row_times_flat_matrix_into(&mut out_row, score_row, flat_v, width);
+        if let Some(factors) = standardize {
+            for (entry, &factor) in out_row.iter_mut().zip(factors) {
+                *entry *= factor;
+            }
+        }
+        visit(&out_row);
+    }
+    Ok(())
+}
+
 fn visit_residuals(
     fit: &SurvregFit,
     residual_type: SurvregResidType,
@@ -371,14 +578,50 @@ fn visit_residuals(
         Matrix => 6,
         _ => 1,
     };
-    let mut collapsed = collapse
-        .map(|groups| CollapsedRows::new(groups, fit.n, output_width))
-        .transpose()?;
     let weights = if weighted {
         fit.weights.as_deref()
     } else {
         None
     };
+
+    let distribution = &fit.distribution;
+    let is_builtin =
+        distribution.family != SurvregFamily::Custom && distribution.callbacks.is_none();
+
+    // Collapsed Dfbeta/Dfbetas fast path for large n (>= 1024): collapse
+    // weighted scores into G groups first, then multiply only G rows by flat V.
+    if matches!(residual_type, Dfbeta | Dfbetas)
+        && is_builtin
+        && fit.n >= 1024
+        && let Some(collapse_codes) = collapse
+    {
+        validate_length(fit.n, collapse_codes.len(), "collapse")?;
+        let flat_v = flatten_variance(variance, width);
+        if flat_v.iter().all(|v| v.is_finite()) {
+            let groups = DenseGroups::from_usize(collapse_codes);
+            let standardize = (residual_type == Dfbetas).then(|| {
+                (0..width)
+                    .map(|j| 1.0 / variance[j][j].sqrt())
+                    .collect::<Vec<_>>()
+            });
+            return with_builtin_kernel!(distribution, kernel => {
+                visit_collapsed_dfbeta_builtin(
+                    fit,
+                    kernel,
+                    &groups,
+                    weights,
+                    &flat_v,
+                    width,
+                    standardize.as_deref(),
+                    visit,
+                )
+            });
+        }
+    }
+
+    let mut collapsed = collapse
+        .map(|groups| CollapsedRows::new(groups, fit.n, output_width))
+        .transpose()?;
     let mut emit = |i: usize, row: &mut [f64]| {
         if let Some(weights) = weights {
             row.iter_mut().for_each(|v| *v *= weights[i]);
@@ -389,7 +632,6 @@ fn visit_residuals(
         }
     };
 
-    let distribution = &fit.distribution;
     let (y1, y2) =
         distribution.transformed_endpoints(&fit.time, fit.time2.as_deref(), &fit.status)?;
     let sigma: Vec<_> = fit.strata.iter().map(|&s| fit.scale[s]).collect();
@@ -401,6 +643,42 @@ fn visit_residuals(
         for (i, (center, fitted)) in centers.iter().zip(predictions).enumerate() {
             emit(i, &mut [center - fitted]);
         }
+    } else if matches!(residual_type, Dfbeta | Dfbetas | Ldcase) && is_builtin {
+        // Bit-exact score-only path: computes only (dg, ds) without allocating
+        // the full 6-column derivative matrix or computing g (ln), ddg, dds, dsg.
+        let flat_v = flatten_variance(variance, width);
+        let standardize = (residual_type == Dfbetas).then(|| {
+            (0..width)
+                .map(|j| 1.0 / variance[j][j].sqrt())
+                .collect::<Vec<_>>()
+        });
+        let mut score = vec![0.0; width];
+        let mut row = vec![0.0; width];
+        with_builtin_kernel!(distribution, kernel => {
+            for i in 0..fit.n {
+                let (location, scale_part) =
+                    score_deriv(kernel, y1[i], y2[i], fit.status[i], eta[i], sigma[i]);
+                fill_score_row(
+                    &mut score,
+                    fit.covariates.row(i),
+                    location,
+                    scale_part,
+                    fit.strata[i],
+                );
+                row_times_flat_matrix_into(&mut row, &score, &flat_v, width);
+                if let Some(factors) = &standardize {
+                    for (entry, factor) in row.iter_mut().zip(factors) {
+                        *entry *= factor;
+                    }
+                }
+                if matches!(residual_type, Dfbeta | Dfbetas) {
+                    emit(i, &mut row);
+                } else {
+                    let displacement = row.iter().zip(&score).map(|(v, s)| v * s).sum();
+                    emit(i, &mut [displacement]);
+                }
+            }
+        });
     } else {
         let deriv = survreg_derivatives(distribution, &y1, &y2, &fit.status, eta, &sigma)?;
         match residual_type {
@@ -425,6 +703,7 @@ fn visit_residuals(
                 }
             }
             Dfbeta | Dfbetas | Ldcase | Ldresp | Ldshape => {
+                let flat_v = flatten_variance(variance, width);
                 let standardize = (residual_type == Dfbetas).then(|| {
                     (0..width)
                         .map(|j| 1.0 / variance[j][j].sqrt())
@@ -445,7 +724,7 @@ fn visit_residuals(
                         scale,
                         fit.strata[i],
                     );
-                    row_times_matrix_into(&mut row, &score, variance);
+                    row_times_flat_matrix_into(&mut row, &score, &flat_v, width);
                     if let Some(factors) = &standardize {
                         for (entry, factor) in row.iter_mut().zip(factors) {
                             *entry *= factor;
@@ -587,7 +866,60 @@ mod tests {
             vec![0.2, 0.3, 3.0],
         ];
         let mut row = [f64::NAN; 3];
-        row_times_matrix_into(&mut row, &[2.0, 8.0, 5.0], &vv);
+        let flat = flatten_variance(&vv, 3);
+        row_times_flat_matrix_into(&mut row, &[2.0, 8.0, 5.0], &flat, 3);
         assert_eq!(row, [3.8, 17.7, 17.8]);
+    }
+
+    #[test]
+    fn collapsed_dfbeta_fast_path_matches_summed_rowwise_dfbeta() {
+        use crate::regression::parametric_survival::{SurvregControl, SurvregData, survreg_fit};
+        let n = 1200; // exceeds collapse-first threshold (1024)
+        let time: Vec<f64> = (0..n).map(|i| 1.0 + (i % 50) as f64 * 0.3).collect();
+        let status: Vec<i32> = (0..n).map(|i| i32::from(i % 4 != 0)).collect();
+        let design = Array2::from_shape_fn((n, 4), |(i, j)| {
+            if j == 0 {
+                1.0
+            } else {
+                ((i * (j + 2)) % 17) as f64 * 0.1 - 0.5
+            }
+        });
+        let weights: Vec<f64> = (0..n).map(|i| 0.5 + (i % 5) as f64 * 0.2).collect();
+        let strata: Vec<usize> = (0..n).map(|i| i % 3).collect();
+        let data = SurvregData::try_new(
+            time,
+            status,
+            design,
+            None,
+            Some(weights),
+            None,
+            Some(strata),
+            None,
+        )
+        .unwrap();
+        let dist = SurvregDistribution::from_name("weibull", None).unwrap();
+        let fit = survreg_fit(&data, &dist, None, 0.0, &SurvregControl::default(), false).unwrap();
+        let groups: Vec<usize> = (0..n).map(|i| (i % 32) * 3).collect();
+        let collapsed =
+            residuals_survreg(&fit, SurvregResidType::Dfbeta, true, Some(&groups), true).unwrap();
+        let uncollapsed =
+            residuals_survreg(&fit, SurvregResidType::Dfbeta, true, None, true).unwrap();
+        let width = uncollapsed.values[0].len();
+        let mut expected = vec![vec![0.0; width]; 32];
+        for (i, row) in uncollapsed.values.iter().enumerate() {
+            let g = i % 32;
+            for c in 0..width {
+                expected[g][c] += row[c];
+            }
+        }
+        assert_eq!(collapsed.values.len(), 32);
+        for (g, (got_row, exp_row)) in collapsed.values.iter().zip(&expected).enumerate() {
+            for (c, (&got, &exp)) in got_row.iter().zip(exp_row).enumerate() {
+                assert!(
+                    (got - exp).abs() <= 1e-12 * exp.abs().max(1.0),
+                    "group {g} col {c}: {got} vs {exp}"
+                );
+            }
+        }
     }
 }

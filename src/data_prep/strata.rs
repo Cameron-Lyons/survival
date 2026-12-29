@@ -92,27 +92,31 @@ pub fn strata(
         codes.push(level_codes);
     }
 
-    const FLAT_TABLE_LIMIT: usize = 65_536;
-    if labels.len() == 1 {
-        let level_labels = &labels[0];
-        let col = &codes[0];
-        let mut raw_counts = vec![0usize; level_labels.len()];
-        for &entry in col {
-            if let Some(code) = entry {
-                raw_counts[code] += 1;
+    // Fast path 1: single variable — direct O(n + k) counting table without BTreeMap or Vec<usize> per row.
+    if codes.len() == 1 {
+        let var_codes = &codes[0];
+        let var_labels = &labels[0];
+        let k = var_labels.len();
+        let mut level_counts = vec![0usize; k];
+        for &c in var_codes {
+            if let Some(code) = c {
+                level_counts[code] += 1;
             }
         }
-        let mut remap = vec![0usize; level_labels.len()];
+        let mut remap = vec![0usize; k];
         let mut levels = Vec::new();
         let mut counts = Vec::new();
-        for (old, &count) in raw_counts.iter().enumerate() {
-            if count > 0 {
-                remap[old] = levels.len();
-                levels.push(level_labels[old].clone());
-                counts.push(count);
+        for lvl in 0..k {
+            if level_counts[lvl] > 0 {
+                remap[lvl] = levels.len();
+                levels.push(var_labels[lvl].clone());
+                counts.push(level_counts[lvl]);
             }
         }
-        let out_codes = col.iter().map(|entry| entry.map(|c| remap[c])).collect();
+        let out_codes = var_codes
+            .iter()
+            .map(|&c| c.map(|code| remap[code]))
+            .collect();
         return Ok(StrataResult {
             codes: out_codes,
             levels,
@@ -120,52 +124,70 @@ pub fn strata(
         });
     }
 
-    let total_combos = labels
-        .iter()
-        .try_fold(1usize, |acc, l| acc.checked_mul(l.len()))
-        .filter(|&prod| prod > 0 && prod <= FLAT_TABLE_LIMIT);
-    if let Some(prod) = total_combos {
-        let dims: Vec<usize> = labels.iter().map(Vec::len).collect();
-        let mut flat_idx: Vec<Option<usize>> = Vec::with_capacity(n);
-        let mut raw_counts = vec![0usize; prod];
-        for row in 0..n {
-            let mut idx = 0usize;
-            let mut valid = true;
-            for (k, col) in codes.iter().enumerate() {
-                if let Some(c) = col[row] {
-                    idx = idx * dims[k] + c;
-                } else {
-                    valid = false;
-                    break;
+    // Fast path 2: multiple variables whose mixed-radix product fits in u64.
+    let radices: Vec<u64> = labels.iter().map(|l| l.len().max(1) as u64).collect();
+    if let Some(total) = radices.iter().try_fold(1u64, |acc, &r| acc.checked_mul(r)) {
+        let row_keys: Vec<Option<u64>> = (0..n)
+            .map(|row| {
+                let mut key = 0u64;
+                for (var_codes, &radix) in codes.iter().zip(&radices) {
+                    key = key * radix + var_codes[row]? as u64;
+                }
+                Some(key)
+            })
+            .collect();
+        let mut parts: Vec<&str> = vec![""; labels.len()];
+        let mut format_combo = |mut rem: u64| {
+            for k in (0..labels.len()).rev() {
+                let r = radices[k];
+                parts[k] = labels[k][(rem % r) as usize].as_str();
+                rem /= r;
+            }
+            parts.join(sep)
+        };
+        if total <= 65_536 {
+            let mut combo_counts = vec![0usize; total as usize];
+            for key in row_keys.iter().flatten() {
+                combo_counts[*key as usize] += 1;
+            }
+            let mut remap = vec![0usize; total as usize];
+            let (mut levels, mut counts) = (Vec::new(), Vec::new());
+            for (combo, &cnt) in combo_counts.iter().enumerate() {
+                if cnt > 0 {
+                    remap[combo] = levels.len();
+                    levels.push(format_combo(combo as u64));
+                    counts.push(cnt);
                 }
             }
-            if valid {
-                raw_counts[idx] += 1;
-                flat_idx.push(Some(idx));
-            } else {
-                flat_idx.push(None);
-            }
+            let out_codes = row_keys
+                .into_iter()
+                .map(|k| k.map(|key| remap[key as usize]))
+                .collect();
+            return Ok(StrataResult {
+                codes: out_codes,
+                levels,
+                counts,
+            });
         }
-        let mut remap = vec![0usize; prod];
-        let mut levels = Vec::new();
-        let mut counts = Vec::new();
-        let mut parts = vec![""; labels.len()];
-        for (idx, &count) in raw_counts.iter().enumerate() {
-            if count > 0 {
-                remap[idx] = levels.len();
-                let mut rem = idx;
-                for k in (0..labels.len()).rev() {
-                    let c = rem % dims[k];
-                    rem /= dims[k];
-                    parts[k] = labels[k][c].as_str();
-                }
-                levels.push(parts.join(sep));
-                counts.push(count);
-            }
+        let mut observed: BTreeMap<u64, usize> = BTreeMap::new();
+        for &key in row_keys.iter().flatten() {
+            *observed.entry(key).or_insert(0) += 1;
         }
-        let out_codes = flat_idx
+        let mut levels = Vec::with_capacity(observed.len());
+        let mut counts = Vec::with_capacity(observed.len());
+        let mut position: super::id_value::FxHashMap<u64, usize> =
+            super::id_value::FxHashMap::with_capacity_and_hasher(
+                observed.len(),
+                Default::default(),
+            );
+        for (index, (&key, &count)) in observed.iter().enumerate() {
+            levels.push(format_combo(key));
+            counts.push(count);
+            position.insert(key, index);
+        }
+        let out_codes = row_keys
             .into_iter()
-            .map(|entry| entry.map(|idx| remap[idx]))
+            .map(|k| k.map(|key| position[&key]))
             .collect();
         return Ok(StrataResult {
             codes: out_codes,
@@ -208,65 +230,80 @@ pub fn strata(
 }
 
 #[cfg(feature = "python")]
-fn extract_strata_codes(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Option<usize>>> {
-    use numpy::{PyArrayMethods, PyUntypedArray};
-    if obj.is_exact_instance_of::<PyUntypedArray>() {
-        if let Ok(arr) = obj.cast::<numpy::PyArray1<i64>>() {
-            let ro = arr.readonly();
-            if let Ok(slice) = ro.as_slice() {
-                return Ok(slice
-                    .iter()
-                    .map(|&v| if v < 0 { None } else { Some(v as usize) })
-                    .collect());
-            }
-        }
-        if let Ok(arr) = obj.cast::<numpy::PyArray1<i32>>() {
-            let ro = arr.readonly();
-            if let Ok(slice) = ro.as_slice() {
-                return Ok(slice
-                    .iter()
-                    .map(|&v| if v < 0 { None } else { Some(v as usize) })
-                    .collect());
-            }
-        }
-        if let Ok(arr) = obj.cast::<numpy::PyArray1<usize>>() {
-            let ro = arr.readonly();
-            if let Ok(slice) = ro.as_slice() {
-                return Ok(slice.iter().map(|&v| Some(v)).collect());
-            }
-        }
-        if let Ok(arr) = obj.cast::<numpy::PyArray1<u32>>() {
-            let ro = arr.readonly();
-            if let Ok(slice) = ro.as_slice() {
-                return Ok(slice.iter().map(|&v| Some(v as usize)).collect());
-            }
-        }
-        if let Ok(arr) = obj.cast::<numpy::PyArray1<i16>>() {
-            let ro = arr.readonly();
-            if let Ok(slice) = ro.as_slice() {
-                return Ok(slice
-                    .iter()
-                    .map(|&v| if v < 0 { None } else { Some(v as usize) })
-                    .collect());
-            }
-        }
-        if let Ok(arr) = obj.cast::<numpy::PyArray1<i8>>() {
-            let ro = arr.readonly();
-            if let Ok(slice) = ro.as_slice() {
-                return Ok(slice
-                    .iter()
-                    .map(|&v| if v < 0 { None } else { Some(v as usize) })
-                    .collect());
-            }
-        }
+#[derive(Debug)]
+pub(crate) struct PyStrataCodes(Vec<Option<usize>>);
+
+#[cfg(feature = "python")]
+fn try_extract_signed_int<'py, T>(obj: pyo3::Borrowed<'_, 'py, PyAny>) -> Option<Vec<Option<usize>>>
+where
+    T: numpy::Element + Copy + Into<i64>,
+{
+    use numpy::{PyArray1, PyArrayMethods, PyUntypedArrayMethods};
+
+    let array = obj.cast::<PyArray1<T>>().ok()?;
+    if !array.is_aligned() || array.strides()[0] % (std::mem::size_of::<T>() as isize) != 0 {
+        return None;
     }
-    obj.extract::<Vec<Option<usize>>>()
+    let ro = array.readonly();
+    if let Ok(slice) = ro.as_slice() {
+        return Some(
+            slice
+                .iter()
+                .map(|&v| usize::try_from(v.into()).ok())
+                .collect(),
+        );
+    }
+    let view = ro.as_array();
+    let mut out = Vec::with_capacity(view.len());
+    for &v in view {
+        out.push(usize::try_from(v.into()).ok());
+    }
+    Some(out)
 }
 
 #[cfg(feature = "python")]
-#[cfg(not(feature = "python"))]
-fn extract_strata_codes(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Option<usize>>> {
-    obj.extract::<Vec<Option<usize>>>()
+fn try_extract_unsigned_int<'py, T>(
+    obj: pyo3::Borrowed<'_, 'py, PyAny>,
+) -> Option<Vec<Option<usize>>>
+where
+    T: numpy::Element + Copy,
+    usize: TryFrom<T>,
+{
+    use numpy::{PyArray1, PyArrayMethods, PyUntypedArrayMethods};
+
+    let array = obj.cast::<PyArray1<T>>().ok()?;
+    if !array.is_aligned() || array.strides()[0] % (std::mem::size_of::<T>() as isize) != 0 {
+        return None;
+    }
+    let ro = array.readonly();
+    if let Ok(slice) = ro.as_slice() {
+        return Some(slice.iter().map(|&v| usize::try_from(v).ok()).collect());
+    }
+    let view = ro.as_array();
+    let mut out = Vec::with_capacity(view.len());
+    for &v in view {
+        out.push(usize::try_from(v).ok());
+    }
+    Some(out)
+}
+
+#[cfg(feature = "python")]
+impl<'py> FromPyObject<'_, 'py> for PyStrataCodes {
+    type Error = PyErr;
+
+    fn extract(obj: pyo3::Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        if obj.is_exact_instance_of::<numpy::PyUntypedArray>()
+            && let Some(codes) = try_extract_signed_int::<i64>(obj)
+                .or_else(|| try_extract_signed_int::<i32>(obj))
+                .or_else(|| try_extract_unsigned_int::<usize>(obj))
+                .or_else(|| try_extract_unsigned_int::<u32>(obj))
+                .or_else(|| try_extract_signed_int::<i16>(obj))
+                .or_else(|| try_extract_signed_int::<i8>(obj))
+        {
+            return Ok(Self(codes));
+        }
+        Ok(Self(obj.extract()?))
+    }
 }
 
 #[doc = " Python entry point of [`strata`]: parallel lists of names, level labels"]
@@ -278,7 +315,7 @@ pub(crate) fn strata_py(
     py: Python<'_>,
     names: Vec<String>,
     levels: Vec<Vec<String>>,
-    codes: Vec<Bound<'_, PyAny>>,
+    codes: Vec<PyStrataCodes>,
     na_group: bool,
     shortlabel: bool,
     sep: &str,
@@ -289,18 +326,14 @@ pub(crate) fn strata_py(
         )
         .into());
     }
-    let parsed_codes: Vec<Vec<Option<usize>>> = codes
-        .iter()
-        .map(extract_strata_codes)
-        .collect::<PyResult<_>>()?;
     let variables: Vec<StrataVariable> = names
         .into_iter()
         .zip(levels)
-        .zip(parsed_codes)
+        .zip(codes)
         .map(|((name, levels), codes)| StrataVariable {
             name,
             levels,
-            codes,
+            codes: codes.0,
         })
         .collect();
     Ok(py.detach(|| strata(&variables, na_group, shortlabel, sep))?)
@@ -398,5 +431,69 @@ mod tests {
             .is_err()
         );
         assert!(strata(&[variable("a", &["1"], &[Some(1)])], false, false, ", ").is_err());
+    }
+}
+
+#[cfg(all(test, feature = "python"))]
+mod python_tests {
+    use super::*;
+    use pyo3::ffi::c_str;
+    use pyo3::types::PyDict;
+
+    #[test]
+    fn py_strata_codes_handles_unaligned_and_masked_arrays() {
+        Python::initialize();
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            py.run(
+                c_str!(
+                    r#"
+import numpy as np
+dt8 = np.dtype([("pad", "u1"), ("code", "i8")], align=False)
+buf8 = np.empty(4, dtype=dt8)
+buf8["pad"] = 0x7f
+buf8["code"] = [0, 1, 0, 1]
+unaligned_i64 = buf8["code"]
+
+dt4 = np.dtype([("pad", "u1"), ("code", "i4")], align=False)
+buf4 = np.empty(4, dtype=dt4)
+buf4["pad"] = 0x7f
+buf4["code"] = [1, 0, 1, 0]
+unaligned_i32 = buf4["code"]
+
+aligned_i64 = np.array([0, 1, 1, 0], dtype=np.int64)
+aligned_i32 = np.array([1, 0, 0, 1], dtype=np.int32)
+masked_i64 = np.ma.array([0, 1, 0], dtype=np.int64, mask=[False, True, False])
+masked_i32 = np.ma.array([0, 1, 0], dtype=np.int32, mask=[False, True, False])
+"#
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+
+            for (name, expected) in [
+                ("unaligned_i64", vec![Some(0), Some(1), Some(0), Some(1)]),
+                ("unaligned_i32", vec![Some(1), Some(0), Some(1), Some(0)]),
+                ("aligned_i64", vec![Some(0), Some(1), Some(1), Some(0)]),
+                ("aligned_i32", vec![Some(1), Some(0), Some(0), Some(1)]),
+            ] {
+                let got: PyStrataCodes =
+                    globals.get_item(name).unwrap().unwrap().extract().unwrap();
+                assert_eq!(got.0, expected, "{name}");
+            }
+            for name in ["masked_i64", "masked_i32"] {
+                let err = globals
+                    .get_item(name)
+                    .unwrap()
+                    .unwrap()
+                    .extract::<PyStrataCodes>()
+                    .unwrap_err();
+                assert!(
+                    err.is_instance_of::<pyo3::exceptions::PyTypeError>(py),
+                    "{name}"
+                );
+            }
+        });
     }
 }

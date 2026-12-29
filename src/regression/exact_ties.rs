@@ -126,6 +126,7 @@ pub(crate) fn exact_tied_moments_scales(
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ExactRiskAccumulator {
     pub log_denom: f64,
     pub weight: LogScale,
@@ -157,71 +158,237 @@ impl ExactRiskAccumulator {
     }
 
     pub fn add_scale(&mut self, person: usize, weight: LogScale, covar: &Array2<f64>) {
+        let row = covar.row(person);
+        if let Some(slice) = row.to_slice() {
+            self.add_scale_slice(weight, slice);
+        } else {
+            let owned = row.to_vec();
+            self.add_scale_slice(weight, &owned);
+        }
+    }
+
+    pub fn add_scale_slice(&mut self, weight: LogScale, x: &[f64]) {
         if weight.is_zero() {
             return;
         }
+        let nvar = self.mean.len();
         if self.weight.is_zero() {
             self.weight = weight;
             self.log_denom = weight.log_value();
-            for variable in 0..self.mean.len() {
-                self.mean[variable] = covar[(person, variable)];
-            }
+            self.mean.copy_from_slice(x);
+            self.covariance.fill(0.0);
             return;
         }
-
         let (total_log_weight, existing_fraction, added_fraction) = self.weight.mix(weight);
-        for (variable, difference) in self.delta.iter_mut().enumerate() {
-            *difference = covar[(person, variable)] - self.mean[variable];
+        for ((difference, &xv), &mv) in self.delta.iter_mut().zip(x).zip(&self.mean) {
+            *difference = xv - mv;
         }
-        for row in 0..self.mean.len() {
-            for column in 0..self.mean.len() {
-                self.covariance[(row, column)] = existing_fraction * self.covariance[(row, column)]
-                    + existing_fraction * added_fraction * self.delta[row] * self.delta[column];
+        let cov_slice = self.covariance.as_slice_mut().expect("standard layout");
+        for r in 0..nvar {
+            let scaled = added_fraction * self.delta[r];
+            for c in 0..=r {
+                let val = existing_fraction * cov_slice[r * nvar + c]
+                    + (existing_fraction * self.delta[c]) * scaled;
+                cov_slice[r * nvar + c] = val;
+                cov_slice[c * nvar + r] = val;
             }
         }
-        for (variable, (mean, &difference)) in self.mean.iter_mut().zip(&self.delta).enumerate() {
-            *mean = if existing_fraction >= added_fraction {
-                *mean + added_fraction * difference
-            } else {
-                covar[(person, variable)] - existing_fraction * difference
-            };
+        if existing_fraction >= added_fraction {
+            for (mean, &difference) in self.mean.iter_mut().zip(&self.delta) {
+                *mean += added_fraction * difference;
+            }
+        } else {
+            for ((mean, &xv), &difference) in self.mean.iter_mut().zip(x).zip(&self.delta) {
+                *mean = xv - existing_fraction * difference;
+            }
+        }
+        self.weight = total_log_weight;
+        self.log_denom = self.weight.log_value();
+    }
+
+    pub fn merge_parts(&mut self, weight: LogScale, other_mean: &[f64], other_cov: &Array2<f64>) {
+        if weight.is_zero() {
+            return;
+        }
+        let nvar = self.mean.len();
+        if self.weight.is_zero() {
+            self.weight = weight;
+            self.log_denom = weight.log_value();
+            self.mean.copy_from_slice(other_mean);
+            self.covariance.assign(other_cov);
+            return;
+        }
+        let (total_log_weight, a, b) = self.weight.mix(weight);
+        for ((diff, &om), &sm) in self.delta.iter_mut().zip(other_mean).zip(&self.mean) {
+            *diff = om - sm;
+        }
+        let cov_slice = self.covariance.as_slice_mut().expect("standard layout");
+        let other_slice = other_cov.as_slice().expect("standard layout");
+        for r in 0..nvar {
+            let bd_r = b * self.delta[r];
+            for c in 0..=r {
+                let idx = r * nvar + c;
+                let val = a * cov_slice[idx] + b * other_slice[idx] + (a * self.delta[c]) * bd_r;
+                cov_slice[idx] = val;
+                cov_slice[c * nvar + r] = val;
+            }
+        }
+        if a >= b {
+            for (sm, &diff) in self.mean.iter_mut().zip(&self.delta) {
+                *sm += b * diff;
+            }
+        } else {
+            for ((sm, &om), &diff) in self.mean.iter_mut().zip(other_mean).zip(&self.delta) {
+                *sm = om - a * diff;
+            }
         }
         self.weight = total_log_weight;
         self.log_denom = self.weight.log_value();
     }
 }
 
+/// Linear-weight Welford accumulator for growing exact risk sets when `log_risk` spread <= 256.
+/// Avoids `LogScale::mix` (`ln_1p` + extra `exp`) per row while preserving full Welford stability.
+pub(crate) struct LinearRiskAccumulator {
+    shift: f64,
+    weight: f64,
+    pub mean: Vec<f64>,
+    pub covariance: Array2<f64>,
+    delta: Vec<f64>,
+}
+
+impl LinearRiskAccumulator {
+    pub fn new(nvar: usize, shift: f64) -> Self {
+        Self {
+            shift,
+            weight: 0.0,
+            mean: vec![0.0; nvar],
+            covariance: Array2::zeros((nvar, nvar)),
+            delta: vec![0.0; nvar],
+        }
+    }
+
+    pub fn log_denom(&self) -> f64 {
+        if self.weight == 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            self.shift + self.weight.ln()
+        }
+    }
+
+    #[inline]
+    pub fn add(&mut self, log_weight: f64, x: &[f64]) {
+        let w = (log_weight - self.shift).exp();
+        if w == 0.0 {
+            return;
+        }
+        let nvar = self.mean.len();
+        if self.weight == 0.0 {
+            self.weight = w;
+            self.mean.copy_from_slice(x);
+            return;
+        }
+        let total = self.weight + w;
+        let inv = 1.0 / total;
+        let a = self.weight * inv;
+        let b = w * inv;
+        for ((diff, &xv), &mv) in self.delta.iter_mut().zip(x).zip(&self.mean) {
+            *diff = xv - mv;
+        }
+        let cov_slice = self.covariance.as_slice_mut().expect("standard layout");
+        for r in 0..nvar {
+            let bd_r = b * self.delta[r];
+            for c in 0..=r {
+                let val = a * cov_slice[r * nvar + c] + (a * self.delta[c]) * bd_r;
+                cov_slice[r * nvar + c] = val;
+                cov_slice[c * nvar + r] = val;
+            }
+        }
+        if a >= b {
+            for (mv, &diff) in self.mean.iter_mut().zip(&self.delta) {
+                *mv += b * diff;
+            }
+        } else {
+            for ((mv, &xv), &diff) in self.mean.iter_mut().zip(x).zip(&self.delta) {
+                *mv = xv - a * diff;
+            }
+        }
+        self.weight = total;
+    }
+}
+
+/// Block size for the additive linear-scale segment tree: 4000 rows fit in 256 leaves (~24 KB,
+/// entirely L1d-resident on M4), and leaf toggling uses O(1) pure add/sub when `log_risk` spread
+/// is small or pure addition over the 16-row block otherwise.
+const ADDITIVE_BLOCK_SIZE: usize = 16;
+
+enum RiskTreeStorage {
+    Uninitialized,
+    /// Interleaved `(w, wx[0..p], wxx[0..tri])` segment tree in L1-friendly AoS layout.
+    /// Zero divisions, zero `exp`/`ln_1p` in internal merges; automatically upgrades to
+    /// exact Welford if `E[x^2] - E[x]^2` ever exhibits cancellation at the root.
+    Additive {
+        shift: f64,
+        leaf_base: usize,
+        stride: usize,
+        anchor: Vec<f64>,
+        nodes: Vec<f64>,
+        leaf_dirty: Vec<bool>,
+        leaf_rebuild: Vec<bool>,
+        leaf_pending: Vec<usize>,
+        /// Last active state applied into `nodes` per local row, so multiple toggles before
+        /// `refresh()` cancel cleanly without double-adding or stray subtractions.
+        applied: Vec<bool>,
+        /// Precomputed `(log_risk[row] - shift).exp()` per local row.
+        row_weights: Vec<f64>,
+    },
+    Log {
+        weights: Vec<LogScale>,
+        means: Vec<f64>,
+        covariances: Vec<f64>,
+    },
+}
+
 pub(crate) struct ExactRiskTree {
     first_row: usize,
+    nvar: usize,
+    tri: usize,
     active: Vec<bool>,
     active_count: usize,
+    active_pos_xor: usize,
     leaf_base: usize,
     dirty: Vec<bool>,
     pending: Vec<usize>,
-    weights: Vec<LogScale>,
-    means: Vec<f64>,
-    covariances: Vec<f64>,
-    scratch: ExactRiskAccumulator,
+    level_nodes: Vec<usize>,
+    next_nodes: Vec<usize>,
+    storage: RiskTreeStorage,
+    root_weight: LogScale,
+    root_mean: Vec<f64>,
+    root_cov: Array2<f64>,
+    delta: Vec<f64>,
 }
-
-const EXACT_RISK_BLOCK_SIZE: usize = 16;
 
 impl ExactRiskTree {
     pub fn new(first_row: usize, nrows: usize, nvar: usize) -> Self {
-        let blocks = nrows.div_ceil(EXACT_RISK_BLOCK_SIZE);
-        let leaf_base = blocks.next_power_of_two();
-        let nodes = 2 * leaf_base;
+        let leaf_base = nrows.max(1).next_power_of_two();
+        let tri = nvar * (nvar + 1) / 2;
         Self {
             first_row,
+            nvar,
+            tri,
             active: vec![false; nrows],
             active_count: 0,
+            active_pos_xor: 0,
             leaf_base,
-            dirty: vec![false; blocks],
+            dirty: vec![false; nrows],
             pending: Vec::new(),
-            weights: vec![LogScale::EMPTY; nodes],
-            means: vec![0.0; nodes * nvar],
-            covariances: vec![0.0; nodes * nvar * nvar],
-            scratch: ExactRiskAccumulator::new(nvar),
+            level_nodes: Vec::new(),
+            next_nodes: Vec::new(),
+            storage: RiskTreeStorage::Uninitialized,
+            root_weight: LogScale::EMPTY,
+            root_mean: vec![0.0; nvar],
+            root_cov: Array2::zeros((nvar, nvar)),
+            delta: vec![0.0; nvar],
         }
     }
 
@@ -240,107 +407,518 @@ impl ExactRiskTree {
         let position = row - self.first_row;
         debug_assert_ne!(self.active[position], active);
         self.active[position] = active;
+        self.active_pos_xor ^= position;
         if active {
             self.active_count += 1;
         } else {
             self.active_count -= 1;
         }
-        let block = position / EXACT_RISK_BLOCK_SIZE;
-        if !self.dirty[block] {
-            self.dirty[block] = true;
-            self.pending.push(block);
+        if !self.dirty[position] {
+            self.dirty[position] = true;
+            self.pending.push(position);
         }
     }
 
     pub fn refresh(&mut self, log_risk: &[f64], covar: &Array2<f64>) {
-        self.refresh_with(|row| LogScale::from_log(log_risk[row]), covar);
+        if matches!(self.storage, RiskTreeStorage::Uninitialized) {
+            self.init_from_log_risk(log_risk, covar);
+        }
+        if self.pending.is_empty() {
+            return;
+        }
+        match &self.storage {
+            RiskTreeStorage::Additive { .. } => {
+                if !self.refresh_additive(log_risk, covar) {
+                    // Root variance showed covariate cancellation (e.g. shifted large x):
+                    // rebuild all currently active rows into exact Welford `Log` tree.
+                    self.upgrade_additive_to_log(log_risk, covar);
+                }
+            }
+            RiskTreeStorage::Log { .. } => {
+                self.refresh_log(|row| LogScale::from_log(log_risk[row]), covar);
+            }
+            RiskTreeStorage::Uninitialized => unreachable!(),
+        }
+    }
+
+    fn init_log_storage(&mut self) {
+        let nodes = 2 * self.leaf_base;
+        self.storage = RiskTreeStorage::Log {
+            weights: vec![LogScale::EMPTY; nodes],
+            means: vec![0.0; nodes * self.nvar],
+            covariances: vec![0.0; nodes * self.tri],
+        };
+    }
+
+    fn init_from_log_risk(&mut self, log_risk: &[f64], covar: &Array2<f64>) {
+        let nrows = self.active.len();
+        let nvar = self.nvar;
+        let tri = self.tri;
+        let linear_bounds = if nrows > 0 {
+            let slice = &log_risk[self.first_row..self.first_row + nrows];
+            let (low, high) = slice
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
+                    (lo.min(v), hi.max(v))
+                });
+            (low.is_finite() && high.is_finite() && high - low <= LINEAR_LOG_SPREAD)
+                .then_some((low, high))
+        } else {
+            None
+        };
+        let Some((_low, high)) = linear_bounds else {
+            self.init_log_storage();
+            return;
+        };
+
+        // Check if covariates are moderately bounded so additive `(w, wx, wxx)` around the
+        // stratum mean cannot overflow `dx * dx`.
+        let covar_layout = covar.as_standard_layout();
+        let covar_slice = covar_layout.as_slice().expect("standard layout");
+        let mut anchor = vec![0.0; nvar];
+        if nvar > 0 {
+            for pos in 0..nrows {
+                let row = self.first_row + pos;
+                let xr = &covar_slice[row * nvar..(row + 1) * nvar];
+                for (a, &xv) in anchor.iter_mut().zip(xr) {
+                    *a += xv;
+                }
+            }
+            let inv_n = 1.0 / nrows as f64;
+            for a in &mut anchor {
+                *a *= inv_n;
+            }
+        }
+        let mut max_dx = 0.0_f64;
+        if nvar > 0 {
+            for pos in 0..nrows {
+                let row = self.first_row + pos;
+                let xr = &covar_slice[row * nvar..(row + 1) * nvar];
+                for (&xv, &av) in xr.iter().zip(&anchor) {
+                    max_dx = max_dx.max((xv - av).abs());
+                }
+            }
+        }
+
+        if anchor.iter().all(|v| v.is_finite()) && max_dx.is_finite() && max_dx <= 1e6 {
+            let blocks = nrows.div_ceil(ADDITIVE_BLOCK_SIZE);
+            let leaf_base = blocks.max(1).next_power_of_two();
+            let stride = 1 + nvar + tri;
+            let row_weights: Vec<f64> = log_risk[self.first_row..self.first_row + nrows]
+                .iter()
+                .map(|&v| (v - high).exp())
+                .collect();
+            self.storage = RiskTreeStorage::Additive {
+                shift: high,
+                leaf_base,
+                stride,
+                anchor,
+                nodes: vec![0.0; 2 * leaf_base * stride],
+                leaf_dirty: vec![false; blocks],
+                leaf_rebuild: vec![false; blocks],
+                leaf_pending: Vec::new(),
+                applied: vec![false; nrows],
+                row_weights,
+            };
+        } else {
+            self.init_log_storage();
+        }
+    }
+
+    fn upgrade_additive_to_log(&mut self, log_risk: &[f64], covar: &Array2<f64>) {
+        self.init_log_storage();
+        self.pending.clear();
+        self.dirty.fill(false);
+        for pos in 0..self.active.len() {
+            if self.active[pos] {
+                self.dirty[pos] = true;
+                self.pending.push(pos);
+            }
+        }
+        if self.pending.is_empty() {
+            self.root_weight = LogScale::EMPTY;
+            self.root_mean.fill(0.0);
+            self.root_cov.fill(0.0);
+        } else {
+            self.refresh_log(|row| LogScale::from_log(log_risk[row]), covar);
+        }
+    }
+
+    fn refresh_additive(&mut self, log_risk: &[f64], covar: &Array2<f64>) -> bool {
+        let nvar = self.nvar;
+        let first_row = self.first_row;
+        let nrows = self.active.len();
+        let covar_layout = covar.as_standard_layout();
+        let covar_slice = covar_layout.as_slice().expect("standard layout");
+        let RiskTreeStorage::Additive {
+            shift,
+            leaf_base,
+            stride,
+            anchor,
+            nodes,
+            leaf_dirty,
+            leaf_rebuild,
+            leaf_pending,
+            applied,
+            row_weights,
+        } = &mut self.storage
+        else {
+            unreachable!();
+        };
+        let shift = *shift;
+        let leaf_base = *leaf_base;
+        let stride = *stride;
+
+        leaf_pending.clear();
+        // Pure-addition updates only: activations add directly in O(1), while any deactivation
+        // marks its 16-row leaf block for a pure-addition rebuild (zero subtraction drift and
+        // immune to multi-toggle false->true->false / true->false->true sequences).
+        for pos in self.pending.drain(..) {
+            self.dirty[pos] = false;
+            let now = self.active[pos];
+            if now == applied[pos] {
+                continue;
+            }
+            applied[pos] = now;
+            let block = pos / ADDITIVE_BLOCK_SIZE;
+            if !leaf_dirty[block] {
+                leaf_dirty[block] = true;
+                leaf_rebuild[block] = false;
+                leaf_pending.push(block);
+            }
+            if !now {
+                leaf_rebuild[block] = true;
+            } else if !leaf_rebuild[block] {
+                let node = leaf_base + block;
+                let slot = &mut nodes[node * stride..(node + 1) * stride];
+                let row = first_row + pos;
+                let xr = &covar_slice[row * nvar..(row + 1) * nvar];
+                add_row_to_additive_node(slot, row_weights[pos], xr, anchor, nvar);
+            }
+        }
+        for &block in leaf_pending.iter() {
+            leaf_dirty[block] = false;
+            if leaf_rebuild[block] {
+                leaf_rebuild[block] = false;
+                let node = leaf_base + block;
+                let slot = &mut nodes[node * stride..(node + 1) * stride];
+                slot.fill(0.0);
+                let start = block * ADDITIVE_BLOCK_SIZE;
+                let end = (start + ADDITIVE_BLOCK_SIZE).min(nrows);
+                for (pos, &rw) in row_weights.iter().enumerate().take(end).skip(start) {
+                    if self.active[pos] {
+                        let row = first_row + pos;
+                        let xr = &covar_slice[row * nvar..(row + 1) * nvar];
+                        add_row_to_additive_node(slot, rw, xr, anchor, nvar);
+                    }
+                }
+            }
+        }
+
+        // Propagate dirty leaves to the root.
+        self.level_nodes.clear();
+        for &block in leaf_pending.iter() {
+            self.level_nodes.push(leaf_base + block);
+        }
+        propagate_dirty_nodes(&mut self.level_nodes, &mut self.next_nodes, 8, |parent| {
+            merge_additive_node(nodes, parent, stride);
+        });
+
+        if self.active_count == 0 {
+            self.root_weight = LogScale::EMPTY;
+            self.root_mean.fill(0.0);
+            self.root_cov.fill(0.0);
+            return true;
+        }
+        if self.active_count == 1 {
+            let row = first_row + self.active_pos_xor;
+            self.root_weight = LogScale::from_log(log_risk[row]);
+            if nvar > 0 {
+                self.root_mean
+                    .copy_from_slice(&covar_slice[row * nvar..(row + 1) * nvar]);
+                self.root_cov.fill(0.0);
+            }
+            return true;
+        }
+
+        let root = &nodes[stride..2 * stride];
+        let w = root[0];
+        if !(w > 0.0 && w.is_finite()) {
+            return false;
+        }
+        self.root_weight = LogScale::new(shift, w.ln());
+        if nvar == 0 {
+            return true;
+        }
+        let inv_w = 1.0 / w;
+        let wx = &root[1..1 + nvar];
+        let wxx = &root[1 + nvar..stride];
+        for i in 0..nvar {
+            let dm = wx[i] * inv_w;
+            self.delta[i] = dm;
+            self.root_mean[i] = anchor[i] + dm;
+        }
+        let cov_out = self.root_cov.as_slice_mut().expect("standard layout");
+        let mut k = 0;
+        for i in 0..nvar {
+            let dm_i = self.delta[i];
+            for j in 0..=i {
+                let s2 = wxx[k] * inv_w;
+                let prod = dm_i * self.delta[j];
+                let val = s2 - prod;
+                if i == j {
+                    // Guard against E[dx^2] - E[dx]^2 cancellation when active rows cluster far
+                    // from the stratum anchor.
+                    if val < 0.0 || (s2 > 0.0 && val < 1e-4 * s2) {
+                        return false;
+                    }
+                }
+                cov_out[i * nvar + j] = val;
+                cov_out[j * nvar + i] = val;
+                k += 1;
+            }
+        }
+        true
     }
 
     pub fn refresh_scales(&mut self, risk: &[LogScale], covar: &Array2<f64>) {
-        self.refresh_with(|row| risk[row], covar);
-    }
-
-    fn refresh_with(&mut self, risk: impl Fn(usize) -> LogScale, covar: &Array2<f64>) {
-        let nvar = self.scratch.mean.len();
-        let square = nvar * nvar;
-        while let Some(block) = self.pending.pop() {
-            self.dirty[block] = false;
-            self.scratch.clear();
-            let start = block * EXACT_RISK_BLOCK_SIZE;
-            let end = (start + EXACT_RISK_BLOCK_SIZE).min(self.active.len());
-            for position in start..end {
-                if self.active[position] {
-                    let row = self.first_row + position;
-                    self.scratch.add_scale(row, risk(row), covar);
-                }
-            }
-            let mut node = self.leaf_base + block;
-            self.weights[node] = self.scratch.weight;
-            self.means[node * nvar..(node + 1) * nvar].copy_from_slice(&self.scratch.mean);
-            self.covariances[node * square..(node + 1) * square]
-                .copy_from_slice(self.scratch.covariance.as_slice().expect("standard layout"));
-            while node > 1 {
-                node /= 2;
-                self.merge_children(node);
-            }
+        if matches!(self.storage, RiskTreeStorage::Uninitialized) {
+            self.init_log_storage();
         }
-    }
-
-    fn merge_children(&mut self, node: usize) {
-        let (left, right) = (2 * node, 2 * node + 1);
-        let nvar = self.scratch.mean.len();
-        let square = nvar * nvar;
-        if self.weights[left].is_zero() || self.weights[right].is_zero() {
-            let source = if self.weights[left].is_zero() {
-                right
-            } else {
-                left
-            };
-            self.weights[node] = self.weights[source];
-            self.means
-                .copy_within(source * nvar..(source + 1) * nvar, node * nvar);
-            self.covariances
-                .copy_within(source * square..(source + 1) * square, node * square);
+        if self.pending.is_empty() {
             return;
         }
-        let (total, a, b) = self.weights[left].mix(self.weights[right]);
-        self.weights[node] = total;
-        for i in 0..nvar {
-            self.scratch.delta[i] = self.means[right * nvar + i] - self.means[left * nvar + i];
-            self.means[node * nvar + i] = if a >= b {
-                self.means[left * nvar + i] + b * self.scratch.delta[i]
+        debug_assert!(matches!(self.storage, RiskTreeStorage::Log { .. }));
+        self.refresh_log(|row| risk[row], covar);
+    }
+
+    fn refresh_log(&mut self, risk: impl Fn(usize) -> LogScale, covar: &Array2<f64>) {
+        let nvar = self.nvar;
+        let tri = self.tri;
+        let leaf_base = self.leaf_base;
+        let first_row = self.first_row;
+        let covar_layout = covar.as_standard_layout();
+        let covar_slice = covar_layout.as_slice().expect("standard layout");
+        let RiskTreeStorage::Log {
+            weights,
+            means,
+            covariances,
+        } = &mut self.storage
+        else {
+            unreachable!();
+        };
+
+        self.level_nodes.clear();
+        for pos in self.pending.drain(..) {
+            self.dirty[pos] = false;
+            let node = leaf_base + pos;
+            if self.active[pos] {
+                let row = first_row + pos;
+                let w = risk(row);
+                weights[node] = w;
+                if nvar > 0 {
+                    if w.is_zero() {
+                        means[node * nvar..(node + 1) * nvar].fill(0.0);
+                    } else {
+                        means[node * nvar..(node + 1) * nvar]
+                            .copy_from_slice(&covar_slice[row * nvar..(row + 1) * nvar]);
+                    }
+                    covariances[node * tri..(node + 1) * tri].fill(0.0);
+                }
             } else {
-                self.means[right * nvar + i] - a * self.scratch.delta[i]
-            };
-        }
-        for i in 0..nvar {
-            for j in 0..nvar {
-                let cell = i * nvar + j;
-                self.covariances[node * square + cell] = a * self.covariances[left * square + cell]
-                    + b * self.covariances[right * square + cell]
-                    + a * b * self.scratch.delta[i] * self.scratch.delta[j];
+                weights[node] = LogScale::EMPTY;
             }
+            self.level_nodes.push(node);
+        }
+
+        propagate_dirty_nodes(&mut self.level_nodes, &mut self.next_nodes, 4, |parent| {
+            merge_log_node(
+                parent,
+                nvar,
+                tri,
+                weights,
+                means,
+                covariances,
+                &mut self.delta,
+            );
+        });
+
+        self.root_weight = weights[1];
+        if weights[1].is_zero() {
+            self.root_mean.fill(0.0);
+            self.root_cov.fill(0.0);
+        } else if nvar > 0 {
+            self.root_mean.copy_from_slice(&means[nvar..2 * nvar]);
+            unpack_lower_tri(&covariances[tri..2 * tri], nvar, &mut self.root_cov);
         }
     }
 
     pub fn log_denom(&self) -> f64 {
-        self.weights[1].log_value()
+        self.root_weight.log_value()
     }
 
     pub fn weight(&self) -> LogScale {
-        self.weights[1]
+        self.root_weight
     }
 
     pub fn mean(&self) -> &[f64] {
-        let nvar = self.scratch.mean.len();
-        &self.means[nvar..2 * nvar]
+        &self.root_mean
     }
 
     pub fn covariance(&self) -> ArrayView2<'_, f64> {
-        let nvar = self.scratch.mean.len();
-        let square = nvar * nvar;
-        ArrayView2::from_shape((nvar, nvar), &self.covariances[square..2 * square])
-            .expect("one root covariance matrix")
+        self.root_cov.view()
+    }
+}
+
+#[inline]
+fn add_row_to_additive_node(slot: &mut [f64], w: f64, xr: &[f64], anchor: &[f64], nvar: usize) {
+    slot[0] += w;
+    match nvar {
+        0 => {}
+        1 => {
+            let d0 = xr[0] - anchor[0];
+            let wd0 = w * d0;
+            slot[1] += wd0;
+            slot[2] += wd0 * d0;
+        }
+        2 => {
+            let d0 = xr[0] - anchor[0];
+            let d1 = xr[1] - anchor[1];
+            let wd0 = w * d0;
+            let wd1 = w * d1;
+            slot[1] += wd0;
+            slot[2] += wd1;
+            slot[3] += wd0 * d0;
+            slot[4] += wd1 * d0;
+            slot[5] += wd1 * d1;
+        }
+        _ => {
+            for i in 0..nvar {
+                slot[1 + i] += w * (xr[i] - anchor[i]);
+            }
+            let mut k = 1 + nvar;
+            for i in 0..nvar {
+                let wdi = w * (xr[i] - anchor[i]);
+                for j in 0..=i {
+                    slot[k] += wdi * (xr[j] - anchor[j]);
+                    k += 1;
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn merge_additive_node(nodes: &mut [f64], node: usize, stride: usize) {
+    let dst_off = node * stride;
+    let left_off = 2 * node * stride;
+    let right_off = left_off + stride;
+    for k in 0..stride {
+        nodes[dst_off + k] = nodes[left_off + k] + nodes[right_off + k];
+    }
+}
+
+#[inline]
+fn unpack_lower_tri(tri_vals: &[f64], nvar: usize, dst: &mut Array2<f64>) {
+    let out = dst.as_slice_mut().expect("standard layout");
+    let mut k = 0;
+    for i in 0..nvar {
+        for j in 0..=i {
+            let val = tri_vals[k];
+            out[i * nvar + j] = val;
+            out[j * nvar + i] = val;
+            k += 1;
+        }
+    }
+}
+
+#[inline(always)]
+fn propagate_dirty_nodes(
+    level_nodes: &mut Vec<usize>,
+    next_nodes: &mut Vec<usize>,
+    direct_limit: usize,
+    mut merge_parent: impl FnMut(usize),
+) {
+    if level_nodes.len() <= direct_limit {
+        for &leaf in level_nodes.iter() {
+            let mut node = leaf;
+            while node > 1 {
+                node >>= 1;
+                merge_parent(node);
+            }
+        }
+        return;
+    }
+    while !level_nodes.is_empty() {
+        next_nodes.clear();
+        for &node in level_nodes.iter() {
+            if node > 1 {
+                next_nodes.push(node >> 1);
+            }
+        }
+        if next_nodes.is_empty() {
+            break;
+        }
+        next_nodes.sort_unstable();
+        next_nodes.dedup();
+        for &parent in next_nodes.iter() {
+            merge_parent(parent);
+        }
+        std::mem::swap(level_nodes, next_nodes);
+    }
+}
+
+#[inline]
+fn merge_log_node(
+    node: usize,
+    nvar: usize,
+    tri: usize,
+    weights: &mut [LogScale],
+    means: &mut [f64],
+    covariances: &mut [f64],
+    delta: &mut [f64],
+) {
+    let left = 2 * node;
+    let right = left + 1;
+    let wl = weights[left];
+    let wr = weights[right];
+    if wl.is_zero() || wr.is_zero() {
+        let source = if wl.is_zero() { right } else { left };
+        weights[node] = weights[source];
+        if !weights[source].is_zero() && nvar > 0 {
+            means.copy_within(source * nvar..(source + 1) * nvar, node * nvar);
+            covariances.copy_within(source * tri..(source + 1) * tri, node * tri);
+        }
+        return;
+    }
+    let (total, a, b) = wl.mix(wr);
+    weights[node] = total;
+    if nvar == 0 {
+        return;
+    }
+    let lm = left * nvar;
+    let rm = right * nvar;
+    let nm = node * nvar;
+    let lc = left * tri;
+    let rc = right * tri;
+    let nc = node * tri;
+    for i in 0..nvar {
+        let d = means[rm + i] - means[lm + i];
+        delta[i] = d;
+        means[nm + i] = if a >= b {
+            means[lm + i] + b * d
+        } else {
+            means[rm + i] - a * d
+        };
+    }
+    let mut k = 0;
+    for (i, &d_i) in delta.iter().enumerate().take(nvar) {
+        let bd_i = b * d_i;
+        for &d_j in &delta[..=i] {
+            covariances[nc + k] =
+                a * covariances[lc + k] + b * covariances[rc + k] + (a * d_j) * bd_i;
+            k += 1;
+        }
     }
 }
 
@@ -1294,5 +1872,94 @@ mod tests {
                 assert!(tree.weight().is_zero());
             }
         }
+    }
+
+    #[test]
+    fn additive_risk_tree_handles_double_toggles_and_large_dx_removal_exactly() {
+        // Double-toggle false->true->false and true->false->true before refresh() at active_count >= 2.
+        let log_risk = [0.0, 0.2, -0.3, 0.1, 0.05];
+        let covar = Array2::from_shape_vec((5, 1), vec![0.0, 1.0, 2.0, 3.0, 1e4]).unwrap();
+        let mut tree = ExactRiskTree::new(0, 5, 1);
+
+        // Activate {0, 1, 3}, plus toggle row 2 false->true->false before first refresh.
+        tree.set_active(0, true);
+        tree.set_active(1, true);
+        tree.set_active(2, true);
+        tree.set_active(2, false);
+        tree.set_active(3, true);
+        tree.refresh(&log_risk, &covar);
+
+        let mut expected = ExactRiskAccumulator::new(1);
+        for row in [0, 1, 3] {
+            expected.add(row, log_risk[row], &covar);
+        }
+        assert_close(tree.log_denom(), expected.log_denom, 1e-14);
+        assert_close(tree.mean()[0], expected.mean[0], 1e-14);
+        assert_close(
+            tree.covariance()[(0, 0)],
+            expected.covariance[(0, 0)],
+            1e-13,
+        );
+
+        // Now toggle active row 1 true->false->true and add+remove large-dx row 4 before refresh.
+        tree.set_active(1, false);
+        tree.set_active(1, true);
+        tree.set_active(4, true);
+        tree.refresh(&log_risk, &covar);
+        tree.set_active(4, false);
+        tree.refresh(&log_risk, &covar);
+        assert_close(tree.log_denom(), expected.log_denom, 1e-14);
+        assert_close(tree.mean()[0], expected.mean[0], 1e-14);
+        assert_close(
+            tree.covariance()[(0, 0)],
+            expected.covariance[(0, 0)],
+            1e-13,
+        );
+
+        // Adding then removing a huge-dx row leaving >= 2 identical rows must give exact zero variance.
+        let flat_covar = Array2::from_shape_vec((4, 1), vec![0.0, 0.0, 0.0, 1e5]).unwrap();
+        let flat_risk = [0.0; 4];
+        let mut flat_tree = ExactRiskTree::new(0, 4, 1);
+        for row in 0..4 {
+            flat_tree.set_active(row, true);
+        }
+        flat_tree.refresh(&flat_risk, &flat_covar);
+        flat_tree.set_active(3, false);
+        flat_tree.refresh(&flat_risk, &flat_covar);
+        assert_close(flat_tree.log_denom(), 3.0_f64.ln(), 1e-14);
+        assert_eq!(flat_tree.mean()[0], 0.0);
+        assert_eq!(flat_tree.covariance()[(0, 0)], 0.0);
+    }
+
+    #[test]
+    fn agexact_handles_censored_interval_entering_and_exiting_between_deaths() {
+        use crate::regression::cox_optimizer::{CoxFitBuilder, TieMethod};
+
+        let entry = [0.0, 0.0, 5.0, 0.0];
+        let stop = [10.0, 10.0, 8.0, 4.0];
+        let status = [0, 0, 0, 1];
+        let covar = Array2::from_shape_vec((4, 1), vec![0.0, 1.0, 2.0, 3.0]).unwrap();
+        let mut fit = CoxFitBuilder::new(&stop, &status, covar.view())
+            .entry_times(&entry)
+            .method(TieMethod::Exact)
+            .max_iter(0)
+            .doscale(vec![false])
+            .initial_beta(vec![0.0])
+            .build()
+            .unwrap();
+        fit.fit().unwrap();
+        let res = fit.results();
+        // At t = 4, active risk set is {0, 1, 3} with x = {0, 1, 3}, beta = 0.
+        // Row 2 has (5, 8] which enters and exits before t = 4 without a refresh in between.
+        let expected_ll = -3.0_f64.ln();
+        let expected_mean = 4.0 / 3.0;
+        let expected_u = 3.0 - expected_mean;
+        let expected_var = ((0.0_f64 - expected_mean).powi(2)
+            + (1.0 - expected_mean).powi(2)
+            + (3.0 - expected_mean).powi(2))
+            / 3.0;
+        assert_close(res.loglik[0], expected_ll, 1e-14);
+        assert_close(res.score[0], expected_u, 1e-14);
+        assert_close(res.var[(0, 0)], 1.0 / expected_var, 1e-13);
     }
 }

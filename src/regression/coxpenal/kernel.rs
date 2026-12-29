@@ -88,6 +88,7 @@ pub(super) struct Kernel {
     second_moments: Vec<bool>,
     method: f64,
     score: Vec<f64>,
+    risk: Vec<f64>,
     a: Vec<f64>,
     a2: Vec<f64>,
     tmean: Vec<f64>,
@@ -299,6 +300,7 @@ impl Kernel {
             second_moments,
             method: f64::from(u8::from(data.efron)),
             score: vec![0.0; n],
+            risk: vec![0.0; n],
             a: vec![0.0; nvar2],
             a2: vec![0.0; nvar2],
             tmean: vec![0.0; nvar2],
@@ -389,6 +391,11 @@ impl Kernel {
     fn initial_loglik_counting(&self, beta: &[f64], fbeta: &[f64]) -> f64 {
         let start = self.start.as_deref().expect("counting-process data");
         let score: Vec<f64> = (0..self.n).map(|p| self.eta(p, beta, fbeta)).collect();
+        let risks: Vec<f64> = score
+            .iter()
+            .zip(&self.weights)
+            .map(|(&s, &w)| s.exp() * w)
+            .collect();
         let mut loglik = 0.0;
         let mut istrat = 0;
         let mut indx2 = 0;
@@ -396,7 +403,7 @@ impl Kernel {
         let mut person = 0;
         while person < self.n {
             if self.status[person] == 0 {
-                denom += score[person].exp() * self.weights[person];
+                denom += risks[person];
                 person += 1;
             } else {
                 let time = self.stop[person];
@@ -405,7 +412,7 @@ impl Kernel {
                     if start[q] < time {
                         break;
                     }
-                    denom -= score[q].exp() * self.weights[q];
+                    denom -= risks[q];
                     indx2 += 1;
                 }
                 let mut efron_wt = 0.0;
@@ -416,7 +423,7 @@ impl Kernel {
                     if self.stop[k] < time {
                         break;
                     }
-                    let risk = score[k].exp() * self.weights[k];
+                    let risk = risks[k];
                     denom += risk;
                     if self.status[k] == 1 {
                         deaths += 1.0;
@@ -730,7 +737,9 @@ impl Kernel {
     ) -> f64 {
         let nf = self.nf;
         for p in 0..self.n {
-            self.score[p] = self.eta(p, beta, fbeta);
+            let z = self.eta(p, beta, fbeta);
+            self.score[p] = z;
+            self.risk[p] = z.exp() * self.weights[p];
         }
         let mut newlk = 0.0;
         let mut istrat = 0;
@@ -742,7 +751,7 @@ impl Kernel {
         let mut person = 0;
         while person < self.n {
             if self.status[person] == 0 {
-                let risk = self.score[person].exp() * self.weights[person];
+                let risk = self.risk[person];
                 denom += risk;
                 self.flush_person(person, u, jmat, fdiag);
                 self.accumulate(person, risk, 1.0, false);
@@ -754,7 +763,7 @@ impl Kernel {
                     if self.start.as_ref().expect("counting-process data")[q] < time {
                         break;
                     }
-                    let risk = self.score[q].exp() * self.weights[q];
+                    let risk = self.risk[q];
                     denom -= risk;
                     self.flush_person(q, u, jmat, fdiag);
                     self.accumulate(q, risk, -1.0, false);
@@ -769,7 +778,7 @@ impl Kernel {
                     if self.stop[k] < time {
                         break;
                     }
-                    let risk = self.score[k].exp() * self.weights[k];
+                    let risk = self.risk[k];
                     denom += risk;
                     self.flush_person(k, u, jmat, fdiag);
                     self.accumulate(k, risk, 1.0, false);

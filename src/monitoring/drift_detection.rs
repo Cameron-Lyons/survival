@@ -1,5 +1,9 @@
+use std::collections::BTreeMap;
+
 use crate::internal::statistical::concordance_index_with_horizon;
+use crate::monitoring::detach_if_python;
 use pyo3::prelude::*;
+use rayon::prelude::*;
 
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
@@ -33,95 +37,144 @@ impl DriftConfig {
     }
 }
 
-fn compute_psi(reference: &[f64], current: &[f64], n_bins: usize) -> f64 {
-    if reference.is_empty() || current.is_empty() {
-        return 0.0;
+fn bin_counts_single_pass(
+    values: &[f64],
+    min_val: f64,
+    bin_width: f64,
+    n_bins: usize,
+) -> Vec<usize> {
+    let mut counts = vec![0usize; n_bins];
+    if n_bins == 0 {
+        return counts;
     }
 
-    let min_val = reference
-        .iter()
-        .chain(current.iter())
-        .cloned()
-        .fold(f64::INFINITY, f64::min);
-    let max_val = reference
-        .iter()
-        .chain(current.iter())
-        .cloned()
-        .fold(f64::NEG_INFINITY, f64::max);
+    let inv_width = 1.0 / bin_width;
+    if bin_width.is_finite() && bin_width > 0.0 && min_val.is_finite() && inv_width.is_finite() {
+        for &x in values {
+            if !x.is_finite() || x < min_val {
+                // Note: upper bound of the last bin is +INFINITY, so +INFINITY is excluded
+                // and -INFINITY < finite min_val is excluded; NaN is excluded.
+                continue;
+            }
+            let raw = (x - min_val) * inv_width;
+            let mut b = if !raw.is_finite() || raw >= (n_bins - 1) as f64 {
+                n_bins - 1
+            } else {
+                raw as usize
+            };
+            while b > 0 && x < min_val + b as f64 * bin_width {
+                b -= 1;
+            }
+            while b + 1 < n_bins && x >= min_val + (b + 1) as f64 * bin_width {
+                b += 1;
+            }
+            let lower = min_val + b as f64 * bin_width;
+            let upper = if b == n_bins - 1 {
+                f64::INFINITY
+            } else {
+                min_val + (b + 1) as f64 * bin_width
+            };
+            if x >= lower && x < upper {
+                counts[b] += 1;
+            }
+        }
+    } else {
+        for (b, count) in counts.iter_mut().enumerate() {
+            let lower = min_val + b as f64 * bin_width;
+            let upper = if b == n_bins - 1 {
+                f64::INFINITY
+            } else {
+                min_val + (b + 1) as f64 * bin_width
+            };
+            *count = values.iter().filter(|&&x| x >= lower && x < upper).count();
+        }
+    }
+
+    counts
+}
+
+fn compute_psi_with_bounds(
+    reference: &[f64],
+    current: &[f64],
+    n_bins: usize,
+    min_val: f64,
+    max_val: f64,
+) -> f64 {
+    if reference.is_empty() || current.is_empty() || n_bins == 0 {
+        return 0.0;
+    }
 
     if (max_val - min_val).abs() < 1e-10 {
         return 0.0;
     }
 
     let bin_width = (max_val - min_val) / n_bins as f64;
-
-    let ref_counts: Vec<usize> = (0..n_bins)
-        .map(|b| {
-            let lower = min_val + b as f64 * bin_width;
-            let upper = if b == n_bins - 1 {
-                f64::INFINITY
-            } else {
-                min_val + (b + 1) as f64 * bin_width
-            };
-            reference
-                .iter()
-                .filter(|&&x| x >= lower && x < upper)
-                .count()
-        })
-        .collect();
-
-    let cur_counts: Vec<usize> = (0..n_bins)
-        .map(|b| {
-            let lower = min_val + b as f64 * bin_width;
-            let upper = if b == n_bins - 1 {
-                f64::INFINITY
-            } else {
-                min_val + (b + 1) as f64 * bin_width
-            };
-            current.iter().filter(|&&x| x >= lower && x < upper).count()
-        })
-        .collect();
+    let ref_counts = bin_counts_single_pass(reference, min_val, bin_width, n_bins);
+    let cur_counts = bin_counts_single_pass(current, min_val, bin_width, n_bins);
 
     let ref_total = reference.len() as f64;
     let cur_total = current.len() as f64;
+    let ref_denom = ref_total + 0.001 * n_bins as f64;
+    let cur_denom = cur_total + 0.001 * n_bins as f64;
 
     let mut psi = 0.0;
     for b in 0..n_bins {
-        let ref_pct = (ref_counts[b] as f64 + 0.001) / (ref_total + 0.001 * n_bins as f64);
-        let cur_pct = (cur_counts[b] as f64 + 0.001) / (cur_total + 0.001 * n_bins as f64);
+        let ref_pct = (ref_counts[b] as f64 + 0.001) / ref_denom;
+        let cur_pct = (cur_counts[b] as f64 + 0.001) / cur_denom;
         psi += (cur_pct - ref_pct) * (cur_pct / ref_pct).ln();
     }
 
     psi
 }
 
-fn compute_ks_statistic(reference: &[f64], current: &[f64]) -> (f64, f64) {
-    if reference.is_empty() || current.is_empty() {
-        return (0.0, 1.0);
+fn compute_psi(reference: &[f64], current: &[f64], n_bins: usize) -> f64 {
+    if reference.is_empty() || current.is_empty() || n_bins == 0 {
+        return 0.0;
     }
 
-    let mut ref_sorted = reference.to_vec();
-    ref_sorted.sort_by(f64::total_cmp);
+    let mut min_val = f64::INFINITY;
+    let mut max_val = f64::NEG_INFINITY;
+    for &x in reference.iter().chain(current.iter()) {
+        min_val = min_val.min(x);
+        max_val = max_val.max(x);
+    }
 
-    let mut cur_sorted = current.to_vec();
-    cur_sorted.sort_by(f64::total_cmp);
+    compute_psi_with_bounds(reference, current, n_bins, min_val, max_val)
+}
 
-    let n1 = reference.len() as f64;
-    let n2 = current.len() as f64;
-
-    let mut all_values: Vec<f64> = ref_sorted
-        .iter()
-        .chain(cur_sorted.iter())
-        .cloned()
-        .collect();
-    all_values.sort_by(f64::total_cmp);
-    all_values.dedup();
-
+fn compute_ks_from_sorted_non_nan(
+    ref_sorted: &[f64],
+    cur_sorted: &[f64],
+    n1: f64,
+    n2: f64,
+) -> (f64, f64) {
+    let r_len = ref_sorted.len();
+    let c_len = cur_sorted.len();
+    let mut i = 0usize;
+    let mut j = 0usize;
     let mut max_diff = 0.0f64;
 
-    for &x in &all_values {
-        let ref_cdf = ref_sorted.iter().filter(|&&v| v <= x).count() as f64 / n1;
-        let cur_cdf = cur_sorted.iter().filter(|&&v| v <= x).count() as f64 / n2;
+    while i < r_len || j < c_len {
+        let x = match (ref_sorted.get(i), cur_sorted.get(j)) {
+            (Some(&a), Some(&b)) => {
+                if a <= b {
+                    a
+                } else {
+                    b
+                }
+            }
+            (Some(&a), None) => a,
+            (None, Some(&b)) => b,
+            (None, None) => break,
+        };
+        while i < r_len && ref_sorted[i] <= x {
+            i += 1;
+        }
+        while j < c_len && cur_sorted[j] <= x {
+            j += 1;
+        }
+        let ref_cdf = i as f64 / n1;
+        let cur_cdf = j as f64 / n2;
         max_diff = max_diff.max((ref_cdf - cur_cdf).abs());
     }
 
@@ -130,6 +183,27 @@ fn compute_ks_statistic(reference: &[f64], current: &[f64]) -> (f64, f64) {
     let pvalue = 2.0 * (-2.0 * lambda * lambda).exp();
 
     (max_diff, pvalue.clamp(0.0, 1.0))
+}
+
+#[cfg(test)]
+fn compute_ks_statistic(reference: &[f64], current: &[f64]) -> (f64, f64) {
+    if reference.is_empty() || current.is_empty() {
+        return (0.0, 1.0);
+    }
+
+    // NaN values never satisfy `v <= x` in original; filter them out before sorting/sweeping.
+    let mut ref_sorted: Vec<f64> = reference.iter().copied().filter(|v| !v.is_nan()).collect();
+    ref_sorted.sort_unstable_by(f64::total_cmp);
+
+    let mut cur_sorted: Vec<f64> = current.iter().copied().filter(|v| !v.is_nan()).collect();
+    cur_sorted.sort_unstable_by(f64::total_cmp);
+
+    compute_ks_from_sorted_non_nan(
+        &ref_sorted,
+        &cur_sorted,
+        reference.len() as f64,
+        current.len() as f64,
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -257,56 +331,105 @@ pub fn detect_drift(
         ));
     }
 
-    let mut feature_results = Vec::new();
-    let mut n_features_drifted = 0;
+    Ok(detach_if_python(move || {
+        let n_ref = reference_features.len();
+        let n_cur = current_features.len();
+        let compute_feature = |f: usize| -> FeatureDriftResult {
+            let mut ref_sorted = Vec::with_capacity(n_ref);
+            for r in &reference_features {
+                let v = r[f];
+                if !v.is_nan() {
+                    ref_sorted.push(v);
+                }
+            }
+            ref_sorted.sort_unstable_by(f64::total_cmp);
 
-    for f in 0..n_features {
-        let ref_vals: Vec<f64> = reference_features.iter().map(|r| r[f]).collect();
-        let cur_vals: Vec<f64> = current_features.iter().map(|c| c[f]).collect();
+            let mut cur_sorted = Vec::with_capacity(n_cur);
+            for c in &current_features {
+                let v = c[f];
+                if !v.is_nan() {
+                    cur_sorted.push(v);
+                }
+            }
+            cur_sorted.sort_unstable_by(f64::total_cmp);
 
-        let psi = compute_psi(&ref_vals, &cur_vals, config.n_bins);
-        let (ks_stat, ks_pvalue) = compute_ks_statistic(&ref_vals, &cur_vals);
+            let min_val = match (ref_sorted.first(), cur_sorted.first()) {
+                (Some(&a), Some(&b)) => a.min(b),
+                (Some(&a), None) => a,
+                (None, Some(&b)) => b,
+                (None, None) => f64::INFINITY,
+            };
+            let max_val = match (ref_sorted.last(), cur_sorted.last()) {
+                (Some(&a), Some(&b)) => a.max(b),
+                (Some(&a), None) => a,
+                (None, Some(&b)) => b,
+                (None, None) => f64::NEG_INFINITY,
+            };
 
-        let has_drift = psi > config.threshold_psi || ks_pvalue < config.threshold_ks;
-        let drift_severity = if psi < 0.1 {
-            "None".to_string()
-        } else if psi < 0.2 {
-            "Minor".to_string()
-        } else if psi < 0.3 {
-            "Moderate".to_string()
-        } else {
-            "Severe".to_string()
+            let psi = if ref_sorted.len() == n_ref && cur_sorted.len() == n_cur {
+                compute_psi_with_bounds(&ref_sorted, &cur_sorted, config.n_bins, min_val, max_val)
+            } else {
+                let ref_vals: Vec<f64> = reference_features.iter().map(|r| r[f]).collect();
+                let cur_vals: Vec<f64> = current_features.iter().map(|c| c[f]).collect();
+                compute_psi_with_bounds(&ref_vals, &cur_vals, config.n_bins, min_val, max_val)
+            };
+
+            let (ks_stat, ks_pvalue) = compute_ks_from_sorted_non_nan(
+                &ref_sorted,
+                &cur_sorted,
+                n_ref as f64,
+                n_cur as f64,
+            );
+
+            let has_drift = psi > config.threshold_psi || ks_pvalue < config.threshold_ks;
+            let drift_severity = if psi < 0.1 {
+                "None".to_string()
+            } else if psi < 0.2 {
+                "Minor".to_string()
+            } else if psi < 0.3 {
+                "Moderate".to_string()
+            } else {
+                "Severe".to_string()
+            };
+
+            FeatureDriftResult {
+                feature_name: feature_names[f].clone(),
+                psi,
+                ks_statistic: ks_stat,
+                ks_pvalue,
+                has_drift,
+                drift_severity,
+            }
         };
 
-        if has_drift {
-            n_features_drifted += 1;
+        let feature_results: Vec<FeatureDriftResult> =
+            if n_features > 1 && n_features * (n_ref + n_cur) >= 8_192 {
+                (0..n_features)
+                    .into_par_iter()
+                    .map(compute_feature)
+                    .collect()
+            } else {
+                (0..n_features).map(compute_feature).collect()
+            };
+
+        let n_features_drifted = feature_results.iter().filter(|r| r.has_drift).count();
+
+        let prediction_drift_psi = match (&reference_predictions, &current_predictions) {
+            (Some(ref_pred), Some(cur_pred)) => compute_psi(ref_pred, cur_pred, config.n_bins),
+            _ => 0.0,
+        };
+
+        let prediction_drift_detected = prediction_drift_psi > config.threshold_psi;
+        let overall_drift_detected = n_features_drifted > 0 || prediction_drift_detected;
+
+        DriftReport {
+            feature_results,
+            overall_drift_detected,
+            n_features_drifted,
+            prediction_drift_psi,
+            prediction_drift_detected,
         }
-
-        feature_results.push(FeatureDriftResult {
-            feature_name: feature_names[f].clone(),
-            psi,
-            ks_statistic: ks_stat,
-            ks_pvalue,
-            has_drift,
-            drift_severity,
-        });
-    }
-
-    let prediction_drift_psi = match (&reference_predictions, &current_predictions) {
-        (Some(ref_pred), Some(cur_pred)) => compute_psi(ref_pred, cur_pred, config.n_bins),
-        _ => 0.0,
-    };
-
-    let prediction_drift_detected = prediction_drift_psi > config.threshold_psi;
-    let overall_drift_detected = n_features_drifted > 0 || prediction_drift_detected;
-
-    Ok(DriftReport {
-        feature_results,
-        overall_drift_detected,
-        n_features_drifted,
-        prediction_drift_psi,
-        prediction_drift_detected,
-    })
+    }))
 }
 
 #[derive(Debug, Clone)]
@@ -359,64 +482,69 @@ pub fn monitor_performance(
         ));
     }
 
-    let mut unique_periods: Vec<String> = period_labels.clone();
-    unique_periods.sort();
-    unique_periods.dedup();
+    Ok(detach_if_python(move || {
+        let mut period_buckets: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (i, p) in period_labels.iter().enumerate() {
+            period_buckets.entry(p.as_str()).or_default().push(i);
+        }
 
-    let mut time_periods = Vec::new();
-    let mut c_indices = Vec::new();
-    let mut calibration_slopes = Vec::new();
-
-    for period in &unique_periods {
-        let indices: Vec<usize> = period_labels
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| *p == period)
-            .map(|(i, _)| i)
+        let eligible: Vec<(&str, Vec<usize>)> = period_buckets
+            .into_iter()
+            .filter(|(_, idx)| idx.len() >= 20)
             .collect();
 
-        if indices.len() < 20 {
-            continue;
-        }
+        let eval_period = |(period, indices): &(&str, Vec<usize>)| -> (String, f64, f64) {
+            let period_pred: Vec<f64> = indices.iter().map(|&i| predictions[i]).collect();
+            let period_time: Vec<f64> = indices.iter().map(|&i| time[i]).collect();
+            let period_event: Vec<i32> = indices.iter().map(|&i| event[i]).collect();
 
-        let period_pred: Vec<f64> = indices.iter().map(|&i| predictions[i]).collect();
-        let period_time: Vec<f64> = indices.iter().map(|&i| time[i]).collect();
-        let period_event: Vec<i32> = indices.iter().map(|&i| event[i]).collect();
+            let c_index = compute_c_index_internal(&period_pred, &period_time, &period_event);
+            let cal_slope = compute_calibration_slope(&period_pred, &period_time, &period_event);
+            ((*period).to_string(), c_index, cal_slope)
+        };
 
-        let c_index = compute_c_index_internal(&period_pred, &period_time, &period_event);
-        let cal_slope = compute_calibration_slope(&period_pred, &period_time, &period_event);
-
-        time_periods.push(period.clone());
-        c_indices.push(c_index);
-        calibration_slopes.push(cal_slope);
-    }
-
-    let c_index_change = if c_indices.len() >= 2 {
-        c_indices[c_indices.len() - 1] - c_indices[0]
-    } else {
-        0.0
-    };
-
-    let drift_detected = c_index_change.abs() > c_index_threshold;
-
-    let recommendation = if drift_detected {
-        if c_index_change < 0.0 {
-            "Performance degradation detected. Consider model retraining.".to_string()
+        let metrics: Vec<(String, f64, f64)> = if eligible.len() > 1 && n >= 500 {
+            eligible.par_iter().map(eval_period).collect()
         } else {
-            "Performance improvement detected. Verify data quality.".to_string()
-        }
-    } else {
-        "Model performance stable. Continue monitoring.".to_string()
-    };
+            eligible.iter().map(eval_period).collect()
+        };
 
-    Ok(PerformanceDriftResult {
-        time_periods,
-        c_indices,
-        calibration_slopes,
-        drift_detected,
-        c_index_change,
-        recommendation,
-    })
+        let mut time_periods = Vec::with_capacity(metrics.len());
+        let mut c_indices = Vec::with_capacity(metrics.len());
+        let mut calibration_slopes = Vec::with_capacity(metrics.len());
+        for (p, c, s) in metrics {
+            time_periods.push(p);
+            c_indices.push(c);
+            calibration_slopes.push(s);
+        }
+
+        let c_index_change = if c_indices.len() >= 2 {
+            c_indices[c_indices.len() - 1] - c_indices[0]
+        } else {
+            0.0
+        };
+
+        let drift_detected = c_index_change.abs() > c_index_threshold;
+
+        let recommendation = if drift_detected {
+            if c_index_change < 0.0 {
+                "Performance degradation detected. Consider model retraining.".to_string()
+            } else {
+                "Performance improvement detected. Verify data quality.".to_string()
+            }
+        } else {
+            "Model performance stable. Continue monitoring.".to_string()
+        };
+
+        PerformanceDriftResult {
+            time_periods,
+            c_indices,
+            calibration_slopes,
+            drift_detected,
+            c_index_change,
+            recommendation,
+        }
+    }))
 }
 
 fn compute_c_index_internal(predictions: &[f64], time: &[f64], event: &[i32]) -> f64 {

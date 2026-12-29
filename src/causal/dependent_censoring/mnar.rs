@@ -1,4 +1,3 @@
-
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct MNARSurvivalConfig {
@@ -57,87 +56,107 @@ pub fn mnar_sensitivity_survival(
         ));
     }
 
-    let max_time = time.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let n_grid = 100;
-    let eval_times: Vec<f64> = (0..n_grid)
-        .map(|i| (i as f64 + 1.0) / n_grid as f64 * max_time)
-        .collect();
+    let config = config.clone();
 
-    let reference_survival = estimate_km(&time, &event, &eval_times);
-
-    let mut adjusted_survival = Vec::new();
-    let mut adjusted_rmst = Vec::new();
-    let mut adjusted_median = Vec::new();
-
-    for &delta in &config.delta_range {
-        let weights: Vec<f64> = (0..n)
-            .map(|i| {
-                if event[i] == 0 {
-                    (delta * time[i] / max_time).exp()
-                } else {
-                    1.0
-                }
-            })
+    Ok(crate::causal::detach_gil(move || {
+        let max_time = time.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let n_grid = 100;
+        let eval_times: Vec<f64> = (0..n_grid)
+            .map(|i| (i as f64 + 1.0) / n_grid as f64 * max_time)
             .collect();
 
-        let adj_surv = estimate_weighted_km(&time, &event, &weights, &eval_times);
+        let mut sorted_indices: Vec<usize> = (0..n).collect();
+        sorted_indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
 
-        let rmst = compute_rmst(&adj_surv, &eval_times, max_time);
-        adjusted_rmst.push(rmst);
+        let time_sorted: Vec<f64> = sorted_indices.iter().map(|&i| time[i]).collect();
+        let event_sorted: Vec<i32> = sorted_indices.iter().map(|&i| event[i]).collect();
 
-        let median = adj_surv
-            .iter()
-            .zip(eval_times.iter())
-            .find(|(s, _)| **s <= 0.5)
-            .map(|(_, t)| *t)
-            .unwrap_or(max_time);
-        adjusted_median.push(median);
-        adjusted_survival.push(adj_surv);
-    }
+        let reference_survival = estimate_km_presorted(&time, &event, &sorted_indices, &eval_times);
 
-    Ok(MNARSurvivalResult {
-        delta_values: config.delta_range.clone(),
-        adjusted_survival,
-        adjusted_rmst,
-        adjusted_median,
-        eval_times,
-        reference_survival,
-    })
+        let inv_max_time = 1.0 / max_time;
+        let eval_delta = |&delta: &f64| {
+            let mut weights_sorted = Vec::with_capacity(n);
+            let mut total_weight = 0.0;
+            for pos in 0..n {
+                let w = if event_sorted[pos] == 0 {
+                    (delta * time_sorted[pos] * inv_max_time).exp()
+                } else {
+                    1.0
+                };
+                total_weight += w;
+                weights_sorted.push(w);
+            }
+
+            let adj_surv = estimate_weighted_km_sorted(
+                &time_sorted,
+                &event_sorted,
+                &weights_sorted,
+                total_weight,
+                &eval_times,
+            );
+
+            let rmst = compute_rmst(&adj_surv, &eval_times, max_time);
+
+            let median = adj_surv
+                .iter()
+                .zip(eval_times.iter())
+                .find(|(s, _)| **s <= 0.5)
+                .map(|(_, t)| *t)
+                .unwrap_or(max_time);
+
+            (adj_surv, rmst, median)
+        };
+        let per_delta: Vec<(Vec<f64>, f64, f64)> =
+            if config.delta_range.len() > 1 && n * config.delta_range.len() >= 4096 {
+                config.delta_range.par_iter().map(eval_delta).collect()
+            } else {
+                config.delta_range.iter().map(eval_delta).collect()
+            };
+
+        let mut adjusted_survival = Vec::with_capacity(per_delta.len());
+        let mut adjusted_rmst = Vec::with_capacity(per_delta.len());
+        let mut adjusted_median = Vec::with_capacity(per_delta.len());
+        for (surv, rmst, med) in per_delta {
+            adjusted_survival.push(surv);
+            adjusted_rmst.push(rmst);
+            adjusted_median.push(med);
+        }
+
+        MNARSurvivalResult {
+            delta_values: config.delta_range,
+            adjusted_survival,
+            adjusted_rmst,
+            adjusted_median,
+            eval_times,
+            reference_survival,
+        }
+    }))
 }
 
-fn estimate_weighted_km(
-    time: &[f64],
-    event: &[i32],
-    weights: &[f64],
+fn estimate_weighted_km_sorted(
+    time_sorted: &[f64],
+    event_sorted: &[i32],
+    weights_sorted: &[f64],
+    total_weight: f64,
     eval_times: &[f64],
 ) -> Vec<f64> {
-    let n = time.len();
-    let mut sorted_indices: Vec<usize> = (0..n).collect();
-    sorted_indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
-
+    let n = time_sorted.len();
     let mut survival = 1.0;
-    let total_weight: f64 = weights.iter().sum();
     let mut at_risk_weight = total_weight;
-    let mut km_times = Vec::new();
-    let mut km_values = Vec::new();
+    let mut pos = 0usize;
+    let mut out = Vec::with_capacity(eval_times.len());
 
-    km_times.push(0.0);
-    km_values.push(1.0);
-
-    for &i in &sorted_indices {
-        if event[i] == 1 {
-            survival *= 1.0 - weights[i] / at_risk_weight;
-            km_times.push(time[i]);
-            km_values.push(survival);
+    for &t in eval_times {
+        while pos < n && time_sorted[pos] <= t {
+            let w = weights_sorted[pos];
+            if event_sorted[pos] == 1 {
+                survival *= 1.0 - w / at_risk_weight;
+            }
+            at_risk_weight -= w;
+            pos += 1;
         }
-        at_risk_weight -= weights[i];
+        out.push(survival);
     }
 
-    eval_times
-        .iter()
-        .map(|&t| {
-            let idx = km_times.iter().rposition(|&kt| kt <= t).unwrap_or(0);
-            km_values[idx]
-        })
-        .collect()
+    out
 }

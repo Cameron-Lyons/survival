@@ -1,4 +1,7 @@
 use pyo3::prelude::*;
+use rayon::prelude::*;
+
+use super::utils::detach_gil;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[pyclass(module = "survival._survival", eq, eq_int, from_py_object)]
@@ -124,190 +127,259 @@ impl RobustnessAnalysis {
     }
 }
 
-fn compute_wasserstein_robust_weights(
-    x: &[Vec<f64>],
-    time: &[f64],
-    event: &[usize],
-    coefficients: &[f64],
+struct PreparedDROData {
+    x_cols_desc: Vec<Vec<f64>>,
+    n: usize,
+    p: usize,
+    sorted_desc: Vec<usize>,
+    time_desc: Vec<f64>,
+    event_desc: Vec<usize>,
+    log_time_clamped_desc: Vec<f64>,
+    asc_in_desc: Vec<usize>,
+}
+
+impl PreparedDROData {
+    fn new(x: &[Vec<f64>], time: &[f64], event: &[usize]) -> Self {
+        let n = x.len();
+        let p = if n > 0 { x[0].len() } else { 0 };
+
+        let mut sorted_desc: Vec<usize> = (0..n).collect();
+        sorted_desc.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
+
+        let mut orig_to_desc = vec![0usize; n];
+        for (pos, &orig_idx) in sorted_desc.iter().enumerate() {
+            orig_to_desc[orig_idx] = pos;
+        }
+
+        let mut sorted_asc: Vec<usize> = (0..n).collect();
+        sorted_asc.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
+        let asc_in_desc: Vec<usize> = sorted_asc.iter().map(|&i| orig_to_desc[i]).collect();
+
+        let time_desc: Vec<f64> = sorted_desc.iter().map(|&i| time[i]).collect();
+        let event_desc: Vec<usize> = sorted_desc.iter().map(|&i| event[i]).collect();
+        let log_time_clamped_desc: Vec<f64> =
+            time_desc.iter().map(|&t| t.ln().max(-10.0)).collect();
+
+        let x_cols_desc: Vec<Vec<f64>> = (0..p)
+            .map(|j| {
+                sorted_desc
+                    .iter()
+                    .map(|&i| x[i].get(j).copied().unwrap_or(0.0))
+                    .collect()
+            })
+            .collect();
+
+        Self {
+            x_cols_desc,
+            n,
+            p,
+            sorted_desc,
+            time_desc,
+            event_desc,
+            log_time_clamped_desc,
+            asc_in_desc,
+        }
+    }
+}
+
+fn fill_wasserstein_robust_weights_desc(
+    data: &PreparedDROData,
+    raw_lp_desc: &[f64],
     radius: f64,
-) -> Vec<f64> {
-    let n = x.len();
+    losses: &mut [f64],
+    weights_desc: &mut [f64],
+) {
+    let n = data.n;
     if n == 0 {
-        return Vec::new();
+        return;
     }
 
-    let mut losses: Vec<f64> = (0..n)
-        .map(|i| {
-            let linear_pred: f64 = x[i]
-                .iter()
-                .zip(coefficients.iter())
-                .map(|(&xi, &c)| xi * c)
-                .sum();
-            let log_risk = linear_pred;
-            if event[i] == 1 {
-                -log_risk + (time[i].ln().max(-10.0))
-            } else {
-                linear_pred.exp() * time[i]
-            }
-        })
-        .collect();
+    let mut sum_loss = 0.0;
+    for pos in 0..n {
+        let lp = raw_lp_desc[pos];
+        let l = if data.event_desc[pos] == 1 {
+            -lp + data.log_time_clamped_desc[pos]
+        } else {
+            lp.exp() * data.time_desc[pos]
+        };
+        losses[pos] = l;
+        sum_loss += l;
+    }
 
-    let mean_loss: f64 = losses.iter().sum::<f64>() / n as f64;
-    let std_loss = (losses.iter().map(|&l| (l - mean_loss).powi(2)).sum::<f64>() / n as f64).sqrt();
+    let inv_n = 1.0 / n as f64;
+    let mean_loss = sum_loss * inv_n;
+    let var_loss: f64 = losses.iter().map(|&l| (l - mean_loss).powi(2)).sum::<f64>() * inv_n;
+    let std_loss = var_loss.sqrt();
 
     if std_loss < crate::constants::DIVISION_FLOOR {
-        return vec![1.0 / n as f64; n];
+        weights_desc.fill(inv_n);
+        return;
     }
 
-    for l in &mut losses {
-        *l = (*l - mean_loss) / std_loss;
-    }
-
+    let inv_std = 1.0 / std_loss;
     let eta = radius / std_loss.max(crate::constants::DIVISION_FLOOR);
-    let mut weights: Vec<f64> = losses.iter().map(|&l| (eta * l).exp()).collect();
-    let sum_weights: f64 = weights.iter().sum();
-    for w in &mut weights {
-        *w /= sum_weights.max(crate::constants::DIVISION_FLOOR);
+    let mut sum_weights = 0.0;
+    for pos in 0..n {
+        let z = (losses[pos] - mean_loss) * inv_std;
+        let w = (eta * z).exp();
+        weights_desc[pos] = w;
+        sum_weights += w;
     }
 
-    weights
+    let inv_sum = 1.0 / sum_weights.max(crate::constants::DIVISION_FLOOR);
+    for w in weights_desc.iter_mut() {
+        *w *= inv_sum;
+    }
 }
 
-fn compute_kl_robust_weights(
-    x: &[Vec<f64>],
-    time: &[f64],
-    event: &[usize],
-    coefficients: &[f64],
+fn fill_kl_robust_weights_desc(
+    data: &PreparedDROData,
+    raw_lp_desc: &[f64],
     radius: f64,
-) -> Vec<f64> {
-    let n = x.len();
+    losses: &mut [f64],
+    weights_desc: &mut [f64],
+) {
+    let n = data.n;
     if n == 0 {
-        return Vec::new();
+        return;
     }
 
-    let losses: Vec<f64> = (0..n)
-        .map(|i| {
-            let linear_pred: f64 = x[i]
-                .iter()
-                .zip(coefficients.iter())
-                .map(|(&xi, &c)| xi * c)
-                .sum();
-            if event[i] == 1 {
-                -linear_pred + linear_pred.exp() * time[i]
-            } else {
-                linear_pred.exp() * time[i]
-            }
-        })
-        .collect();
+    let mut max_loss = f64::NEG_INFINITY;
+    for pos in 0..n {
+        let lp = raw_lp_desc[pos];
+        let exp_t = lp.exp() * data.time_desc[pos];
+        let l = if data.event_desc[pos] == 1 {
+            -lp + exp_t
+        } else {
+            exp_t
+        };
+        losses[pos] = l;
+        if l > max_loss {
+            max_loss = l;
+        }
+    }
 
-    let max_loss = losses.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let eta = 1.0 / radius.max(crate::constants::DIVISION_FLOOR);
-
-    let mut weights: Vec<f64> = losses
-        .iter()
-        .map(|&l| (eta * (l - max_loss)).exp())
-        .collect();
-    let sum_weights: f64 = weights.iter().sum();
-    for w in &mut weights {
-        *w /= sum_weights.max(crate::constants::DIVISION_FLOOR);
+    let mut sum_weights = 0.0;
+    for pos in 0..n {
+        let w = (eta * (losses[pos] - max_loss)).exp();
+        weights_desc[pos] = w;
+        sum_weights += w;
     }
 
-    weights
+    let inv_sum = 1.0 / sum_weights.max(crate::constants::DIVISION_FLOOR);
+    for w in weights_desc.iter_mut() {
+        *w *= inv_sum;
+    }
 }
 
-fn compute_cvar_weights(losses: &[f64], alpha: f64) -> Vec<f64> {
-    let n = losses.len();
+fn fill_cvar_weights_desc(
+    data: &PreparedDROData,
+    raw_lp_desc: &[f64],
+    alpha: f64,
+    losses: &mut [f64],
+    cvar_order: &mut [usize],
+    weights_desc: &mut [f64],
+) {
+    let n = data.n;
     if n == 0 {
-        return Vec::new();
+        return;
     }
 
-    let mut sorted_indices: Vec<usize> = (0..n).collect();
-    sorted_indices.sort_by(|&a, &b| losses[a].total_cmp(&losses[b]));
-
-    let threshold_idx = ((1.0 - alpha) * n as f64).ceil() as usize;
-    let threshold_idx = threshold_idx.min(n - 1);
-
-    let mut weights = vec![0.0; n];
-    let active_count = n - threshold_idx;
-    for i in threshold_idx..n {
-        weights[sorted_indices[i]] = 1.0 / active_count as f64;
+    for pos in 0..n {
+        let lp = raw_lp_desc[pos];
+        losses[pos] = if data.event_desc[pos] == 1 {
+            -lp
+        } else {
+            lp.exp()
+        };
+        cvar_order[pos] = pos;
     }
 
-    weights
+    cvar_order.sort_by(|&a, &b| {
+        losses[a]
+            .total_cmp(&losses[b])
+            .then_with(|| data.sorted_desc[a].cmp(&data.sorted_desc[b]))
+    });
+
+    let threshold_idx = (((1.0 - alpha) * n as f64).ceil() as usize).min(n - 1);
+
+    weights_desc.fill(0.0);
+    let w_val = 1.0 / (n - threshold_idx) as f64;
+    for &pos in &cvar_order[threshold_idx..n] {
+        weights_desc[pos] = w_val;
+    }
 }
 
-fn weighted_cox_partial_likelihood(
-    x: &[Vec<f64>],
-    time: &[f64],
-    event: &[usize],
+fn weighted_cox_partial_likelihood_prepared(
+    data: &PreparedDROData,
     coefficients: &[f64],
-    weights: &[f64],
+    weights_desc: &[f64],
 ) -> f64 {
-    let n = x.len();
+    let n = data.n;
     if n == 0 {
         return 0.0;
     }
 
-    let mut linear_pred: Vec<f64> = x
-        .iter()
-        .map(|xi| {
-            xi.iter()
-                .zip(coefficients.iter())
-                .map(|(&x, &c)| x * c)
-                .sum()
-        })
-        .collect();
+    let mut linear_pred = vec![0.0; n];
+    for (j, &c) in coefficients.iter().enumerate() {
+        if c != 0.0 {
+            let col = &data.x_cols_desc[j];
+            for (lp, &xv) in linear_pred.iter_mut().zip(col.iter()) {
+                *lp += xv * c;
+            }
+        }
+    }
 
-    for lp in &mut linear_pred {
-        *lp = lp.clamp(
+    let mut w_exp = vec![0.0; n];
+    let mut risk_set_sum = 0.0;
+
+    for &pos in data.asc_in_desc.iter().rev() {
+        let lp = linear_pred[pos].clamp(
             crate::constants::LINEAR_PRED_CLAMP_MIN,
             crate::constants::LINEAR_PRED_CLAMP_MAX,
         );
+        linear_pred[pos] = lp;
+        let we = weights_desc[pos] * lp.exp();
+        w_exp[pos] = we;
+        risk_set_sum += we;
     }
-
-    let mut sorted_indices: Vec<usize> = (0..n).collect();
-    sorted_indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
 
     let mut log_likelihood = 0.0;
-    let mut risk_set_sum = 0.0;
-
-    for &i in sorted_indices.iter().rev() {
-        risk_set_sum += weights[i] * linear_pred[i].exp();
-    }
-
     let mut cumulative_risk = risk_set_sum;
-    let mut prev_time = f64::INFINITY;
 
-    for &i in &sorted_indices {
-        if time[i] < prev_time {
-            prev_time = time[i];
+    for &pos in &data.asc_in_desc {
+        if data.event_desc[pos] == 1 {
+            log_likelihood += weights_desc[pos]
+                * (linear_pred[pos] - cumulative_risk.max(crate::constants::DIVISION_FLOOR).ln());
         }
-
-        if event[i] == 1 {
-            log_likelihood += weights[i]
-                * (linear_pred[i] - cumulative_risk.max(crate::constants::DIVISION_FLOOR).ln());
-        }
-
-        cumulative_risk -= weights[i] * linear_pred[i].exp();
+        cumulative_risk -= w_exp[pos];
     }
 
     -log_likelihood
 }
 
-fn dro_cox_optimization(
-    x: &[Vec<f64>],
-    time: &[f64],
-    event: &[usize],
+fn dro_cox_optimization_prepared(
+    data: &PreparedDROData,
     config: &DROSurvivalConfig,
 ) -> (Vec<f64>, Vec<f64>, f64, bool, usize) {
-    let n = x.len();
+    let n = data.n;
     if n == 0 {
         return (Vec::new(), Vec::new(), 0.0, false, 0);
     }
 
-    let p = x[0].len();
+    let p = data.p;
     let mut coefficients = vec![0.0; p];
-    let mut weights = vec![1.0 / n as f64; n];
+    let mut weights_desc = vec![1.0 / n as f64; n];
+    let mut raw_lp_desc = vec![0.0; n];
+    let mut w_exp_desc = vec![0.0; n];
+    let mut inv_risk_desc = vec![0.0; n];
+    let mut losses = vec![0.0; n];
+    let mut cvar_order: Vec<usize> = if config.uncertainty_set == UncertaintySet::CVaR {
+        (0..n).collect()
+    } else {
+        Vec::new()
+    };
 
     let mut converged = false;
     let mut n_iter = 0;
@@ -315,80 +387,88 @@ fn dro_cox_optimization(
     for iter in 0..config.max_iter {
         n_iter = iter + 1;
 
-        weights = match config.uncertainty_set {
-            UncertaintySet::Wasserstein => {
-                compute_wasserstein_robust_weights(x, time, event, &coefficients, config.radius)
-            }
-            UncertaintySet::KLDivergence => {
-                compute_kl_robust_weights(x, time, event, &coefficients, config.radius)
-            }
-            UncertaintySet::CVaR => {
-                let losses: Vec<f64> = (0..n)
-                    .map(|i| {
-                        let lp: f64 = x[i]
-                            .iter()
-                            .zip(coefficients.iter())
-                            .map(|(&xi, &c)| xi * c)
-                            .sum();
-                        if event[i] == 1 { -lp } else { lp.exp() }
-                    })
-                    .collect();
-                compute_cvar_weights(&losses, config.confidence_level)
-            }
-            _ => weights.clone(),
-        };
-
-        let mut gradient = vec![0.0; p];
-        let mut hessian_diag = vec![0.0; p];
-
-        let linear_pred: Vec<f64> = x
-            .iter()
-            .map(|xi| {
-                xi.iter()
-                    .zip(coefficients.iter())
-                    .map(|(&x, &c)| x * c)
-                    .sum::<f64>()
-                    .clamp(
-                        crate::constants::LINEAR_PRED_CLAMP_MIN,
-                        crate::constants::LINEAR_PRED_CLAMP_MAX,
-                    )
-            })
-            .collect();
-
-        let exp_pred: Vec<f64> = linear_pred.iter().map(|&lp| lp.exp()).collect();
-
-        let mut sorted_indices: Vec<usize> = (0..n).collect();
-        sorted_indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
-
-        let mut risk_set_sum = 0.0;
-        let mut risk_set_x = vec![0.0; p];
-
-        for &i in &sorted_indices {
-            risk_set_sum += weights[i] * exp_pred[i];
-            for j in 0..p {
-                risk_set_x[j] += weights[i] * exp_pred[i] * x[i][j];
-            }
-
-            if event[i] == 1 && risk_set_sum > crate::constants::DIVISION_FLOOR {
-                for j in 0..p {
-                    gradient[j] += weights[i] * (x[i][j] - risk_set_x[j] / risk_set_sum);
-                    hessian_diag[j] += weights[i]
-                        * (risk_set_x[j] / risk_set_sum - (risk_set_x[j] / risk_set_sum).powi(2));
+        raw_lp_desc.fill(0.0);
+        for (j, &c) in coefficients.iter().enumerate() {
+            if c != 0.0 {
+                let col = &data.x_cols_desc[j];
+                for (lp, &xv) in raw_lp_desc.iter_mut().zip(col.iter()) {
+                    *lp += xv * c;
                 }
             }
         }
 
-        for j in 0..p {
-            gradient[j] -= config.regularization * coefficients[j];
-            hessian_diag[j] += config.regularization;
+        match config.uncertainty_set {
+            UncertaintySet::Wasserstein => {
+                fill_wasserstein_robust_weights_desc(
+                    data,
+                    &raw_lp_desc,
+                    config.radius,
+                    &mut losses,
+                    &mut weights_desc,
+                );
+            }
+            UncertaintySet::KLDivergence => {
+                fill_kl_robust_weights_desc(
+                    data,
+                    &raw_lp_desc,
+                    config.radius,
+                    &mut losses,
+                    &mut weights_desc,
+                );
+            }
+            UncertaintySet::CVaR => {
+                fill_cvar_weights_desc(
+                    data,
+                    &raw_lp_desc,
+                    config.confidence_level,
+                    &mut losses,
+                    &mut cvar_order,
+                    &mut weights_desc,
+                );
+            }
+            _ => {}
+        }
+
+        let mut risk_set_sum = 0.0;
+        for pos in 0..n {
+            let ep = raw_lp_desc[pos]
+                .clamp(
+                    crate::constants::LINEAR_PRED_CLAMP_MIN,
+                    crate::constants::LINEAR_PRED_CLAMP_MAX,
+                )
+                .exp();
+            let w_ep = weights_desc[pos] * ep;
+            w_exp_desc[pos] = w_ep;
+            risk_set_sum += w_ep;
+            inv_risk_desc[pos] =
+                if data.event_desc[pos] == 1 && risk_set_sum > crate::constants::DIVISION_FLOOR {
+                    1.0 / risk_set_sum
+                } else {
+                    0.0
+                };
         }
 
         let mut max_update: f64 = 0.0;
-        for j in 0..p {
-            if hessian_diag[j].abs() > crate::constants::DIVISION_FLOOR {
-                let update = gradient[j] / hessian_diag[j];
-                let clamped_update = update.clamp(-1.0, 1.0);
-                coefficients[j] += clamped_update;
+        for (col, coef) in data.x_cols_desc.iter().zip(coefficients.iter_mut()) {
+            let mut rx = 0.0;
+            let mut grad = 0.0;
+            let mut hess = 0.0;
+            for pos in 0..n {
+                let xij = col[pos];
+                rx += w_exp_desc[pos] * xij;
+                let ir = inv_risk_desc[pos];
+                if ir > 0.0 {
+                    let wi = weights_desc[pos];
+                    let ratio = rx * ir;
+                    grad += wi * (xij - ratio);
+                    hess += wi * (ratio - ratio * ratio);
+                }
+            }
+            let g = grad - config.regularization * *coef;
+            let h = hess + config.regularization;
+            if h.abs() > crate::constants::DIVISION_FLOOR {
+                let clamped_update = (g / h).clamp(-1.0, 1.0);
+                *coef += clamped_update;
                 max_update = max_update.max(clamped_update.abs());
             }
         }
@@ -400,7 +480,7 @@ fn dro_cox_optimization(
     }
 
     let dual_variable = config.radius;
-    (coefficients, weights, dual_variable, converged, n_iter)
+    (coefficients, weights_desc, dual_variable, converged, n_iter)
 }
 
 #[pyfunction]
@@ -427,47 +507,52 @@ pub fn dro_survival(
         DROSurvivalConfig::new(UncertaintySet::Wasserstein, 0.1, 0.95, 100, 1e-6, 0.01)
     });
 
-    let (robust_coefficients, worst_case_weights, dual_variable, converged, n_iterations) =
-        dro_cox_optimization(&x, &time, &event, &config);
+    Ok(detach_gil(|| {
+        let prepared = PreparedDROData::new(&x, &time, &event);
+        let mut emp_cfg = config.clone();
+        emp_cfg.radius = 0.0;
 
-    let uniform_weights = vec![1.0 / n as f64; n];
-    let empirical_coefficients = {
-        let mut cfg = config.clone();
-        cfg.radius = 0.0;
-        let (coef, _, _, _, _) = dro_cox_optimization(&x, &time, &event, &cfg);
-        coef
-    };
+        let (
+            (robust_coefficients, worst_case_weights_desc, dual_variable, converged, n_iterations),
+            (empirical_coefficients, _, _, _, _),
+        ) = rayon::join(
+            || dro_cox_optimization_prepared(&prepared, &config),
+            || dro_cox_optimization_prepared(&prepared, &emp_cfg),
+        );
 
-    let empirical_loss = weighted_cox_partial_likelihood(
-        &x,
-        &time,
-        &event,
-        &empirical_coefficients,
-        &uniform_weights,
-    );
-    let worst_case_loss = weighted_cox_partial_likelihood(
-        &x,
-        &time,
-        &event,
-        &robust_coefficients,
-        &worst_case_weights,
-    );
-    let robustness_gap = (worst_case_loss - empirical_loss).abs();
+        let uniform_weights = vec![1.0 / n as f64; n];
+        let empirical_loss = weighted_cox_partial_likelihood_prepared(
+            &prepared,
+            &empirical_coefficients,
+            &uniform_weights,
+        );
+        let worst_case_loss = weighted_cox_partial_likelihood_prepared(
+            &prepared,
+            &robust_coefficients,
+            &worst_case_weights_desc,
+        );
+        let robustness_gap = (worst_case_loss - empirical_loss).abs();
 
-    let standard_errors = robust_coefficients.iter().map(|_| 0.1).collect();
+        let mut worst_case_weights = vec![0.0; n];
+        for (pos, &orig_idx) in prepared.sorted_desc.iter().enumerate() {
+            worst_case_weights[orig_idx] = worst_case_weights_desc[pos];
+        }
 
-    Ok(DROSurvivalResult {
-        coefficients: empirical_coefficients,
-        robust_coefficients,
-        standard_errors,
-        worst_case_loss,
-        empirical_loss,
-        robustness_gap,
-        dual_variable,
-        converged,
-        n_iterations,
-        worst_case_weights,
-    })
+        let standard_errors = robust_coefficients.iter().map(|_| 0.1).collect();
+
+        DROSurvivalResult {
+            coefficients: empirical_coefficients,
+            robust_coefficients,
+            standard_errors,
+            worst_case_loss,
+            empirical_loss,
+            robustness_gap,
+            dual_variable,
+            converged,
+            n_iterations,
+            worst_case_weights,
+        }
+    }))
 }
 
 #[pyfunction]
@@ -487,47 +572,57 @@ pub fn robustness_analysis(
         ));
     }
 
-    let radii: Vec<f64> = (0..n_radii)
-        .map(|i| max_radius * (i + 1) as f64 / n_radii as f64)
-        .collect();
+    Ok(detach_gil(|| {
+        let prepared = PreparedDROData::new(&x, &time, &event);
+        let radii: Vec<f64> = (0..n_radii)
+            .map(|i| max_radius * (i + 1) as f64 / n_radii as f64)
+            .collect();
+        let uniform_weights = vec![1.0 / n as f64; n];
 
-    let mut worst_case_losses = Vec::with_capacity(n_radii);
-    let mut coefficient_stability = Vec::with_capacity(n_radii);
-    let mut robustness_certificates = Vec::with_capacity(n_radii);
+        let per_radius: Vec<(f64, Vec<f64>, f64)> = radii
+            .par_iter()
+            .map(|&radius| {
+                let config = DROSurvivalConfig::new(uncertainty_set, radius, 0.95, 100, 1e-6, 0.01);
+                let (coefficients, weights, _, _, _) =
+                    dro_cox_optimization_prepared(&prepared, &config);
+                let loss =
+                    weighted_cox_partial_likelihood_prepared(&prepared, &coefficients, &weights);
+                let empirical_loss = weighted_cox_partial_likelihood_prepared(
+                    &prepared,
+                    &coefficients,
+                    &uniform_weights,
+                );
+                let certificate = (loss - empirical_loss).max(0.0);
+                (loss, coefficients, certificate)
+            })
+            .collect();
 
-    let uniform_weights = vec![1.0 / n as f64; n];
+        let mut worst_case_losses = Vec::with_capacity(n_radii);
+        let mut coefficient_stability = Vec::with_capacity(n_radii);
+        let mut robustness_certificates = Vec::with_capacity(n_radii);
+        for (loss, coefs, cert) in per_radius {
+            worst_case_losses.push(loss);
+            coefficient_stability.push(coefs);
+            robustness_certificates.push(cert);
+        }
 
-    for &radius in &radii {
-        let config = DROSurvivalConfig::new(uncertainty_set, radius, 0.95, 100, 1e-6, 0.01);
+        let recommended_idx = robustness_certificates
+            .iter()
+            .enumerate()
+            .find(|&(_, cert)| *cert > 0.1)
+            .map(|(i, _)| i.saturating_sub(1))
+            .unwrap_or(radii.len() - 1);
 
-        let (coefficients, weights, _, _, _) = dro_cox_optimization(&x, &time, &event, &config);
-        let loss = weighted_cox_partial_likelihood(&x, &time, &event, &coefficients, &weights);
+        let recommended_radius = radii[recommended_idx.min(radii.len() - 1)];
 
-        worst_case_losses.push(loss);
-        coefficient_stability.push(coefficients.clone());
-
-        let empirical_loss =
-            weighted_cox_partial_likelihood(&x, &time, &event, &coefficients, &uniform_weights);
-        let certificate = (loss - empirical_loss).max(0.0);
-        robustness_certificates.push(certificate);
-    }
-
-    let recommended_idx = robustness_certificates
-        .iter()
-        .enumerate()
-        .find(|&(_, cert)| *cert > 0.1)
-        .map(|(i, _)| i.saturating_sub(1))
-        .unwrap_or(radii.len() - 1);
-
-    let recommended_radius = radii[recommended_idx.min(radii.len() - 1)];
-
-    Ok(RobustnessAnalysis {
-        radii,
-        worst_case_losses,
-        robustness_certificates,
-        coefficient_stability,
-        recommended_radius,
-    })
+        RobustnessAnalysis {
+            radii,
+            worst_case_losses,
+            robustness_certificates,
+            coefficient_stability,
+            recommended_radius,
+        }
+    }))
 }
 
 #[cfg(test)]

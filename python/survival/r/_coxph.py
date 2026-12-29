@@ -141,6 +141,66 @@ from ._types import (
 _TIE_METHOD_NAMES = ("breslow", "efron", "exact")
 _LOG_DOUBLE_MAX = math.log(sys.float_info.max)
 _TOLER_CHOL = sys.float_info.epsilon**0.75
+_AEQ_TOLERANCE = 1.4901161193847656e-8
+
+
+def _aeq_surv_fast(y: Surv) -> Surv:
+    """NumPy fast path for ``aeqSurv(y)`` matching Rust ``aeq_surv`` bit-for-bit."""
+
+    if y.type not in {"right", "counting"}:
+        return aeqSurv(y)
+    time_arr = y._time_array()
+    start_arr = y._start_array()
+    if y.type == "counting":
+        if start_arr is None:
+            return aeqSurv(y)
+        if not (np.isfinite(start_arr).all() and np.isfinite(time_arr).all()):
+            return aeqSurv(y)
+        both = np.concatenate((start_arr, time_arr))
+        if both.size < 2:
+            return y
+        uniq = np.unique(both)
+    else:
+        if not np.isfinite(time_arr).all():
+            return aeqSurv(y)
+        if time_arr.size < 2:
+            return y
+        uniq = np.unique(time_arr)
+    if uniq.size < 2:
+        return y
+    # Negative zero has distinct total_cmp ordering from +0.0 in Rust; delegate if present.
+    if (uniq == 0.0).any() and (
+        np.signbit(time_arr).any() or (start_arr is not None and np.signbit(start_arr).any())
+    ):
+        return aeqSurv(y)
+    abs_u = np.abs(uniq)
+    total_abs = float(abs_u.sum())
+    if math.isfinite(total_abs):
+        mean_abs = total_abs / uniq.size
+    else:
+        largest = float(max(abs_u[0], abs_u[-1]))
+        mean_abs = float((abs_u / largest).sum()) / uniq.size * largest
+    dy = np.diff(uniq)
+    tol = _AEQ_TOLERANCE
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rel = dy / mean_abs
+        # Delegate to exact Rust if any gap sits within floating-point rounding of tol.
+        if ((np.abs(rel - tol) <= 1e-13 * tol) | (np.abs(dy - tol) <= 1e-13 * tol)).any():
+            return aeqSurv(y)
+        tied = (dy <= tol) | (rel <= tol)
+    if not tied.any():
+        return y
+    keep = ~tied
+    cuts = np.empty(int(keep.sum()) + 1, dtype=np.float64)
+    cuts[0] = uniq[0]
+    cuts[1:] = uniq[1:][keep]
+    new_time = cuts[np.searchsorted(cuts, time_arr, side="right") - 1]
+    if start_arr is not None:
+        new_start = cuts[np.searchsorted(cuts, start_arr, side="right") - 1]
+        if ((new_start == new_time) & (start_arr != time_arr)).any():
+            raise ValueError("aeqSurv exception, an interval has effective length 0")
+        return y.replace_times(time=new_time, start=new_start)
+    return y.replace_times(time=new_time)
 
 
 @dataclass(frozen=True)
@@ -477,8 +537,8 @@ class _CoxData:
 
     y: Surv
     x: list[list[float]] | np.ndarray
-    strata: list[int] | None
-    weights: list[float] | None
+    strata: list[int] | np.ndarray | None
+    weights: list[float] | np.ndarray | None
     offset: list[float] | None
     cluster: list[Any] | None
     id: list[Any] | None
@@ -657,11 +717,14 @@ def _tt_expand(frame: _ModelFrame, tt: Any, tt_terms: list[_CovariateTerm]) -> _
     """coxph.R's tt() section: one row per (risk set, subject at risk)."""
 
     y = frame.y
-    if y.start is None:
-        counts = _core.coxcount1(_core.SurvivalData(list(y.time), y._event_codes()), frame.strata)
+    start_arr = y._start_array()
+    if start_arr is None:
+        counts = _core.coxcount1(
+            _core.SurvivalData(y._time_array(), y._event_array()), frame.strata
+        )
     else:
         counts = _core.coxcount2(
-            _core.CountingProcessData(list(y.start), list(y.time), y._event_codes()),
+            _core.CountingProcessData(start_arr, y._time_array(), y._event_array()),
             frame.strata,
         )
     # The expansion has one row per subject at risk at each event time, so build its
@@ -683,7 +746,7 @@ def _tt_expand(frame: _ModelFrame, tt: Any, tt_terms: list[_CovariateTerm]) -> _
     data = _formula_data_rows(
         frame.formula, frame.data, tindex, frame.n, row_names=False, response=False
     )
-    weights = None if frame.weights is None else list(map(frame.weights.__getitem__, tindex))
+    weights = None if frame.weights is None else [float(frame.weights[i]) for i in tindex]
     transformed: dict[_CovariateTerm, Any] = {}
     replacements: dict[_CovariateTerm, _SingleDesignTerm] = {}
     categorical: dict[_CovariateTerm, list[Any]] = {}
@@ -781,7 +844,12 @@ def _robust_default(
 ) -> bool:
     """coxph.R: robust when a cluster, non-integer weights, or an id with >1 event."""
 
-    has_rwt = data.weights is not None and any(w != math.floor(w) for w in data.weights)
+    if data.weights is None:
+        has_rwt = False
+    elif isinstance(data.weights, np.ndarray):
+        has_rwt = bool((data.weights != np.floor(data.weights)).any())
+    else:
+        has_rwt = any(w != math.floor(w) for w in data.weights)
     has_id_events = False
     if data.id is not None:
         seen: set[Any] = set()
@@ -920,7 +988,7 @@ def _coxph_fit_frame(
 
     if frame.y.type not in {"right", "counting"}:
         raise ValueError(f'Cox model doesn\'t support "{frame.y.type}" survival data')
-    y = aeqSurv(frame.y) if timefix else frame.y
+    y = _aeq_surv_fast(frame.y) if timefix else frame.y
     tt_terms = _tt_terms(frame.design)
     if tt_terms:
         if keep_model:
@@ -957,12 +1025,12 @@ def _coxph_fit_frame(
     elif use_robust and data.id is not None:
         cluster = _cluster_codes(data.id)
     if use_robust and cluster is None:
-        if data.y.start is None or robust is None:
+        if data.y._start_array() is None or robust is None:
             cluster = list(range(len(data.y)))
         else:
             raise ValueError("one of cluster or id is needed")
-    events = data.y._event_codes()
-    no_events = not any(events)
+    events = data.y._event_array()
+    no_events = not bool(events.any())
     if not no_events:
         finite_predictors = (
             bool(np.isfinite(data.x).all())
@@ -991,13 +1059,13 @@ def _coxph_fit_frame(
             )
             use_robust = False
         penalized = _core.coxpenal_fit(
-            list(data.y.time),
+            data.y._time_array(),
             events,
             data.x,
             penalties=[term.penalty for term in penalized_terms],
             pcols=[list(frame.assign[_design_term_name(term)]) for term in penalized_terms],
             assign=[list(columns) for columns in frame.assign.values()],
-            entry=None if data.y.start is None else list(data.y.start),
+            entry=data.y._start_array(),
             strata=data.strata,
             weights=data.weights,
             offset=data.offset,
@@ -1032,10 +1100,10 @@ def _coxph_fit_frame(
         names, assign = _design_names_and_assign(design)
     else:
         fit = _core.coxph_fit(
-            list(data.y.time),
+            data.y._time_array(),
             events,
             data.x,
-            entry=None if data.y.start is None else list(data.y.start),
+            entry=data.y._start_array(),
             strata=data.strata,
             weights=data.weights,
             offset=data.offset,
@@ -1063,6 +1131,17 @@ def _coxph_fit_frame(
                 + " ".join(map(str, penalized.inner_failures)),
                 RuntimeWarning,
             )
+    if tt_terms:
+        max_stratum = (
+            int(data.strata.max())
+            if isinstance(data.strata, np.ndarray) and data.strata.size
+            else max(data.strata or [-1])
+            if not isinstance(data.strata, np.ndarray)
+            else -1
+        )
+        out_strata_levels = tuple(str(i + 1) for i in range(max_stratum + 1))
+    else:
+        out_strata_levels = frame.strata_levels
     return CoxphModel(
         fit=fit,
         formula=frame.formula,
@@ -1071,9 +1150,7 @@ def _coxph_fit_frame(
         coefficient_names=tuple(names),
         assign=dict(assign),
         y=data.y,
-        strata_levels=tuple(str(i + 1) for i in range(max(data.strata or [-1]) + 1))
-        if tt_terms
-        else frame.strata_levels,
+        strata_levels=out_strata_levels,
         concordance=_concordance_summary(fit.concordance),
         n=frame.n,
         timefix=timefix,
@@ -2148,10 +2225,8 @@ def predict_coxph(
             newdata=None if new is None else new.x,
             new_strata=None if new is None else new.strata,
             new_offset=None if new is None else new.offset,
-            new_time=None if new is None or new.y is None else list(new.y.time),
-            new_entry=None
-            if new is None or new.y is None or new.y.start is None
-            else list(new.y.start),
+            new_time=None if new is None or new.y is None else new.y._time_array(),
+            new_entry=None if new is None or new.y is None else new.y._start_array(),
             se_fit=include_se,
             reference=reference_name,
             collapse=fitted_codes,
@@ -2671,7 +2746,8 @@ def _survfit_curves(
             raise ValueError("newdata must contain the response variables when id is given")
         if new.y.type != fit.y.type:
             raise ValueError("Survival type of newdata does not match the fitted model")
-        if new.y.start is None:
+        start_arr = new.y._start_array()
+        if start_arr is None:
             raise ValueError("Individual=TRUE is only valid for counting process data")
         if ids is None:
             codes, labels = [0] * new.n, []
@@ -2682,8 +2758,8 @@ def _survfit_curves(
             labels = _make_unique([_as_character(label) for label in levels])
         curves = engine.survfit_individual(
             new.x,
-            list(new.y.start),
-            list(new.y.time),
+            start_arr,
+            new.y._time_array(),
             codes,
             new_strata=new.strata,
             new_offset=new.offset,

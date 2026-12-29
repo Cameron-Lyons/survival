@@ -1,5 +1,3 @@
-
-
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 
@@ -89,106 +87,139 @@ pub fn dynamic_prediction(
             "n_long_vars cannot exceed x_long_fixed length",
         ));
     }
-    let b0 = random_effects.first().copied().unwrap_or(0.0);
-    let b1 = random_effects.get(1).copied().unwrap_or(0.0);
+    crate::joint::detach_gil(move || {
+        let b0 = random_effects.first().copied().unwrap_or(0.0);
+        let b1 = random_effects.get(1).copied().unwrap_or(0.0);
 
-    let prediction_times_filtered: Vec<f64> = prediction_times
-        .into_iter()
-        .filter(|&t| t > landmark_time)
-        .collect();
+        let prediction_times_filtered: Vec<f64> = prediction_times
+            .into_iter()
+            .filter(|&t| t > landmark_time)
+            .collect();
 
-    let n_times = prediction_times_filtered.len();
+        let n_times = prediction_times_filtered.len();
 
-    let survival_samples: Vec<Vec<f64>> = (0..n_monte_carlo)
-        .into_par_iter()
-        .map(|mc_idx| {
+        let mut base_eta_surv = 0.0;
+        for (k, &xk) in x_surv.iter().enumerate() {
+            if k < gamma_surv.len() {
+                base_eta_surv += gamma_surv[k] * xk;
+            }
+        }
+
+        let denom_hist = n_history.max(1) as f64;
+        let n_beta_used = n_long_vars.min(beta_long.len());
+        let mut base_m = 0.0;
+        if n_beta_used > 0 && n_history > 0 {
+            let mut x_sum = vec![0.0; n_beta_used];
+            for i in 0..n_history {
+                let row = &x_long_fixed[i * n_long_vars..i * n_long_vars + n_beta_used];
+                for j in 0..n_beta_used {
+                    x_sum[j] += row[j];
+                }
+            }
+            for j in 0..n_beta_used {
+                base_m += beta_long[j] * (x_sum[j] / denom_hist);
+            }
+        }
+        let base_eta = base_eta_surv + alpha * base_m;
+
+        let mut active_base: Vec<(f64, f64)> = baseline_times
+            .iter()
+            .zip(baseline_hazard.iter())
+            .filter_map(|(&bt, &bh)| (bt > landmark_time).then_some((bt, bh)))
+            .collect();
+        active_base.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let mut pref_haz = Vec::with_capacity(active_base.len() + 1);
+        pref_haz.push(0.0);
+        let mut acc_h = 0.0;
+        for &(_, bh) in &active_base {
+            acc_h += bh;
+            pref_haz.push(acc_h);
+        }
+
+        let base_cum_haz: Vec<f64> = prediction_times_filtered
+            .iter()
+            .map(|&t| {
+                let idx = active_base.partition_point(|&(bt, _)| bt <= t);
+                pref_haz[idx]
+            })
+            .collect();
+
+        let eval_mc = |mc_idx: usize| {
             let mut rng = crate::internal::rng::Rng::with_seed(mc_idx as u64);
 
             let b0_sample = b0 + 0.1 * sample_normal(&mut rng);
             let b1_sample = b1 + 0.05 * sample_normal(&mut rng);
+            let eta_b0 = base_eta + alpha * b0_sample;
+            let alpha_b1 = alpha * b1_sample;
 
-            prediction_times_filtered
-                .iter()
-                .map(|&t| {
-                    let mut eta = 0.0;
-                    for (k, &xk) in x_surv.iter().enumerate() {
-                        if k < gamma_surv.len() {
-                            eta += gamma_surv[k] * xk;
-                        }
-                    }
+            let mut row = Vec::with_capacity(n_times);
+            for t_idx in 0..n_times {
+                let eta = eta_b0 + alpha_b1 * prediction_times_filtered[t_idx];
+                let cum_hazard = base_cum_haz[t_idx] * eta.exp();
+                row.push((-cum_hazard).exp());
+            }
+            row
+        };
+        let survival_samples: Vec<Vec<f64>> =
+            if n_monte_carlo > 1 && n_monte_carlo.saturating_mul(n_times) >= 4_096 {
+                (0..n_monte_carlo).into_par_iter().map(eval_mc).collect()
+            } else {
+                (0..n_monte_carlo).map(eval_mc).collect()
+            };
 
-                    let mut m_t = b0_sample + b1_sample * t;
-                    let x_avg: Vec<f64> = (0..n_long_vars)
-                        .map(|j| {
-                            (0..n_history)
-                                .map(|i| x_long_fixed[i * n_long_vars + j])
-                                .sum::<f64>()
-                                / n_history.max(1) as f64
-                        })
-                        .collect();
+        let lower_idx = ((n_monte_carlo as f64 * 0.025) as usize).min(n_monte_carlo - 1);
+        let upper_idx = ((n_monte_carlo as f64 * 0.975) as usize).min(n_monte_carlo - 1);
+        let inv_mc = 1.0 / n_monte_carlo as f64;
 
-                    for (j, &xj) in x_avg.iter().enumerate() {
-                        if j < beta_long.len() {
-                            m_t += beta_long[j] * xj;
-                        }
-                    }
+        let mut survival_mean = Vec::with_capacity(n_times);
+        let mut survival_lower = Vec::with_capacity(n_times);
+        let mut survival_upper = Vec::with_capacity(n_times);
+        let mut vals = vec![0.0; n_monte_carlo];
 
-                    eta += alpha * m_t;
+        for t in 0..n_times {
+            let mut sum = 0.0;
+            for (mc, sample) in survival_samples.iter().enumerate() {
+                let v = sample[t];
+                vals[mc] = v;
+                sum += v;
+            }
+            survival_mean.push(sum * inv_mc);
 
-                    let mut cum_hazard = 0.0;
-                    for (t_idx, &bt) in baseline_times.iter().enumerate() {
-                        if bt > landmark_time && bt <= t && t_idx < baseline_hazard.len() {
-                            cum_hazard += baseline_hazard[t_idx] * eta.exp();
-                        }
-                    }
+            let upper = *vals.select_nth_unstable_by(upper_idx, f64::total_cmp).1;
+            let lower = if lower_idx == upper_idx {
+                upper
+            } else {
+                *vals[..=upper_idx]
+                    .select_nth_unstable_by(lower_idx, f64::total_cmp)
+                    .1
+            };
+            survival_lower.push(lower);
+            survival_upper.push(upper);
+        }
 
-                    (-cum_hazard).exp()
-                })
-                .collect()
+        let cumulative_risk: Vec<f64> = survival_mean.iter().map(|&s| 1.0 - s).collect();
+
+        let s_landmark = if !survival_mean.is_empty() {
+            survival_mean[0]
+        } else {
+            1.0
+        };
+        let conditional_survival: Vec<f64> = survival_mean
+            .iter()
+            .map(|&s| if s_landmark > 0.0 { s / s_landmark } else { s })
+            .collect();
+
+        Ok(DynamicPredictionResult {
+            time_points: prediction_times_filtered,
+            survival_mean,
+            survival_lower,
+            survival_upper,
+            cumulative_risk,
+            conditional_survival,
+            auc: 0.0,
+            brier_score: 0.0,
         })
-        .collect();
-
-    let survival_mean: Vec<f64> = (0..n_times)
-        .map(|t| survival_samples.iter().map(|s| s[t]).sum::<f64>() / n_monte_carlo as f64)
-        .collect();
-
-    let survival_lower: Vec<f64> = (0..n_times)
-        .map(|t| {
-            let mut vals: Vec<f64> = survival_samples.iter().map(|s| s[t]).collect();
-            vals.sort_by(f64::total_cmp);
-            vals[(n_monte_carlo as f64 * 0.025) as usize]
-        })
-        .collect();
-
-    let survival_upper: Vec<f64> = (0..n_times)
-        .map(|t| {
-            let mut vals: Vec<f64> = survival_samples.iter().map(|s| s[t]).collect();
-            vals.sort_by(f64::total_cmp);
-            vals[(n_monte_carlo as f64 * 0.975) as usize]
-        })
-        .collect();
-
-    let cumulative_risk: Vec<f64> = survival_mean.iter().map(|&s| 1.0 - s).collect();
-
-    let s_landmark = if !survival_mean.is_empty() {
-        survival_mean[0]
-    } else {
-        1.0
-    };
-    let conditional_survival: Vec<f64> = survival_mean
-        .iter()
-        .map(|&s| if s_landmark > 0.0 { s / s_landmark } else { s })
-        .collect();
-
-    Ok(DynamicPredictionResult {
-        time_points: prediction_times_filtered,
-        survival_mean,
-        survival_lower,
-        survival_upper,
-        cumulative_risk,
-        conditional_survival,
-        auc: 0.0,
-        brier_score: 0.0,
     })
 }
 
@@ -264,35 +295,37 @@ pub fn dynamic_auc(
         ));
     }
 
-    let risk_scores: Vec<f64> = (0..n_subjects)
-        .map(|i| {
-            let mut eta = 0.0;
-            for (k, &xk) in x_surv[i * n_surv_vars..(i + 1) * n_surv_vars]
-                .iter()
-                .enumerate()
-            {
-                if k < gamma_surv.len() {
-                    eta += gamma_surv[k] * xk;
+    crate::joint::detach_gil(move || {
+        let risk_scores: Vec<f64> = (0..n_subjects)
+            .map(|i| {
+                let mut eta = 0.0;
+                for (k, &xk) in x_surv[i * n_surv_vars..(i + 1) * n_surv_vars]
+                    .iter()
+                    .enumerate()
+                {
+                    if k < gamma_surv.len() {
+                        eta += gamma_surv[k] * xk;
+                    }
                 }
-            }
 
-            let mut m_t = 0.0;
+                let mut m_t = 0.0;
 
-            for (j, &bj) in beta_long.iter().enumerate() {
-                if j < n_long_vars && i * n_long_vars + j < x_long_fixed.len() {
-                    m_t += bj * x_long_fixed[i * n_long_vars + j];
+                for (j, &bj) in beta_long.iter().enumerate() {
+                    if j < n_long_vars && i * n_long_vars + j < x_long_fixed.len() {
+                        m_t += bj * x_long_fixed[i * n_long_vars + j];
+                    }
                 }
-            }
 
-            eta += alpha * m_t;
-            eta
-        })
-        .collect();
+                eta += alpha * m_t;
+                eta
+            })
+            .collect();
 
-    let auc =
-        concordance_index_with_horizon(&risk_scores, &event_time, &event_status, Some(horizon));
+        let auc =
+            concordance_index_with_horizon(&risk_scores, &event_time, &event_status, Some(horizon));
 
-    Ok(auc)
+        Ok(auc)
+    })
 }
 
 #[pyfunction]
@@ -308,11 +341,11 @@ pub fn dynamic_brier_score(
     event_status: Vec<i32>,
     prediction_times: Vec<f64>,
 ) -> PyResult<Vec<f64>> {
-    let n_subjects = event_time.len();
-    let n_times = prediction_times.len();
+    crate::joint::detach_gil(move || {
+        let n_subjects = event_time.len();
+        let n_times = prediction_times.len();
 
-    let brier_scores: Vec<f64> = (0..n_times)
-        .map(|t_idx| {
+        let eval_brier = |t_idx: usize| {
             let t = prediction_times[t_idx];
             let mut score_sum = 0.0;
             let mut weight_sum = 0.0;
@@ -332,7 +365,8 @@ pub fn dynamic_brier_score(
                     continue;
                 };
 
-                score_sum += (pred - outcome).powi(2);
+                let diff = pred - outcome;
+                score_sum += diff * diff;
                 weight_sum += 1.0;
             }
 
@@ -341,8 +375,14 @@ pub fn dynamic_brier_score(
             } else {
                 0.0
             }
-        })
-        .collect();
+        };
+        let brier_scores: Vec<f64> = if n_times > 1 && n_times.saturating_mul(n_subjects) >= 16_384
+        {
+            (0..n_times).into_par_iter().map(eval_brier).collect()
+        } else {
+            (0..n_times).map(eval_brier).collect()
+        };
 
-    Ok(brier_scores)
+        Ok(brier_scores)
+    })
 }

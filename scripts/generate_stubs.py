@@ -76,7 +76,17 @@ RETURN_OVERRIDES: dict[str, str] = {
 }
 
 PARAM_OVERRIDES: dict[str, dict[str, str]] = {
+    "AndersenGillInput.__init__": {"score": "ArrayLike", "strata": "ArrayLike | None"},
+    "CountingProcessData.__init__": {
+        "start": "ArrayLike",
+        "stop": "ArrayLike",
+        "event": "ArrayLike",
+    },
     "CovariateMatrix.__init__": {"values": "ArrayLike"},
+    "CoxMartInput.__init__": {"score": "ArrayLike", "strata": "ArrayLike | None"},
+    "CoxRegressionInput.__init__": {"offset": "ArrayLike | None"},
+    "SurvivalData.__init__": {"time": "ArrayLike", "status": "ArrayLike"},
+    "Weights.__init__": {"values": "ArrayLike"},
     "aggregate_survfit": {
         "surv": "ArrayLike | None",
         "pstate": "ArrayLike | None",
@@ -85,11 +95,16 @@ PARAM_OVERRIDES: dict[str, dict[str, str]] = {
             "str | Callable[[NDArray[np.float64]], float | np.number[Any] | NDArray[Any]] | None"
         ),
     },
+    "bs_basis": {"x": "ArrayLike", "knots": "ArrayLike | None"},
     "cox_zph": {"fit": "CoxPHFit | CoxpenalFit", "transform": "str | Sequence[float] | None"},
+    "coxcount1": {"strata": "ArrayLike | None"},
+    "coxcount2": {"strata": "ArrayLike | None"},
     "neardate": {
         "id1": "ArrayLike | Sequence[int | float | str]",
         "id2": "ArrayLike | Sequence[int | float | str]",
     },
+    "ns_basis": {"x": "ArrayLike", "knots": "ArrayLike | None"},
+    "pspline_basis": {"x": "ArrayLike"},
     "strata": {"codes": "Sequence[Sequence[int | None] | ArrayLike]"},
     **{
         name: {"normal_draws": "ArrayLike | Callable[[int, int], ArrayLike] | None"}

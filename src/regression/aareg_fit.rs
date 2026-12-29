@@ -1,9 +1,13 @@
+use crate::core::risk_sweep::sort_rows_by_u64_key;
+use crate::core::time_order::total_order_key;
 use crate::error::{SurvivalError, SurvivalResult};
 #[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatMatrix, FloatVec, IntVec};
 use crate::internal::qr::LinpackLeastSquares;
 use ndarray::{Array2, ArrayView2};
 use pyo3::prelude::*;
+use rayon::prelude::*;
+use std::ops::Range;
 
 const CONSTANT_TOLERANCE: f64 = 1e-10;
 
@@ -110,7 +114,6 @@ struct RiskMoment {
     events: Vec<usize>,
     risk: f64,
     mean: Vec<f64>,
-    covariance: Vec<f64>,
     inverse: Vec<f64>,
     time_weight: Vec<f64>,
 }
@@ -148,7 +151,18 @@ fn validate_inputs(
             )));
         }
     }
-    if let Some(((row_idx, column_idx), _)) = covariates
+    if let Some(slice) = covariates.as_slice() {
+        if let Some(pos) = slice.iter().position(|value| !value.is_finite()) {
+            let (row_idx, column_idx) = if covariates.is_standard_layout() {
+                (pos / nvar, pos % nvar)
+            } else {
+                (pos % n, pos / n)
+            };
+            return Err(SurvivalError::invalid_input(format!(
+                "covariates contains non-finite value at row {row_idx}, column {column_idx}"
+            )));
+        }
+    } else if let Some(((row_idx, column_idx), _)) = covariates
         .indexed_iter()
         .find(|(_, value)| !value.is_finite())
     {
@@ -239,242 +253,460 @@ fn validate_fit_options(qrtol: f64, taper: &[f64]) -> SurvivalResult<()> {
     Ok(())
 }
 
-fn event_groups(stop: &[f64], status: &[i32]) -> Vec<(f64, Vec<usize>)> {
-    let mut events: Vec<usize> = (0..stop.len()).filter(|&idx| status[idx] == 1).collect();
-    events.sort_by(|&left, &right| stop[left].total_cmp(&stop[right]).then(left.cmp(&right)));
-    let mut groups: Vec<(f64, Vec<usize>)> = Vec::new();
-    for idx in events {
-        if let Some((time, members)) = groups.last_mut()
-            && *time == stop[idx]
-        {
-            members.push(idx);
-        } else {
-            groups.push((stop[idx], vec![idx]));
-        }
-    }
-    groups
-}
-
-fn update_risk_sums(
-    idx: usize,
-    sign: f64,
-    covariates: ArrayView2<'_, f64>,
-    center: &[f64],
-    weights: Option<&[f64]>,
-    s0: &mut f64,
-    s1: &mut [f64],
-    s2: &mut [f64],
-) {
-    let weight = sign * weights.map_or(1.0, |values| values[idx]);
-    *s0 += weight;
-    let row = covariates.row(idx);
-    let nvar = row.len();
-    for column in 0..nvar {
-        let x = row[column] - center[column];
-        s1[column] += weight * x;
-        for inner in 0..nvar {
-            s2[column * nvar + inner] += weight * x * (row[inner] - center[inner]);
-        }
+fn sort_time_order(times: &[f64]) -> Vec<usize> {
+    let n = times.len();
+    if u32::try_from(n).is_ok() {
+        let mut keyed: Vec<(u64, u32)> = times
+            .iter()
+            .enumerate()
+            .map(|(row, &t)| (total_order_key(t), row as u32))
+            .collect();
+        sort_rows_by_u64_key(&mut keyed);
+        keyed.into_iter().map(|(_, row)| row as usize).collect()
+    } else {
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&left, &right| times[left].total_cmp(&times[right]));
+        order
     }
 }
 
-fn risk_moments(
+/// Flat contiguous storage for all risk-set moments, eliminating tens of
+/// thousands of tiny per-moment heap allocations during `aareg_fit`.
+struct FlatMoments {
+    nvar: usize,
+    times: Vec<f64>,
+    risks: Vec<f64>,
+    event_indices: Vec<usize>,
+    event_ranges: Vec<Range<usize>>,
+    means: Vec<f64>,
+    covs: Vec<f64>,
+    invs: Vec<f64>,
+    twts: Vec<f64>,
+}
+
+impl FlatMoments {
+    fn len(&self) -> usize {
+        self.times.len()
+    }
+
+    fn truncate(&mut self, retained: usize) {
+        let nvar = self.nvar;
+        let n2 = nvar * nvar;
+        let width = nvar + 1;
+        self.times.truncate(retained);
+        self.risks.truncate(retained);
+        self.event_ranges.truncate(retained);
+        self.means.truncate(retained * nvar);
+        self.covs.truncate(retained * n2);
+        self.invs.truncate(retained * n2);
+        self.twts.truncate(retained * width);
+    }
+
+    fn to_risk_moments(&self) -> Vec<RiskMoment> {
+        let nvar = self.nvar;
+        let n2 = nvar * nvar;
+        let width = nvar + 1;
+        (0..self.len())
+            .map(|m| RiskMoment {
+                time: self.times[m],
+                events: self.event_indices[self.event_ranges[m].clone()].to_vec(),
+                risk: self.risks[m],
+                mean: self.means[m * nvar..(m + 1) * nvar].to_vec(),
+                inverse: self.invs[m * n2..(m + 1) * n2].to_vec(),
+                time_weight: self.twts[m * width..(m + 1) * width].to_vec(),
+            })
+            .collect()
+    }
+}
+
+fn build_flat_moments(
     stop: &[f64],
     status: &[i32],
     covariates: ArrayView2<'_, f64>,
     start: Option<&[f64]>,
     weights: Option<&[f64]>,
     nvar: usize,
-) -> Vec<RiskMoment> {
-    let groups = event_groups(stop, status);
+    stop_order: &[usize],
+    start_order: Option<&[usize]>,
+) -> FlatMoments {
     let n = stop.len();
-    let mut stop_order: Vec<usize> = (0..n).collect();
-    stop_order.sort_by(|&left, &right| stop[left].total_cmp(&stop[right]).then(left.cmp(&right)));
-    let mut start_order: Vec<usize> = (0..n).collect();
-    if let Some(values) = start {
-        start_order.sort_by(|&left, &right| {
-            values[left]
-                .total_cmp(&values[right])
-                .then(left.cmp(&right))
-        });
+    let mut event_indices = Vec::new();
+    let mut event_ranges: Vec<Range<usize>> = Vec::new();
+    let mut group_times: Vec<f64> = Vec::new();
+    for &idx in stop_order {
+        if status[idx] != 1 {
+            continue;
+        }
+        let t = stop[idx];
+        if group_times.last().is_some_and(|&prev| prev == t) {
+            event_indices.push(idx);
+            event_ranges.last_mut().unwrap().end = event_indices.len();
+        } else {
+            let start_e = event_indices.len();
+            event_indices.push(idx);
+            group_times.push(t);
+            event_ranges.push(start_e..event_indices.len());
+        }
     }
 
-    let center: Vec<f64> = (0..nvar)
-        .map(|column| {
-            if n == 0 {
-                0.0
-            } else {
-                covariates.column(column).sum() / n as f64
+    let m = group_times.len();
+    let n2 = nvar * nvar;
+    let x_std = covariates.as_standard_layout();
+    let x_slice = x_std.as_slice().expect("standard layout");
+
+    let mut center = vec![0.0; nvar];
+    if n > 0 && nvar > 0 {
+        for row in x_slice.chunks_exact(nvar) {
+            for c in 0..nvar {
+                center[c] += row[c];
             }
-        })
-        .collect();
+        }
+        let inv_n = 1.0 / n as f64;
+        for c in &mut center {
+            *c *= inv_n;
+        }
+    }
+
     let mut s0 = 0.0;
     let mut s1 = vec![0.0; nvar];
-    let mut s2 = vec![0.0; nvar * nvar];
+    let mut s2 = vec![0.0; n2];
+    let mut dx_buf = vec![0.0; nvar];
     let mut start_pos = 0;
     if start.is_none() {
         for idx in 0..n {
-            update_risk_sums(
-                idx, 1.0, covariates, &center, weights, &mut s0, &mut s1, &mut s2,
-            );
-        }
-        start_pos = n;
-    }
-    let mut stop_pos = 0;
-    let mut moments = Vec::with_capacity(groups.len());
-
-    for (time, events) in groups {
-        if let Some(values) = start {
-            while start_pos < n && values[start_order[start_pos]] < time {
-                update_risk_sums(
-                    start_order[start_pos],
-                    1.0,
-                    covariates,
-                    &center,
-                    weights,
-                    &mut s0,
-                    &mut s1,
-                    &mut s2,
-                );
-                start_pos += 1;
-            }
-        }
-        while stop_pos < n && stop[stop_order[stop_pos]] < time {
-            update_risk_sums(
-                stop_order[stop_pos],
-                -1.0,
-                covariates,
+            let x_row = &x_slice[idx * nvar..(idx + 1) * nvar];
+            update_risk_sums_flat(
+                idx,
+                1.0,
+                x_row,
                 &center,
                 weights,
                 &mut s0,
                 &mut s1,
                 &mut s2,
+                &mut dx_buf,
+            );
+        }
+        start_pos = n;
+    }
+    let mut stop_pos = 0;
+    let mut risks = Vec::with_capacity(m);
+    let mut means = vec![0.0; m * nvar];
+    let mut covs = vec![0.0; m * n2];
+    let mut centered = vec![0.0; nvar];
+
+    for (t_idx, &time) in group_times.iter().enumerate() {
+        if let (Some(values), Some(s_order)) = (start, start_order) {
+            while start_pos < n && values[s_order[start_pos]] < time {
+                let idx = s_order[start_pos];
+                let x_row = &x_slice[idx * nvar..(idx + 1) * nvar];
+                update_risk_sums_flat(
+                    idx,
+                    1.0,
+                    x_row,
+                    &center,
+                    weights,
+                    &mut s0,
+                    &mut s1,
+                    &mut s2,
+                    &mut dx_buf,
+                );
+                start_pos += 1;
+            }
+        }
+        while stop_pos < n && stop[stop_order[stop_pos]] < time {
+            let idx = stop_order[stop_pos];
+            let x_row = &x_slice[idx * nvar..(idx + 1) * nvar];
+            update_risk_sums_flat(
+                idx,
+                -1.0,
+                x_row,
+                &center,
+                weights,
+                &mut s0,
+                &mut s1,
+                &mut s2,
+                &mut dx_buf,
             );
             stop_pos += 1;
         }
-
-        let mut mean = vec![0.0; nvar];
-        let mut covariance = vec![0.0; nvar * nvar];
-        if s0 > 0.0 {
-            let centered: Vec<f64> = s1.iter().map(|value| value / s0).collect();
+        risks.push(s0);
+        if s0 > 0.0 && nvar > 0 {
+            let inv_s0 = 1.0 / s0;
+            for c in 0..nvar {
+                centered[c] = s1[c] * inv_s0;
+            }
+            let cov = &mut covs[t_idx * n2..(t_idx + 1) * n2];
             for row in 0..nvar {
-                for column in 0..nvar {
-                    covariance[row * nvar + column] =
-                        s2[row * nvar + column] / s0 - centered[row] * centered[column];
+                let cr = centered[row];
+                let base = row * nvar;
+                for col in row..nvar {
+                    let val = s2[base + col] * inv_s0 - cr * centered[col];
+                    cov[base + col] = val;
+                    cov[col * nvar + row] = val;
                 }
             }
+            let mean = &mut means[t_idx * nvar..(t_idx + 1) * nvar];
             for column in 0..nvar {
-                let square = s2[column * nvar + column] / s0;
-                if covariance[column * nvar + column] <= CONSTANT_TOLERANCE * square {
+                let square = s2[column * nvar + column] * inv_s0;
+                if cov[column * nvar + column] <= CONSTANT_TOLERANCE * square {
                     for other in 0..nvar {
-                        covariance[column * nvar + other] = 0.0;
-                        covariance[other * nvar + column] = 0.0;
+                        cov[column * nvar + other] = 0.0;
+                        cov[other * nvar + column] = 0.0;
                     }
                 }
                 mean[column] = centered[column] + center[column];
             }
         }
-        moments.push(RiskMoment {
-            time,
-            events,
-            risk: s0,
-            mean,
-            covariance,
-            inverse: Vec::new(),
-            time_weight: Vec::new(),
-        });
     }
-    moments
+
+    FlatMoments {
+        nvar,
+        times: group_times,
+        risks,
+        event_indices,
+        event_ranges,
+        means,
+        covs,
+        invs: Vec::new(),
+        twts: Vec::new(),
+    }
 }
 
-fn taper_covariances(moments: &mut [RiskMoment], taper: &[f64], nvar: usize) {
-    if taper.len() == 1 || moments.is_empty() || nvar == 0 {
+fn taper_flat_covariances(moments: &mut FlatMoments, taper: &[f64]) {
+    let m = moments.len();
+    let nvar = moments.nvar;
+    if taper.len() == 1 || m == 0 || nvar == 0 {
         return;
     }
-    let original: Vec<Vec<f64>> = moments
-        .iter()
-        .map(|moment| moment.covariance.clone())
-        .collect();
-    for (time_idx, moment) in moments.iter_mut().enumerate() {
+    let n2 = nvar * nvar;
+    let original = moments.covs.clone();
+    for time_idx in 0..m {
         let window = taper.len().min(time_idx + 1);
         let first_time = time_idx + 1 - window;
         let first_weight = taper.len() - window;
         let denominator: f64 = taper[first_weight..].iter().sum();
-        moment.covariance.fill(0.0);
+        let dst = &mut moments.covs[time_idx * n2..(time_idx + 1) * n2];
+        dst.fill(0.0);
         for offset in 0..window {
             let weight = taper[first_weight + offset] / denominator;
-            for (value, original_value) in moment
-                .covariance
-                .iter_mut()
-                .zip(&original[first_time + offset])
-            {
-                *value += original_value * weight;
+            let src = &original[(first_time + offset) * n2..(first_time + offset + 1) * n2];
+            for (value, &orig) in dst.iter_mut().zip(src) {
+                *value += orig * weight;
             }
         }
     }
 }
 
-fn pseudo_inverse(values: &[f64], n: usize, tolerance: f64) -> Option<(Vec<f64>, usize)> {
+#[inline(always)]
+fn update_risk_sums_flat(
+    idx: usize,
+    sign: f64,
+    x_row: &[f64],
+    center: &[f64],
+    weights: Option<&[f64]>,
+    s0: &mut f64,
+    s1: &mut [f64],
+    s2: &mut [f64],
+    dx_buf: &mut [f64],
+) {
+    let weight = sign * weights.map_or(1.0, |values| values[idx]);
+    *s0 += weight;
+    let nvar = x_row.len();
+    for c in 0..nvar {
+        let x = x_row[c] - center[c];
+        dx_buf[c] = x;
+        s1[c] += weight * x;
+    }
+    for row in 0..nvar {
+        let wx = weight * dx_buf[row];
+        let base = row * nvar;
+        for col in row..nvar {
+            s2[base + col] += wx * dx_buf[col];
+        }
+    }
+}
+
+/// Generic stack-allocated Cholesky inverse for symmetric positive definite
+/// `n x n` matrices with compile-time buffer cap `CAP` (so `n <= 4` uses only
+/// 128 bytes instead of zeroing 4 KiB).
+#[inline]
+fn try_spd_inverse_cap<const CAP: usize, const CAP2: usize>(
+    values: &[f64],
+    inv_out: &mut [f64],
+    n: usize,
+    tolerance: f64,
+) -> bool {
+    let mut l = [0.0f64; CAP2];
+    let mut diag_orig = [0.0f64; CAP];
+    for i in 0..n {
+        let d = values[i * n + i];
+        if !d.is_finite() || d <= 0.0 {
+            return false;
+        }
+        diag_orig[i] = d;
+    }
+    for i in 0..n {
+        for j in 0..i {
+            let mut sum = values[i * n + j];
+            for k in 0..j {
+                sum -= l[i * n + k] * l[j * n + k];
+            }
+            l[i * n + j] = sum / l[j * n + j];
+        }
+        let mut diag = diag_orig[i];
+        for k in 0..i {
+            let v = l[i * n + k];
+            diag -= v * v;
+        }
+        if !diag.is_finite() || diag <= 1e-12 * diag_orig[i] {
+            return false;
+        }
+        l[i * n + i] = diag.sqrt();
+    }
+    let mut linv = [0.0f64; CAP2];
+    for i in 0..n {
+        let inv_diag = 1.0 / l[i * n + i];
+        if !inv_diag.is_finite() {
+            return false;
+        }
+        linv[i * n + i] = inv_diag;
+        for j in 0..i {
+            let mut sum = 0.0;
+            for k in j..i {
+                sum -= l[i * n + k] * linv[k * n + j];
+            }
+            linv[i * n + j] = sum * inv_diag;
+        }
+    }
+    for i in 0..n {
+        for j in i..n {
+            let mut sum = 0.0;
+            for k in j..n {
+                sum += linv[k * n + i] * linv[k * n + j];
+            }
+            if !sum.is_finite() {
+                return false;
+            }
+            inv_out[i * n + j] = sum;
+            inv_out[j * n + i] = sum;
+        }
+    }
+    // Exact sufficient condition guaranteeing `LinpackLeastSquares::with_tolerance`
+    // cannot drop any column in any pivot order:
+    //   dist(cov[:, j], span_{k != j} cov[:, k]) == 1 / ||inv[j, :]||_2,
+    // so requiring `||cov[:, j]||_2 * ||inv[j, :]||_2 * (10 * tol) < 1` ensures
+    // `qraux[j] > 10 * tol * original[j]` regardless of column scale or order.
+    let tol_sq = (10.0 * tolerance) * (10.0 * tolerance);
+    for j in 0..n {
+        let mut col_norm_sq = 0.0;
+        let mut row_norm_sq = 0.0;
+        let base = j * n;
+        for i in 0..n {
+            let v = values[i * n + j];
+            let r = inv_out[base + i];
+            col_norm_sq += v * v;
+            row_norm_sq += r * r;
+        }
+        let lhs = col_norm_sq * row_norm_sq * tol_sq;
+        if !(col_norm_sq > 0.0 && row_norm_sq > 0.0 && lhs.is_finite() && lhs < 1.0) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Fast zero-allocation stack Cholesky inverse for well-conditioned symmetric
+/// positive definite `n x n` covariance matrices (`1 <= n <= 16`), writing
+/// directly into `inv_out` (`len == n * n`). Returns `false` if borderline or
+/// singular so callers fall back to exact Linpack QR.
+fn try_spd_inverse_into(values: &[f64], inv_out: &mut [f64], n: usize, tolerance: f64) -> bool {
+    if !tolerance.is_finite() || tolerance >= 0.1 {
+        return false;
+    }
+    match n {
+        0 => false,
+        1 => {
+            let d = values[0];
+            if d.is_finite() && d > 0.0 {
+                let inv = 1.0 / d;
+                if inv.is_finite() {
+                    inv_out[0] = inv;
+                    return true;
+                }
+            }
+            false
+        }
+        2..=4 => try_spd_inverse_cap::<4, 16>(values, inv_out, n, tolerance),
+        5..=8 => try_spd_inverse_cap::<8, 64>(values, inv_out, n, tolerance),
+        9..=16 => try_spd_inverse_cap::<16, 256>(values, inv_out, n, tolerance),
+        _ => false,
+    }
+}
+
+fn pseudo_inverse_into(
+    values: &[f64],
+    inv_out: &mut [f64],
+    n: usize,
+    tolerance: f64,
+) -> Option<usize> {
     if n == 0 {
-        return Some((Vec::new(), 0));
+        return Some(0);
     }
     if values.iter().any(|value| !value.is_finite()) {
         return None;
+    }
+    if try_spd_inverse_into(values, inv_out, n, tolerance) {
+        return Some(n);
     }
     let columns: Vec<Vec<f64>> = (0..n)
         .map(|column| (0..n).map(|row| values[row * n + column]).collect())
         .collect();
     let qr = LinpackLeastSquares::with_tolerance(columns, n, tolerance);
-    let mut inverse = vec![0.0; n * n];
+    inv_out.fill(0.0);
     let mut unit = vec![0.0; n];
     for column in 0..n {
         unit.fill(0.0);
         unit[column] = 1.0;
         for (row, value) in qr.coefficients(&unit).into_iter().enumerate() {
             if !value.is_nan() {
-                inverse[row * n + column] = value;
+                inv_out[row * n + column] = value;
             }
         }
     }
-    Some((inverse, qr.rank()))
+    Some(qr.rank())
 }
 
-fn matrix_vector_product(matrix: &[f64], vector: &[f64], n: usize) -> Vec<f64> {
-    (0..n)
-        .map(|row| {
-            (0..n)
-                .map(|column| matrix[row * n + column] * vector[column])
-                .sum()
-        })
-        .collect()
+#[cfg(test)]
+fn pseudo_inverse(values: &[f64], n: usize, tolerance: f64) -> Option<(Vec<f64>, usize)> {
+    if n == 0 {
+        return Some((Vec::new(), 0));
+    }
+    let mut inverse = vec![0.0; n * n];
+    let rank = pseudo_inverse_into(values, &mut inverse, n, tolerance)?;
+    Some((inverse, rank))
 }
 
-fn dot(left: &[f64], right: &[f64]) -> f64 {
-    left.iter().zip(right).map(|(x, y)| x * y).sum()
-}
-
-fn prepare_retained_moments(
-    moments: &mut [RiskMoment],
-    nvar: usize,
+fn prepare_retained_flat_moments(
+    moments: &mut FlatMoments,
     nmin: Option<usize>,
     qrtol: f64,
 ) -> SurvivalResult<usize> {
+    let nvar = moments.nvar;
+    let n2 = nvar * nvar;
+    let width = nvar + 1;
     let threshold = nmin.unwrap_or(3 * nvar) as f64;
-    let mut retained = moments
-        .iter()
-        .filter(|moment| {
-            moment.risk >= threshold
-                && (nvar != 1 || moment.covariance.first().is_some_and(|value| *value > 0.0))
-        })
+    let mut retained = (0..moments.len())
+        .filter(|&m| moments.risks[m] >= threshold && (nvar != 1 || moments.covs[m] > 0.0))
         .count();
-    let mut last_inverse = None;
+    let mut last_inverse: Option<Vec<f64>> = None;
     if nvar > 1 {
+        let mut tmp_inv = vec![0.0; n2];
         while retained > 0 {
-            if let Some((inv, rank)) =
-                pseudo_inverse(&moments[retained - 1].covariance, nvar, qrtol)
-                && rank == nvar
+            let cov = &moments.covs[(retained - 1) * n2..retained * n2];
+            if pseudo_inverse_into(cov, &mut tmp_inv, nvar, qrtol).is_some_and(|rank| rank == nvar)
             {
-                last_inverse = Some(inv);
+                last_inverse = Some(tmp_inv);
                 break;
             }
             retained -= 1;
@@ -485,82 +717,98 @@ fn prepare_retained_moments(
             "the nmin threshold is too high; no Aalen model can be fit",
         ));
     }
-    let finish_moment = |time_idx: usize,
-                         moment: &mut RiskMoment,
-                         precomputed: Option<Vec<f64>>|
-     -> SurvivalResult<()> {
-        moment.inverse = match precomputed {
-            Some(inv) => inv,
-            None => {
-                pseudo_inverse(&moment.covariance, nvar, qrtol)
-                    .ok_or_else(|| {
-                        SurvivalError::invalid_input(format!(
-                            "risk covariance is not finite at event time {} (index {time_idx})",
-                            moment.time
-                        ))
-                    })?
-                    .0
-            }
-        };
-        moment.time_weight = if nvar == 0 {
-            vec![moment.risk]
+    moments.times.truncate(retained);
+    moments.risks.truncate(retained);
+    moments.event_ranges.truncate(retained);
+    moments.means.truncate(retained * nvar);
+    moments.covs.truncate(retained * n2);
+    moments.invs = vec![0.0; retained * n2];
+    moments.twts = vec![0.0; retained * width];
+
+    if nvar == 0 {
+        for m in 0..retained {
+            moments.twts[m] = moments.risks[m];
+        }
+        return Ok(retained);
+    }
+
+    let times = &moments.times;
+    let risks = &moments.risks;
+    let means = &moments.means;
+    let covs = &moments.covs;
+    let last_inverse_ref = last_inverse.as_deref();
+    let compute_one = |m: usize, inv: &mut [f64], twt: &mut [f64]| -> SurvivalResult<()> {
+        if m + 1 == retained
+            && let Some(pre) = last_inverse_ref
+        {
+            inv.copy_from_slice(pre);
         } else {
-            let inverse_mean = matrix_vector_product(&moment.inverse, &moment.mean, nvar);
-            let mut weights = Vec::with_capacity(nvar + 1);
-            weights.push(moment.risk / (1.0 + dot(&moment.mean, &inverse_mean)));
-            for column in 0..nvar {
-                let diagonal = moment.inverse[column * nvar + column];
-                weights.push(if diagonal == 0.0 {
-                    0.0
-                } else {
-                    moment.risk / diagonal
-                });
+            let cov = &covs[m * n2..(m + 1) * n2];
+            pseudo_inverse_into(cov, inv, nvar, qrtol).ok_or_else(|| {
+                SurvivalError::invalid_input(format!(
+                    "risk covariance is not finite at event time {} (index {m})",
+                    times[m]
+                ))
+            })?;
+        }
+        let mean = &means[m * nvar..(m + 1) * nvar];
+        let risk = risks[m];
+        let mut mean_inv_mean = 0.0;
+        for row in 0..nvar {
+            let mut acc = 0.0;
+            let base = row * nvar;
+            for col in 0..nvar {
+                acc += inv[base + col] * mean[col];
             }
-            weights
-        };
+            mean_inv_mean += mean[row] * acc;
+        }
+        twt[0] = risk / (1.0 + mean_inv_mean);
+        for col in 0..nvar {
+            let diagonal = inv[col * nvar + col];
+            twt[col + 1] = if diagonal == 0.0 {
+                0.0
+            } else {
+                risk / diagonal
+            };
+        }
         Ok(())
     };
-    if retained >= 64 && nvar >= 2 {
-        use rayon::prelude::*;
-        let (head, tail) = moments[..retained].split_at_mut(retained - 1);
-        head.par_iter_mut()
+
+    if retained >= 512 {
+        let threads = rayon::current_num_threads().clamp(2, 16);
+        let chunk_moments = retained.div_ceil(threads).max(128);
+        moments
+            .invs
+            .par_chunks_mut(chunk_moments * n2)
+            .zip(moments.twts.par_chunks_mut(chunk_moments * width))
             .enumerate()
-            .try_for_each(|(time_idx, moment)| finish_moment(time_idx, moment, None))?;
-        finish_moment(retained - 1, &mut tail[0], last_inverse)?;
+            .try_for_each(|(chunk_idx, (inv_chunk, twt_chunk))| {
+                let base_m = chunk_idx * chunk_moments;
+                for (local, (inv, twt)) in inv_chunk
+                    .chunks_exact_mut(n2)
+                    .zip(twt_chunk.chunks_exact_mut(width))
+                    .enumerate()
+                {
+                    compute_one(base_m + local, inv, twt)?;
+                }
+                SurvivalResult::Ok(())
+            })?;
     } else {
-        for (time_idx, moment) in moments.iter_mut().take(retained).enumerate() {
-            let precomputed = if time_idx + 1 == retained {
-                last_inverse.take()
-            } else {
-                None
-            };
-            finish_moment(time_idx, moment, precomputed)?;
+        for (m, (inv, twt)) in moments
+            .invs
+            .chunks_exact_mut(n2)
+            .zip(moments.twts.chunks_exact_mut(width))
+            .enumerate()
+        {
+            compute_one(m, inv, twt)?;
         }
     }
     Ok(retained)
 }
 
-fn coefficient_row(
-    moment: &RiskMoment,
-    event_idx: usize,
-    covariates: ArrayView2<'_, f64>,
-    weights: Option<&[f64]>,
-) -> Vec<f64> {
-    let nvar = moment.mean.len();
-    let event_weight = weights.map_or(1.0, |values| values[event_idx]);
-    if nvar == 0 {
-        return vec![event_weight / moment.risk];
-    }
-    let rhs: Vec<f64> = (0..nvar)
-        .map(|column| {
-            event_weight * (covariates[[event_idx, column]] - moment.mean[column]) / moment.risk
-        })
-        .collect();
-    let slopes = matrix_vector_product(&moment.inverse, &rhs, nvar);
-    let mut row = Vec::with_capacity(nvar + 1);
-    row.push(event_weight / moment.risk - dot(&moment.mean, &slopes));
-    row.extend(slopes);
-    row
+#[inline(always)]
+fn dot(left: &[f64], right: &[f64]) -> f64 {
+    left.iter().zip(right).map(|(x, y)| x * y).sum()
 }
 
 fn add_outer_product(matrix: &mut [f64], values: &[f64]) {
@@ -577,60 +825,6 @@ fn nested_square(values: Vec<f64>, width: usize) -> Vec<Vec<f64>> {
         return Vec::new();
     }
     values.chunks(width).map(<[f64]>::to_vec).collect()
-}
-
-fn model_test(
-    moments: &[RiskMoment],
-    coefficients: &[Vec<Vec<f64>>],
-    covariates: ArrayView2<'_, f64>,
-    weights: Option<&[f64]>,
-    test: AaregTest,
-) -> (Vec<f64>, Vec<Vec<f64>>) {
-    let nvar = covariates.ncols();
-    if test == AaregTest::Variance && nvar > 1 {
-        let mut statistic = vec![0.0; nvar];
-        let mut variance = vec![0.0; nvar * nvar];
-        for (moment, group_coefficients) in moments.iter().zip(coefficients) {
-            for (&event_idx, _) in moment.events.iter().zip(group_coefficients) {
-                let event_weight = weights.map_or(1.0, |values| values[event_idx]);
-                let contribution: Vec<f64> = (0..nvar)
-                    .map(|column| {
-                        event_weight * (covariates[[event_idx, column]] - moment.mean[column])
-                    })
-                    .collect();
-                for column in 0..nvar {
-                    statistic[column] += contribution[column];
-                }
-                add_outer_product(&mut variance, &contribution);
-            }
-        }
-        return (statistic, nested_square(variance, nvar));
-    }
-
-    let width = nvar + 1;
-    let mut statistic = vec![0.0; width];
-    let mut variance = vec![0.0; width * width];
-    for (moment, group_coefficients) in moments.iter().zip(coefficients) {
-        for coefficient in group_coefficients {
-            let contribution: Vec<f64> = coefficient
-                .iter()
-                .enumerate()
-                .map(|(column, value)| {
-                    value
-                        * if test == AaregTest::Nrisk {
-                            moment.risk
-                        } else {
-                            moment.time_weight[column]
-                        }
-                })
-                .collect();
-            for column in 0..width {
-                statistic[column] += contribution[column];
-            }
-            add_outer_product(&mut variance, &contribution);
-        }
-    }
-    (statistic, nested_square(variance, width))
 }
 
 fn row_at_risk(start: Option<&[f64]>, stop: &[f64], idx: usize, time: f64) -> bool {
@@ -799,328 +993,672 @@ fn influence_values_rowwise(
     )
 }
 
-#[derive(Debug)]
-struct ClusterRiskSums {
-    nvar: usize,
-    weight: Vec<f64>,
-    covariate: Vec<f64>,
-    outer: Vec<f64>,
+type FlatCoefficientsResult = (
+    Vec<f64>,
+    Vec<f64>,
+    Vec<Vec<f64>>,
+    Vec<Vec<f64>>,
+    Vec<f64>,
+    Vec<Vec<f64>>,
+);
+
+type FlatRangeChunk = (
+    Vec<f64>,
+    Vec<f64>,
+    Vec<Vec<f64>>,
+    Vec<Vec<f64>>,
+    Vec<f64>,
+    Vec<f64>,
+);
+
+/// Computes coefficients, `times`, `n_risk`, `time_weights`, `test_statistic`,
+/// and `test_variance` directly from `FlatMoments` with minimal allocations.
+fn flat_coefficients_and_test(
+    moments: &FlatMoments,
+    covariates: ArrayView2<'_, f64>,
+    weights: Option<&[f64]>,
+    test: AaregTest,
+) -> FlatCoefficientsResult {
+    let nvar = moments.nvar;
+    let n2 = nvar * nvar;
+    let width = nvar + 1;
+    let total_events: usize = moments.event_ranges.iter().map(|r| r.end - r.start).sum();
+    let x_std = covariates.as_standard_layout();
+    let x_slice = x_std.as_slice().expect("standard layout");
+
+    let test_width = if test == AaregTest::Variance && nvar > 1 {
+        nvar
+    } else {
+        width
+    };
+
+    let run_range = |m_range: Range<usize>| -> FlatRangeChunk {
+        let cap: usize = moments.event_ranges[m_range.clone()]
+            .iter()
+            .map(|r| r.end - r.start)
+            .sum();
+        let mut out_times = Vec::with_capacity(cap);
+        let mut out_nrisk = Vec::with_capacity(cap);
+        let mut out_coeffs = Vec::with_capacity(cap);
+        let mut out_twts = Vec::with_capacity(cap);
+        let mut statistic = vec![0.0; test_width];
+        let mut variance = vec![0.0; test_width * test_width];
+        let mut rhs_stack = [0.0f64; 16];
+        let mut rhs_heap = Vec::new();
+        let mut contrib_stack = [0.0f64; 17];
+        let mut contrib_heap = Vec::new();
+
+        for m in m_range {
+            let time = moments.times[m];
+            let risk = moments.risks[m];
+            let inv_risk_base = 1.0 / risk;
+            let mean = &moments.means[m * nvar..(m + 1) * nvar];
+            let inv = &moments.invs[m * n2..(m + 1) * n2];
+            let twt = &moments.twts[m * width..(m + 1) * width];
+            let range = moments.event_ranges[m].clone();
+
+            for &event_idx in &moments.event_indices[range] {
+                let ew = weights.map_or(1.0, |ws| ws[event_idx]);
+                let inv_risk = ew * inv_risk_base;
+                let row = if nvar == 0 {
+                    vec![inv_risk]
+                } else {
+                    let x_row = &x_slice[event_idx * nvar..(event_idx + 1) * nvar];
+                    let rhs: &mut [f64] = if nvar <= rhs_stack.len() {
+                        &mut rhs_stack[..nvar]
+                    } else {
+                        rhs_heap.resize(nvar, 0.0);
+                        &mut rhs_heap[..nvar]
+                    };
+                    for c in 0..nvar {
+                        rhs[c] = inv_risk * (x_row[c] - mean[c]);
+                    }
+                    let mut r_vec = Vec::with_capacity(width);
+                    r_vec.push(0.0);
+                    let mut mean_dot = 0.0;
+                    for (r, &mean_r) in mean.iter().enumerate().take(nvar) {
+                        let base = r * nvar;
+                        let mut slope = 0.0;
+                        for c in 0..nvar {
+                            slope += inv[base + c] * rhs[c];
+                        }
+                        mean_dot += mean_r * slope;
+                        r_vec.push(slope);
+                    }
+                    r_vec[0] = inv_risk - mean_dot;
+                    r_vec
+                };
+
+                let contrib: &mut [f64] = if test_width <= contrib_stack.len() {
+                    &mut contrib_stack[..test_width]
+                } else {
+                    contrib_heap.resize(test_width, 0.0);
+                    &mut contrib_heap[..test_width]
+                };
+                if test == AaregTest::Variance && nvar > 1 {
+                    let x_row = &x_slice[event_idx * nvar..(event_idx + 1) * nvar];
+                    for c in 0..nvar {
+                        contrib[c] = ew * (x_row[c] - mean[c]);
+                    }
+                } else if test == AaregTest::Nrisk {
+                    for c in 0..width {
+                        contrib[c] = row[c] * risk;
+                    }
+                } else {
+                    for c in 0..width {
+                        contrib[c] = row[c] * twt[c];
+                    }
+                }
+                for c in 0..test_width {
+                    statistic[c] += contrib[c];
+                }
+                add_outer_product(&mut variance, contrib);
+
+                out_times.push(time);
+                out_nrisk.push(risk);
+                out_coeffs.push(row);
+                out_twts.push(twt.to_vec());
+            }
+        }
+        (
+            out_times, out_nrisk, out_coeffs, out_twts, statistic, variance,
+        )
+    };
+
+    let m_len = moments.len();
+    if total_events >= 1024 && m_len >= 64 {
+        let threads = rayon::current_num_threads().clamp(2, 16);
+        let chunk = m_len.div_ceil(threads).max(32);
+        let parts: Vec<_> = (0..m_len)
+            .into_par_iter()
+            .step_by(chunk)
+            .map(|start| run_range(start..(start + chunk).min(m_len)))
+            .collect();
+        let mut out_times = Vec::with_capacity(total_events);
+        let mut out_nrisk = Vec::with_capacity(total_events);
+        let mut out_coeffs = Vec::with_capacity(total_events);
+        let mut out_twts = Vec::with_capacity(total_events);
+        let mut statistic = vec![0.0; test_width];
+        let mut variance = vec![0.0; test_width * test_width];
+        for (pt, pn, pc, pw, ps, pv) in parts {
+            out_times.extend(pt);
+            out_nrisk.extend(pn);
+            out_coeffs.extend(pc);
+            out_twts.extend(pw);
+            for (a, b) in statistic.iter_mut().zip(&ps) {
+                *a += b;
+            }
+            for (a, b) in variance.iter_mut().zip(&pv) {
+                *a += b;
+            }
+        }
+        (
+            out_times,
+            out_nrisk,
+            out_coeffs,
+            out_twts,
+            statistic,
+            nested_square(variance, test_width),
+        )
+    } else {
+        let (out_times, out_nrisk, out_coeffs, out_twts, statistic, variance) = run_range(0..m_len);
+        (
+            out_times,
+            out_nrisk,
+            out_coeffs,
+            out_twts,
+            statistic,
+            nested_square(variance, test_width),
+        )
+    }
 }
 
-impl ClusterRiskSums {
-    fn new(cluster_count: usize, nvar: usize) -> Self {
+/// Precomputed per-moment global terms shared by every cluster in parallel
+/// clustered influence sweeps.
+struct MomentGlobals<'a> {
+    nvar: usize,
+    times: &'a [f64],
+    risks: &'a [f64],
+    inv_risks: Vec<f64>,
+    event_rates: Vec<f64>,
+    means: &'a [f64],
+    invs: &'a [f64],
+    twts: &'a [f64],
+    summed_slopes: Vec<f64>,
+    ms_dots: Vec<f64>,
+    outside_zero: Vec<bool>,
+    all_finite: bool,
+}
+
+impl<'a> MomentGlobals<'a> {
+    fn from_flat(moments: &'a FlatMoments, x_slice: &[f64], weights: Option<&[f64]>) -> Self {
+        let m = moments.len();
+        let nvar = moments.nvar;
+        let n2 = nvar * nvar;
+        let width = nvar + 1;
+        let mut inv_risks = Vec::with_capacity(m);
+        let mut event_rates = Vec::with_capacity(m);
+        let mut summed_slopes = vec![0.0; m * nvar];
+        let mut ms_dots = Vec::with_capacity(m);
+        let mut outside_zero = Vec::with_capacity(m);
+        let mut all_finite = true;
+        let mut rhs = vec![0.0; nvar];
+
+        for t in 0..m {
+            let risk = moments.risks[t];
+            let inv_risk = 1.0 / risk;
+            inv_risks.push(inv_risk);
+            let mean = &moments.means[t * nvar..(t + 1) * nvar];
+            let inv = &moments.invs[t * n2..(t + 1) * n2];
+            let twt = &moments.twts[t * width..(t + 1) * width];
+            let mut total_ew = 0.0;
+            rhs.fill(0.0);
+            for &ev in &moments.event_indices[moments.event_ranges[t].clone()] {
+                let ew = weights.map_or(1.0, |ws| ws[ev]);
+                total_ew += ew;
+                let e_scale = ew * inv_risk;
+                let xr = &x_slice[ev * nvar..(ev + 1) * nvar];
+                for c in 0..nvar {
+                    rhs[c] += e_scale * (xr[c] - mean[c]);
+                }
+            }
+            let event_rate = total_ew * inv_risk;
+            event_rates.push(event_rate);
+            let slopes = &mut summed_slopes[t * nvar..(t + 1) * nvar];
+            let mut ms = 0.0;
+            for r in 0..nvar {
+                let base = r * nvar;
+                let mut acc = 0.0;
+                for c in 0..nvar {
+                    acc += inv[base + c] * rhs[c];
+                }
+                slopes[r] = acc;
+                ms += mean[r] * acc;
+            }
+            ms_dots.push(ms);
+            let finite = risk.is_finite()
+                && inv_risk.is_finite()
+                && event_rate.is_finite()
+                && ms.is_finite()
+                && mean.iter().all(|v| v.is_finite())
+                && inv.iter().all(|v| v.is_finite())
+                && twt.iter().all(|v| v.is_finite())
+                && slopes.iter().all(|v| v.is_finite());
+            outside_zero.push(finite);
+            all_finite &= finite;
+        }
+
         Self {
             nvar,
-            weight: vec![0.0; cluster_count],
-            covariate: vec![0.0; cluster_count * nvar],
-            outer: vec![0.0; cluster_count * nvar * nvar],
-        }
-    }
-
-    fn update(
-        &mut self,
-        row_idx: usize,
-        sign: f64,
-        clusters: &[i32],
-        covariates: ArrayView2<'_, f64>,
-        weights: Option<&[f64]>,
-    ) {
-        let cluster_idx = clusters[row_idx] as usize;
-        let weight = sign * weights.map_or(1.0, |values| values[row_idx]);
-        self.weight[cluster_idx] += weight;
-        let covariate_base = cluster_idx * self.nvar;
-        let outer_base = cluster_idx * self.nvar * self.nvar;
-        let row_covariates = covariates.row(row_idx);
-        for (row, &row_value) in row_covariates.iter().enumerate() {
-            self.covariate[covariate_base + row] += weight * row_value;
-            for (column, &column_value) in row_covariates.iter().enumerate() {
-                self.outer[outer_base + row * self.nvar + column] +=
-                    weight * row_value * column_value;
-            }
+            times: &moments.times,
+            risks: &moments.risks,
+            inv_risks,
+            event_rates,
+            means: &moments.means,
+            invs: &moments.invs,
+            twts: &moments.twts,
+            summed_slopes,
+            ms_dots,
+            outside_zero,
+            all_finite,
         }
     }
 }
 
-#[derive(Debug)]
-struct ClusterInfluence {
-    dfbeta: Vec<f64>,
-    centered_score: Vec<f64>,
-}
-
-fn cluster_count(clusters: &[i32]) -> usize {
-    clusters.iter().max().map_or(0, |value| *value as usize + 1)
-}
-
-fn cluster_influence_at_time(
-    moment: &RiskMoment,
-    covariates: ArrayView2<'_, f64>,
+fn sweep_one_cluster<const FIXED: usize>(
+    globals: &MomentGlobals<'_>,
+    x_slice: &[f64],
+    start: Option<&[f64]>,
+    stop: &[f64],
     weights: Option<&[f64]>,
-    clusters: &[i32],
-    risk_sums: &ClusterRiskSums,
-    total_event_weight: f64,
-) -> Vec<ClusterInfluence> {
-    let nvar = moment.mean.len();
+    c_stops: &[usize],
+    c_events: &[usize],
+    c_starts: &[usize],
+    test: AaregTest,
+    need_dfbeta: bool,
+    need_test: bool,
+) -> (Vec<Vec<f64>>, Vec<f64>) {
+    let nvar = if FIXED > 0 { FIXED } else { globals.nvar };
+    let n2 = nvar * nvar;
     let width = nvar + 1;
-    let cluster_count = risk_sums.weight.len();
-    let mut event_weight = vec![0.0; cluster_count];
-    let mut event_covariate = vec![0.0; cluster_count * nvar];
-    for &event_idx in &moment.events {
-        let cluster_idx = clusters[event_idx] as usize;
-        let weight = weights.map_or(1.0, |values| values[event_idx]);
-        event_weight[cluster_idx] += weight;
-        let base = cluster_idx * nvar;
-        for column in 0..nvar {
-            event_covariate[base + column] += weight * covariates[[event_idx, column]];
-        }
-    }
+    let m = globals.times.len();
 
-    let mut summed_slopes = vec![0.0; nvar];
-    for &event_idx in &moment.events {
-        let coefficient = coefficient_row(moment, event_idx, covariates, weights);
-        for column in 0..nvar {
-            summed_slopes[column] += coefficient[column + 1];
-        }
-    }
-    let event_rate = total_event_weight / moment.risk;
+    let mut dfb_cols = if need_dfbeta {
+        vec![vec![0.0; m]; width]
+    } else {
+        Vec::new()
+    };
+    let mut ti = if need_test {
+        vec![0.0; width]
+    } else {
+        Vec::new()
+    };
 
-    (0..cluster_count)
-        .map(|cluster_idx| {
-            let cluster_weight = risk_sums.weight[cluster_idx];
-            let covariate_base = cluster_idx * nvar;
-            let outer_base = cluster_idx * nvar * nvar;
-            let mut centered_sum = vec![0.0; nvar];
-            let mut centered_event_sum = vec![0.0; nvar];
-            for column in 0..nvar {
-                centered_sum[column] = risk_sums.covariate[covariate_base + column]
-                    - moment.mean[column] * cluster_weight;
-                centered_event_sum[column] = event_covariate[covariate_base + column]
-                    - moment.mean[column] * event_weight[cluster_idx];
-            }
+    let mut active_count = 0usize;
+    let mut w_sum = 0.0f64;
 
-            let mut centered_score = vec![0.0; nvar];
-            for row in 0..nvar {
-                let mut projected_second_moment = 0.0;
-                for (column, &slope) in summed_slopes.iter().enumerate() {
-                    let centered_outer = risk_sums.outer[outer_base + row * nvar + column]
-                        - moment.mean[row] * risk_sums.covariate[covariate_base + column]
-                        - risk_sums.covariate[covariate_base + row] * moment.mean[column]
-                        + cluster_weight * moment.mean[row] * moment.mean[column];
-                    projected_second_moment += centered_outer * slope;
+    let mut cov_stack = [0.0f64; 16];
+    let mut outer_stack = [0.0f64; 256];
+    let mut cov_heap = Vec::new();
+    let mut outer_heap = Vec::new();
+    let (cov_sum, outer_sum): (&mut [f64], &mut [f64]) = if nvar <= 16 {
+        (&mut cov_stack[..nvar], &mut outer_stack[..n2])
+    } else {
+        cov_heap.resize(nvar, 0.0);
+        outer_heap.resize(n2, 0.0);
+        (&mut cov_heap[..nvar], &mut outer_heap[..n2])
+    };
+
+    let add_row =
+        |row_idx: usize, sign: f64, w_sum: &mut f64, cov_sum: &mut [f64], outer_sum: &mut [f64]| {
+            let w = sign * weights.map_or(1.0, |ws| ws[row_idx]);
+            *w_sum += w;
+            let xr = &x_slice[row_idx * nvar..(row_idx + 1) * nvar];
+            for r in 0..nvar {
+                let wr = w * xr[r];
+                cov_sum[r] += wr;
+                let base = r * nvar;
+                for col in r..nvar {
+                    outer_sum[base + col] += wr * xr[col];
                 }
-                centered_score[row] = centered_event_sum[row]
-                    - event_rate * centered_sum[row]
-                    - projected_second_moment;
             }
+        };
 
-            let projected_mean = dot(&centered_sum, &summed_slopes);
-            let intercept_score =
-                event_weight[cluster_idx] - event_rate * cluster_weight - projected_mean;
-            let normalized_score: Vec<f64> = centered_score
-                .iter()
-                .map(|value| value / moment.risk)
-                .collect();
-            let slopes = matrix_vector_product(&moment.inverse, &normalized_score, nvar);
-            let mut dfbeta = vec![0.0; width];
-            dfbeta[0] = intercept_score / moment.risk - dot(&slopes, &moment.mean);
-            dfbeta[1..].copy_from_slice(&slopes);
-            ClusterInfluence {
-                dfbeta,
-                centered_score,
+    if start.is_none() {
+        for &row_idx in c_stops {
+            add_row(row_idx, 1.0, &mut w_sum, cov_sum, outer_sum);
+        }
+        active_count = c_stops.len();
+    }
+
+    let mut s_ptr = 0usize;
+    let mut d_ptr = 0usize;
+    let mut e_ptr = 0usize;
+
+    let mut ev_cov_stack = [0.0f64; 16];
+    let mut csum_stack = [0.0f64; 16];
+    let mut cscore_stack = [0.0f64; 16];
+    let mut slopes_stack = [0.0f64; 16];
+    let mut scratch_heap = if nvar > 16 {
+        vec![0.0; 4 * nvar]
+    } else {
+        Vec::new()
+    };
+    let (ev_cov, centered_sum, centered_score, slopes): (
+        &mut [f64],
+        &mut [f64],
+        &mut [f64],
+        &mut [f64],
+    ) = if nvar <= 16 {
+        (
+            &mut ev_cov_stack[..nvar],
+            &mut csum_stack[..nvar],
+            &mut cscore_stack[..nvar],
+            &mut slopes_stack[..nvar],
+        )
+    } else {
+        let (a, rest) = scratch_heap.split_at_mut(nvar);
+        let (b, rest) = rest.split_at_mut(nvar);
+        let (c, d) = rest.split_at_mut(nvar);
+        (a, b, c, d)
+    };
+
+    for (t, &time) in globals.times[..m].iter().enumerate() {
+        if let Some(starts) = start {
+            while s_ptr < c_starts.len() && starts[c_starts[s_ptr]] < time {
+                add_row(c_starts[s_ptr], 1.0, &mut w_sum, cov_sum, outer_sum);
+                active_count += 1;
+                s_ptr += 1;
             }
-        })
-        .collect()
+        }
+        while d_ptr < c_stops.len() && stop[c_stops[d_ptr]] < time {
+            add_row(c_stops[d_ptr], -1.0, &mut w_sum, cov_sum, outer_sum);
+            active_count -= 1;
+            d_ptr += 1;
+        }
+        if active_count == 0 {
+            w_sum = 0.0;
+            cov_sum.fill(0.0);
+            outer_sum.fill(0.0);
+        }
+        while e_ptr < c_events.len() && stop[c_events[e_ptr]] < time {
+            e_ptr += 1;
+        }
+        let has_event = e_ptr < c_events.len() && stop[c_events[e_ptr]] == time;
+        let mut ev_weight = 0.0;
+        if has_event {
+            ev_cov.fill(0.0);
+            while e_ptr < c_events.len() && stop[c_events[e_ptr]] == time {
+                let ev = c_events[e_ptr];
+                let ew = weights.map_or(1.0, |ws| ws[ev]);
+                ev_weight += ew;
+                let xr = &x_slice[ev * nvar..(ev + 1) * nvar];
+                for c in 0..nvar {
+                    ev_cov[c] += ew * xr[c];
+                }
+                e_ptr += 1;
+            }
+        } else if active_count == 0 {
+            if d_ptr == c_stops.len() && globals.all_finite {
+                break;
+            }
+            if globals.outside_zero[t] {
+                continue;
+            }
+        }
+
+        let inv_risk = globals.inv_risks[t];
+        let event_rate = globals.event_rates[t];
+        let mean = &globals.means[t * nvar..(t + 1) * nvar];
+        let inv = &globals.invs[t * n2..(t + 1) * n2];
+        let s_slopes = &globals.summed_slopes[t * nvar..(t + 1) * nvar];
+        let ms = globals.ms_dots[t];
+
+        let mut cs = 0.0;
+        for col in 0..nvar {
+            let cv = cov_sum[col];
+            cs += cv * s_slopes[col];
+            centered_sum[col] = cv - mean[col] * w_sum;
+        }
+        for row in 0..nvar {
+            let mut os_row = 0.0;
+            for col in 0..row {
+                os_row += outer_sum[col * nvar + row] * s_slopes[col];
+            }
+            let base = row * nvar;
+            for col in row..nvar {
+                os_row += outer_sum[base + col] * s_slopes[col];
+            }
+            let proj = os_row - mean[row] * cs - centered_sum[row] * ms;
+            let c_ev = if has_event {
+                ev_cov[row] - mean[row] * ev_weight
+            } else {
+                0.0
+            };
+            centered_score[row] = c_ev - event_rate * centered_sum[row] - proj;
+        }
+
+        let projected_mean = cs - w_sum * ms;
+        let intercept_score = ev_weight - event_rate * w_sum - projected_mean;
+
+        let mut slopes_dot_mean = 0.0;
+        for row in 0..nvar {
+            let base = row * nvar;
+            let mut acc = 0.0;
+            for col in 0..nvar {
+                acc += inv[base + col] * centered_score[col];
+            }
+            let s_val = acc * inv_risk;
+            slopes[row] = s_val;
+            slopes_dot_mean += s_val * mean[row];
+        }
+        let dfb0 = intercept_score * inv_risk - slopes_dot_mean;
+
+        if need_dfbeta {
+            dfb_cols[0][t] = dfb0;
+            for col in 0..nvar {
+                dfb_cols[col + 1][t] = slopes[col];
+            }
+        }
+        if need_test {
+            let risk = globals.risks[t];
+            let twt = &globals.twts[t * width..(t + 1) * width];
+            ti[0] += if test == AaregTest::Nrisk {
+                dfb0 * risk
+            } else {
+                dfb0 * twt[0]
+            };
+            if test == AaregTest::Nrisk {
+                for col in 0..nvar {
+                    ti[col + 1] += slopes[col] * risk;
+                }
+            } else if test == AaregTest::Variance && nvar > 1 {
+                for col in 0..nvar {
+                    ti[col + 1] += centered_score[col];
+                }
+            } else {
+                for col in 0..nvar {
+                    ti[col + 1] += slopes[col] * twt[col + 1];
+                }
+            }
+        }
+    }
+    (dfb_cols, ti)
 }
 
-fn update_cluster_risk_sums(
-    row_idx: usize,
-    sign: f64,
-    covariates: ArrayView2<'_, f64>,
+/// Evaluates clustered `dfbeta` and/or `test_influence` by inverting the loop
+/// to parallelize independently across clusters: each cluster keeps its tiny
+/// risk sums in registers/L1 and writes sequentially to only `nvar + 1` streams.
+fn clustered_influence_sweep(
+    globals: &MomentGlobals<'_>,
+    x_slice: &[f64],
+    start: Option<&[f64]>,
+    stop: &[f64],
     weights: Option<&[f64]>,
     clusters: &[i32],
-    risk_sums: &mut ClusterRiskSums,
-    test_clusters: &[i32],
-    test_risk_sums: Option<&mut ClusterRiskSums>,
-) {
-    risk_sums.update(row_idx, sign, clusters, covariates, weights);
-    if let Some(values) = test_risk_sums {
-        values.update(row_idx, sign, test_clusters, covariates, weights);
+    stop_order: &[usize],
+    start_order: Option<&[usize]>,
+    event_flags: &[bool],
+    test: AaregTest,
+    need_dfbeta: bool,
+    need_test: bool,
+) -> (Vec<Vec<Vec<f64>>>, Vec<Vec<f64>>) {
+    let nvar = globals.nvar;
+    let m = globals.times.len();
+    let n_clusters = clusters
+        .iter()
+        .max()
+        .copied()
+        .map_or(0, |value| value as usize + 1);
+
+    // Bucket rows by cluster preserving ascending stop/start order.
+    let mut stop_by_cluster: Vec<Vec<usize>> = vec![Vec::new(); n_clusters];
+    let mut events_by_cluster: Vec<Vec<usize>> = vec![Vec::new(); n_clusters];
+    for &idx in stop_order {
+        let c = clusters[idx] as usize;
+        stop_by_cluster[c].push(idx);
+        if event_flags[idx] {
+            events_by_cluster[c].push(idx);
+        }
     }
+    let start_by_cluster: Vec<Vec<usize>> = if let Some(s_order) = start_order {
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); n_clusters];
+        for &idx in s_order {
+            buckets[clusters[idx] as usize].push(idx);
+        }
+        buckets
+    } else {
+        Vec::new()
+    };
+
+    let run_cluster = |c_idx: usize| -> (Vec<Vec<f64>>, Vec<f64>) {
+        let c_stops = &stop_by_cluster[c_idx];
+        let c_events = &events_by_cluster[c_idx];
+        let c_starts: &[usize] = if start.is_some() {
+            &start_by_cluster[c_idx]
+        } else {
+            &[]
+        };
+        macro_rules! run_fixed {
+            ($p:expr) => {
+                sweep_one_cluster::<$p>(
+                    globals,
+                    x_slice,
+                    start,
+                    stop,
+                    weights,
+                    c_stops,
+                    c_events,
+                    c_starts,
+                    test,
+                    need_dfbeta,
+                    need_test,
+                )
+            };
+        }
+        match nvar {
+            1 => run_fixed!(1),
+            2 => run_fixed!(2),
+            3 => run_fixed!(3),
+            4 => run_fixed!(4),
+            _ => run_fixed!(0),
+        }
+    };
+
+    let per_cluster: Vec<(Vec<Vec<f64>>, Vec<f64>)> = if n_clusters >= 4 && n_clusters * m >= 4096 {
+        (0..n_clusters).into_par_iter().map(run_cluster).collect()
+    } else {
+        (0..n_clusters).map(run_cluster).collect()
+    };
+
+    let mut dfbeta = if need_dfbeta {
+        Vec::with_capacity(n_clusters)
+    } else {
+        Vec::new()
+    };
+    let mut test_influence = if need_test {
+        Vec::with_capacity(n_clusters)
+    } else {
+        Vec::new()
+    };
+    for (dfb, ti) in per_cluster {
+        if need_dfbeta {
+            dfbeta.push(dfb);
+        }
+        if need_test {
+            test_influence.push(ti);
+        }
+    }
+    (dfbeta, test_influence)
 }
 
-fn influence_values_clustered(
-    moments: &[RiskMoment],
-    covariates: ArrayView2<'_, f64>,
+fn influence_values_clustered_with_globals(
+    globals: &MomentGlobals<'_>,
+    x_slice: &[f64],
     start: Option<&[f64]>,
     stop: &[f64],
     weights: Option<&[f64]>,
     clusters: &[i32],
     test_cluster: Option<&[i32]>,
     test: AaregTest,
+    stop_order: &[usize],
+    start_order: Option<&[usize]>,
+    event_flags: &[bool],
 ) -> (Vec<Vec<Vec<f64>>>, Vec<Vec<f64>>) {
-    let n = stop.len();
-    let nvar = covariates.ncols();
-    let width = nvar + 1;
+    let width = globals.nvar + 1;
     let test_clusters = test_cluster.unwrap_or(clusters);
     let same_clusters = clusters == test_clusters;
-    let mut risk_sums = ClusterRiskSums::new(cluster_count(clusters), nvar);
-    let mut test_risk_sums =
-        (!same_clusters).then(|| ClusterRiskSums::new(cluster_count(test_clusters), nvar));
-    let mut dfbeta = vec![vec![vec![0.0; moments.len()]; width]; risk_sums.weight.len()];
-    let mut test_influence =
-        vec![
-            vec![0.0; width];
-            test_risk_sums
-                .as_ref()
-                .map_or(risk_sums.weight.len(), |values| { values.weight.len() })
-        ];
-
-    let mut stop_order: Vec<usize> = (0..n).collect();
-    stop_order.sort_by(|&left, &right| stop[left].total_cmp(&stop[right]).then(left.cmp(&right)));
-    let mut start_order: Vec<usize> = (0..n).collect();
-    if let Some(values) = start {
-        start_order.sort_by(|&left, &right| {
-            values[left]
-                .total_cmp(&values[right])
-                .then(left.cmp(&right))
-        });
-    }
-    let mut start_pos = 0;
-    if start.is_none() {
-        for row_idx in 0..n {
-            update_cluster_risk_sums(
-                row_idx,
-                1.0,
-                covariates,
-                weights,
-                clusters,
-                &mut risk_sums,
-                test_clusters,
-                test_risk_sums.as_mut(),
-            );
-        }
-        start_pos = n;
-    }
-    let mut stop_pos = 0;
-
-    for (time_idx, moment) in moments.iter().enumerate() {
-        if let Some(values) = start {
-            while start_pos < n && values[start_order[start_pos]] < moment.time {
-                update_cluster_risk_sums(
-                    start_order[start_pos],
-                    1.0,
-                    covariates,
-                    weights,
-                    clusters,
-                    &mut risk_sums,
-                    test_clusters,
-                    test_risk_sums.as_mut(),
-                );
-                start_pos += 1;
-            }
-        }
-        while stop_pos < n && stop[stop_order[stop_pos]] < moment.time {
-            update_cluster_risk_sums(
-                stop_order[stop_pos],
-                -1.0,
-                covariates,
-                weights,
-                clusters,
-                &mut risk_sums,
-                test_clusters,
-                test_risk_sums.as_mut(),
-            );
-            stop_pos += 1;
-        }
-
-        let total_event_weight: f64 = moment
-            .events
-            .iter()
-            .map(|&idx| weights.map_or(1.0, |values| values[idx]))
-            .sum();
-        let cluster_values = cluster_influence_at_time(
-            moment,
-            covariates,
+    let (dfbeta, test_influence) = if same_clusters {
+        clustered_influence_sweep(
+            globals,
+            x_slice,
+            start,
+            stop,
             weights,
             clusters,
-            &risk_sums,
-            total_event_weight,
+            stop_order,
+            start_order,
+            event_flags,
+            test,
+            true,
+            true,
+        )
+    } else {
+        let (dfbeta, _) = clustered_influence_sweep(
+            globals,
+            x_slice,
+            start,
+            stop,
+            weights,
+            clusters,
+            stop_order,
+            start_order,
+            event_flags,
+            test,
+            true,
+            false,
         );
-        for (cluster_idx, values) in cluster_values.iter().enumerate() {
-            for (column_values, &value) in dfbeta[cluster_idx].iter_mut().zip(&values.dfbeta) {
-                column_values[time_idx] = value;
-            }
-        }
-
-        let test_values = if let Some(test_sums) = &test_risk_sums {
-            cluster_influence_at_time(
-                moment,
-                covariates,
-                weights,
-                test_clusters,
-                test_sums,
-                total_event_weight,
-            )
-        } else {
-            cluster_values
-        };
-        for (cluster_idx, values) in test_values.iter().enumerate() {
-            for (column, (test_influence, &dfbeta)) in test_influence[cluster_idx]
-                .iter_mut()
-                .zip(&values.dfbeta)
-                .enumerate()
-            {
-                let test_value = if test == AaregTest::Nrisk {
-                    dfbeta * moment.risk
-                } else if test == AaregTest::Variance && nvar > 1 && column > 0 {
-                    values.centered_score[column - 1]
-                } else {
-                    dfbeta * moment.time_weight[column]
-                };
-                *test_influence += test_value;
-            }
-        }
-    }
-
+        let (_, test_influence) = clustered_influence_sweep(
+            globals,
+            x_slice,
+            start,
+            stop,
+            weights,
+            test_clusters,
+            stop_order,
+            start_order,
+            event_flags,
+            test,
+            false,
+            true,
+        );
+        (dfbeta, test_influence)
+    };
     let mut robust = vec![0.0; width * width];
     for row in &test_influence {
         add_outer_product(&mut robust, row);
     }
     (dfbeta, nested_square(robust, width))
-}
-
-fn influence_values(
-    moments: &[RiskMoment],
-    covariates: ArrayView2<'_, f64>,
-    start: Option<&[f64]>,
-    stop: &[f64],
-    weights: Option<&[f64]>,
-    cluster: Option<&[i32]>,
-    test_cluster: Option<&[i32]>,
-    test: AaregTest,
-) -> (Vec<Vec<Vec<f64>>>, Vec<Vec<f64>>) {
-    if let Some(clusters) = cluster {
-        influence_values_clustered(
-            moments,
-            covariates,
-            start,
-            stop,
-            weights,
-            clusters,
-            test_cluster,
-            test,
-        )
-    } else {
-        influence_values_rowwise(
-            moments,
-            covariates,
-            start,
-            stop,
-            weights,
-            None,
-            test_cluster,
-            test,
-        )
-    }
 }
 
 pub fn aareg_fit(data: &AaregData, options: &AaregOptions) -> SurvivalResult<AaregFitResult> {
@@ -1145,66 +1683,69 @@ pub fn aareg_fit(data: &AaregData, options: &AaregOptions) -> SurvivalResult<Aar
     )?;
     validate_fit_options(options.qrtol, &options.taper)?;
 
-    let mut moments = risk_moments(
+    // Sort `stop` (and `start`) ONCE and reuse across moment computation and
+    // clustered influence sweeps.
+    let stop_order = sort_time_order(stop);
+    let start_order = start.as_deref().map(sort_time_order);
+    let mut flat = build_flat_moments(
         stop,
         status,
         covariates,
         start.as_deref(),
         weights.as_deref(),
         nvar,
+        &stop_order,
+        start_order.as_deref(),
     );
-    let total_times = moments.len();
-    taper_covariances(&mut moments, &options.taper, nvar);
-    let retained = prepare_retained_moments(&mut moments, nvar, options.nmin, options.qrtol)?;
-    moments.truncate(retained);
+    let total_times = flat.len();
+    taper_flat_covariances(&mut flat, &options.taper);
+    let retained = prepare_retained_flat_moments(&mut flat, options.nmin, options.qrtol)?;
+    flat.truncate(retained);
 
-    let grouped_coefficients: Vec<Vec<Vec<f64>>> = moments
-        .iter()
-        .map(|moment| {
-            moment
-                .events
-                .iter()
-                .map(|&event_idx| {
-                    coefficient_row(moment, event_idx, covariates, weights.as_deref())
-                })
-                .collect()
-        })
-        .collect();
-    let (test_statistic, test_variance) = model_test(
-        &moments,
-        &grouped_coefficients,
-        covariates,
-        weights.as_deref(),
-        options.test,
-    );
+    let (times, n_risk, coefficient, time_weights, test_statistic, test_variance) =
+        flat_coefficients_and_test(&flat, covariates, weights.as_deref(), options.test);
+
     let (dfbeta_values, robust_test_variance) = if options.dfbeta {
-        let (values, variance) = influence_values(
-            &moments,
-            covariates,
-            start.as_deref(),
-            stop,
-            weights.as_deref(),
-            cluster.as_deref(),
-            test_cluster.as_deref(),
-            options.test,
-        );
+        let (values, variance) = if let Some(clusters) = cluster.as_deref() {
+            let x_std = covariates.as_standard_layout();
+            let x_slice = x_std.as_slice().expect("standard layout");
+            let mut event_flags = vec![false; stop.len()];
+            for r in &flat.event_ranges {
+                for &ev in &flat.event_indices[r.clone()] {
+                    event_flags[ev] = true;
+                }
+            }
+            let globals = MomentGlobals::from_flat(&flat, x_slice, weights.as_deref());
+            influence_values_clustered_with_globals(
+                &globals,
+                x_slice,
+                start.as_deref(),
+                stop,
+                weights.as_deref(),
+                clusters,
+                test_cluster.as_deref(),
+                options.test,
+                &stop_order,
+                start_order.as_deref(),
+                &event_flags,
+            )
+        } else {
+            let moments = flat.to_risk_moments();
+            influence_values_rowwise(
+                &moments,
+                covariates,
+                start.as_deref(),
+                stop,
+                weights.as_deref(),
+                None,
+                test_cluster.as_deref(),
+                options.test,
+            )
+        };
         (Some(values), Some(variance))
     } else {
         (None, None)
     };
-
-    let mut times = Vec::new();
-    let mut n_risk = Vec::new();
-    let mut coefficient = Vec::new();
-    let mut time_weights = Vec::new();
-    for (moment, rows) in moments.iter().zip(grouped_coefficients) {
-        for row in rows {
-            times.push(moment.time);
-            n_risk.push(moment.risk);
-            coefficient.push(row);
-            time_weights.push(moment.time_weight.clone());
-        }
-    }
 
     Ok(AaregFitResult {
         n: vec![stop.len(), retained, total_times],
@@ -1592,10 +2133,31 @@ mod tests {
             .collect();
 
         for start in [None, Some(counting_start.as_slice())] {
-            let mut moments = risk_moments(&stop, &status, covariates, start, Some(&weights), nvar);
-            let retained = prepare_retained_moments(&mut moments, nvar, Some(12), 1e-7)
+            let stop_order = sort_time_order(&stop);
+            let start_order = start.map(sort_time_order);
+            let mut flat = build_flat_moments(
+                &stop,
+                &status,
+                covariates,
+                start,
+                Some(&weights),
+                nvar,
+                &stop_order,
+                start_order.as_deref(),
+            );
+            let retained = prepare_retained_flat_moments(&mut flat, Some(12), 1e-7)
                 .expect("deterministic input should retain full-rank moments");
-            moments.truncate(retained);
+            flat.truncate(retained);
+            let moments = flat.to_risk_moments();
+            let x_std = covariates.as_standard_layout();
+            let x_slice = x_std.as_slice().unwrap();
+            let mut event_flags = vec![false; n];
+            for r in &flat.event_ranges {
+                for &ev in &flat.event_indices[r.clone()] {
+                    event_flags[ev] = true;
+                }
+            }
+            let globals = MomentGlobals::from_flat(&flat, x_slice, Some(&weights));
 
             for test in [AaregTest::Aalen, AaregTest::Variance, AaregTest::Nrisk] {
                 for test_cluster in [None, Some(test_clusters.as_slice())] {
@@ -1609,15 +2171,18 @@ mod tests {
                         test_cluster,
                         test,
                     );
-                    let actual = influence_values_clustered(
-                        &moments,
-                        covariates,
+                    let actual = influence_values_clustered_with_globals(
+                        &globals,
+                        x_slice,
                         start,
                         &stop,
                         Some(&weights),
                         &clusters,
                         test_cluster,
                         test,
+                        &stop_order,
+                        start_order.as_deref(),
+                        &event_flags,
                     );
 
                     for (actual_cluster, expected_cluster) in actual.0.iter().zip(&expected.0) {
@@ -1810,11 +2375,22 @@ mod tests {
             let test_clusters: Vec<i32> = (0..n).map(|_| rng.usize(0..n / 5) as i32).collect();
             for start in [None, Some(entry.as_slice())] {
                 for weights in [None, Some(weights.as_slice())] {
-                    let mut moments =
-                        risk_moments(&stop, &status, covariates.view(), start, weights, nvar);
-                    let retained = prepare_retained_moments(&mut moments, nvar, Some(2), 1e-7)
+                    let stop_order = sort_time_order(&stop);
+                    let start_order = start.map(sort_time_order);
+                    let mut flat = build_flat_moments(
+                        &stop,
+                        &status,
+                        covariates.view(),
+                        start,
+                        weights,
+                        nvar,
+                        &stop_order,
+                        start_order.as_deref(),
+                    );
+                    let retained = prepare_retained_flat_moments(&mut flat, Some(2), 1e-7)
                         .expect("random data should retain full-rank moments");
-                    moments.truncate(retained);
+                    flat.truncate(retained);
+                    let moments = flat.to_risk_moments();
                     let cases = [AaregTest::Aalen, AaregTest::Variance, AaregTest::Nrisk]
                         .into_iter()
                         .flat_map(|test| {
@@ -1904,5 +2480,140 @@ mod tests {
                 .to_string()
                 .contains("status must contain only 0 and 1")
         );
+    }
+
+    #[test]
+    fn large_flat_and_clustered_paths_match_rowwise_reference() {
+        for (nvar, with_start, test) in [
+            (3, false, AaregTest::Aalen),
+            (3, true, AaregTest::Variance),
+            (4, false, AaregTest::Nrisk),
+            (4, true, AaregTest::Aalen),
+        ] {
+            let n = 1200; // triggers radix sort, parallel prepare_retained_flat_moments, parallel flat_coefficients_and_test, and parallel clustered_influence_sweep
+            let stop: Vec<f64> = (0..n)
+                .map(|i| 2.0 + (i % 60) as f64 * 0.25 + (i / 60) as f64 * 0.01)
+                .collect();
+            let start: Option<Vec<f64>> = with_start.then(|| {
+                stop.iter()
+                    .enumerate()
+                    .map(|(i, &s)| s * ((i * 19 + 7) % 50) as f64 / 100.0)
+                    .collect()
+            });
+            let status: Vec<i32> = (0..n).map(|i| i32::from(i % 4 != 0)).collect();
+            let covariates = Array2::from_shape_fn((n, nvar), |(i, j)| {
+                ((i * (j + 5) + j * 3) % 23) as f64 * 0.1 - 1.0
+            });
+            let weights: Vec<f64> = (0..n).map(|i| 0.7 + (i % 7) as f64 * 0.1).collect();
+            let clusters: Vec<i32> = (0..n).map(|i| (i % 40) as i32).collect();
+
+            let data = AaregData {
+                stop: stop.clone(),
+                status: status.clone(),
+                covariates: covariates.clone(),
+                start: start.clone(),
+                weights: Some(weights.clone()),
+                cluster: Some(clusters.clone()),
+                test_cluster: None,
+            };
+            let options = AaregOptions {
+                nmin: Some(12),
+                dfbeta: true,
+                test,
+                ..AaregOptions::default()
+            };
+            let fit = aareg_fit(&data, &options).unwrap();
+            let stop_order = sort_time_order(&stop);
+            let start_order = start.as_deref().map(sort_time_order);
+            let mut flat = build_flat_moments(
+                &stop,
+                &status,
+                covariates.view(),
+                start.as_deref(),
+                Some(&weights),
+                nvar,
+                &stop_order,
+                start_order.as_deref(),
+            );
+            let retained =
+                prepare_retained_flat_moments(&mut flat, Some(12), options.qrtol).unwrap();
+            flat.truncate(retained);
+            let moments = flat.to_risk_moments();
+            let (ref_dfb, ref_rob) = influence_values_rowwise(
+                &moments,
+                covariates.view(),
+                start.as_deref(),
+                &stop,
+                Some(&weights),
+                Some(&clusters),
+                None,
+                test,
+            );
+            let check = |a: f64, r: f64| assert!((a - r).abs() <= 1e-9 * r.abs().max(1.0));
+            for (ac, rc) in fit.dfbeta.as_ref().unwrap().iter().zip(&ref_dfb) {
+                for (a_col, r_col) in ac.iter().zip(rc) {
+                    for (&a, &r) in a_col.iter().zip(r_col) {
+                        check(a, r);
+                    }
+                }
+            }
+            for (ar, rr) in fit
+                .robust_test_variance
+                .as_ref()
+                .unwrap()
+                .iter()
+                .zip(&ref_rob)
+            {
+                for (&a, &r) in ar.iter().zip(rr) {
+                    check(a, r);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spd_inverse_falls_back_to_linpack_qr_for_borderline_and_scaled_cases() {
+        let qr_ref = |values: &[f64], n: usize, tol: f64| -> (Vec<f64>, usize) {
+            let columns: Vec<Vec<f64>> = (0..n)
+                .map(|c| (0..n).map(|r| values[r * n + c]).collect())
+                .collect();
+            let qr = LinpackLeastSquares::with_tolerance(columns, n, tol);
+            let mut inv = vec![0.0; n * n];
+            let mut unit = vec![0.0; n];
+            for c in 0..n {
+                unit.fill(0.0);
+                unit[c] = 1.0;
+                for (r, v) in qr.coefficients(&unit).into_iter().enumerate() {
+                    if !v.is_nan() {
+                        inv[r * n + c] = v;
+                    }
+                }
+            }
+            (inv, qr.rank())
+        };
+
+        // 1. Near-collinear matrix in the 1000x band below qrtol = 1e-7.
+        let near_collinear = [1.0, 1.0 - 1e-8, 1.0 - 1e-8, 1.0];
+        let (inv1, rank1) = pseudo_inverse(&near_collinear, 2, 1e-7).unwrap();
+        let (ref_inv1, ref_rank1) = qr_ref(&near_collinear, 2, 1e-7);
+        assert_eq!(rank1, ref_rank1);
+        assert_eq!(rank1, 1);
+        assert_eq!(inv1, ref_inv1);
+
+        // 2. Disparate column scales with ordinary correlation (rho = 0.5).
+        let disparate = [1e16, 5e7, 5e7, 1.0];
+        let (inv2, rank2) = pseudo_inverse(&disparate, 2, 1e-7).unwrap();
+        let (ref_inv2, ref_rank2) = qr_ref(&disparate, 2, 1e-7);
+        assert_eq!(rank2, ref_rank2);
+        assert_eq!(rank2, 1);
+        assert_eq!(inv2, ref_inv2);
+
+        // 3. n == 1 with qrtol > 1.0 must drop the sole column just like LinpackQr.
+        let scalar = [2.5];
+        let (inv3, rank3) = pseudo_inverse(&scalar, 1, 2.0).unwrap();
+        let (ref_inv3, ref_rank3) = qr_ref(&scalar, 1, 2.0);
+        assert_eq!(rank3, ref_rank3);
+        assert_eq!(rank3, 0);
+        assert_eq!(inv3, ref_inv3);
     }
 }

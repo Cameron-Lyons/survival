@@ -286,8 +286,46 @@ fn assert_same_evaluation(fit: &mut CoxFit, beta: &[f64], label: &str) {
     let evaluated = fit.evaluate(beta);
     match (evaluated, &reference.loglik) {
         (Ok(actual), Ok(expected)) => {
-            assert_eq!(actual.to_bits(), expected.to_bits(), "{label}: loglik");
-            assert_eq!(bits(&fit.u), bits(&reference.u), "{label}: score");
+            if !fit.data.efron {
+                assert_eq!(actual.to_bits(), expected.to_bits(), "{label}: loglik");
+                assert_eq!(bits(&fit.u), bits(&reference.u), "{label}: score");
+            } else {
+                if actual.is_finite() && expected.is_finite() {
+                    let ll_tol = 1e-11 * expected.abs().max(1.0);
+                    assert!(
+                        (actual - expected).abs() <= ll_tol,
+                        "{label}: loglik {actual} vs {expected} (tol {ll_tol})"
+                    );
+                } else {
+                    assert_eq!(bits(&[actual]), bits(&[*expected]), "{label}: loglik");
+                }
+                let u_scale = reference
+                    .u
+                    .iter()
+                    .filter(|v| v.is_finite())
+                    .fold(1.0_f64, |m, v| m.max(v.abs()))
+                    .max(
+                        reference
+                            .scale
+                            .iter()
+                            .filter(|v| v.is_finite())
+                            .fold(0.0_f64, |m, v| m.max(v.sqrt())),
+                    );
+                for (i, (&a, &e)) in fit.u.iter().zip(&reference.u).enumerate() {
+                    if bits(&[a]) == bits(&[e]) {
+                        continue;
+                    }
+                    if !(a.is_finite() && e.is_finite()) {
+                        assert_eq!(bits(&[a]), bits(&[e]), "{label}: score[{i}]");
+                        continue;
+                    }
+                    let u_tol = 1e-11 * (e.abs() + u_scale);
+                    assert!(
+                        (a - e).abs() <= u_tol,
+                        "{label}: score[{i}] {a} vs {e} (tol {u_tol})"
+                    );
+                }
+            }
             assert_information(fit, &reference, label);
         }
         (Err(actual), Err(expected)) => {

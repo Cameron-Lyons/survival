@@ -2,8 +2,13 @@ use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::dist::qnorm;
 #[cfg(feature = "python")]
 use crate::internal::numpy_utils::FloatVec;
+use crate::internal::simd::exp_slice;
 use crate::internal::validation::validate_length;
 use pyo3::prelude::*;
+use rayon::prelude::*;
+
+const PARALLEL_CONFINT_THRESHOLD: usize = 16_384;
+const CONFINT_CHUNK: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConfType {
@@ -105,10 +110,12 @@ pub(crate) fn validate_conf_int(conf_int: f64) -> SurvivalResult<()> {
     Ok(())
 }
 
+#[inline]
 fn r_log(value: f64) -> f64 {
     if value > 0.0 { value.ln() } else { f64::NAN }
 }
 
+#[inline]
 fn r_pmin(value: f64, limit: f64) -> f64 {
     if value.is_nan() {
         f64::NAN
@@ -117,11 +124,193 @@ fn r_pmin(value: f64, limit: f64) -> f64 {
     }
 }
 
+#[inline]
 fn r_pmax(value: f64, limit: f64) -> f64 {
     if value.is_nan() {
         f64::NAN
     } else {
         value.max(limit)
+    }
+}
+
+#[inline]
+fn log_band_fallback(p_i: f64, se_i: f64, zval: f64, scale: f64, ulimit: bool) -> (f64, f64) {
+    let xx = if p_i == 0.0 { f64::NAN } else { p_i };
+    let se2 = zval * se_i;
+    let lo = if se_i == 0.0 {
+        p_i
+    } else {
+        (r_log(xx) - se2 * scale).exp()
+    };
+    let hi = if se_i == 0.0 {
+        p_i
+    } else {
+        (r_log(xx) + se2).exp()
+    };
+    (lo, if ulimit { r_pmin(hi, 1.0) } else { hi })
+}
+
+#[inline(always)]
+fn effective_se(p_i: f64, s_raw: f64, logse: bool) -> f64 {
+    if logse {
+        s_raw
+    } else if s_raw == 0.0 {
+        0.0
+    } else {
+        s_raw / p_i
+    }
+}
+
+#[inline(always)]
+fn lower_scale(selow: Option<&[f64]>, i: usize, s_raw: f64) -> f64 {
+    match selow {
+        Some(sl) if sl[i] != 0.0 => sl[i] / s_raw,
+        _ => 1.0,
+    }
+}
+
+/// Fast vectorized `ConfType::Log` without `selow`: single `exp(se2)` gives `lo = p / f` and `hi = p * f`.
+fn fill_log_no_selow(
+    p: &[f64],
+    se: &[f64],
+    logse: bool,
+    zval: f64,
+    ulimit: bool,
+    lower: &mut [f64],
+    upper: &mut [f64],
+) {
+    let n = p.len();
+    let mut all_normal = true;
+    for i in 0..n {
+        let (p_i, s_raw) = (p[i], se[i]);
+        let se2 = zval * effective_se(p_i, s_raw, logse);
+        if p_i >= 0.0 && p_i.is_finite() && (p_i > 0.0 || s_raw == 0.0) && se2.abs() < 700.0 {
+            upper[i] = se2;
+        } else {
+            upper[i] = 0.0;
+            all_normal = false;
+        }
+    }
+
+    exp_slice(upper);
+
+    if all_normal {
+        for i in 0..n {
+            let (p_i, f) = (p[i], upper[i]);
+            lower[i] = p_i / f;
+            let hi = p_i * f;
+            upper[i] = if ulimit && hi > 1.0 { 1.0 } else { hi };
+        }
+    } else {
+        for i in 0..n {
+            let (p_i, s_raw) = (p[i], se[i]);
+            let se_i = effective_se(p_i, s_raw, logse);
+            let se2 = zval * se_i;
+            if p_i >= 0.0 && p_i.is_finite() && (p_i > 0.0 || s_raw == 0.0) && se2.abs() < 700.0 {
+                let f = upper[i];
+                lower[i] = p_i / f;
+                let hi = p_i * f;
+                upper[i] = if ulimit { r_pmin(hi, 1.0) } else { hi };
+            } else {
+                let (lo, hi) = log_band_fallback(p_i, se_i, zval, 1.0, ulimit);
+                lower[i] = lo;
+                upper[i] = hi;
+            }
+        }
+    }
+}
+
+fn fill_chunk(
+    p: &[f64],
+    se: &[f64],
+    selow: Option<&[f64]>,
+    logse: bool,
+    conf_type: ConfType,
+    zval: f64,
+    ulimit: bool,
+    lower: &mut [f64],
+    upper: &mut [f64],
+) {
+    if conf_type == ConfType::Log && selow.is_none() {
+        fill_log_no_selow(p, se, logse, zval, ulimit, lower, upper);
+        return;
+    }
+    for i in 0..p.len() {
+        let (p_i, s_raw) = (p[i], se[i]);
+        let scale = lower_scale(selow, i, s_raw);
+        let se_i = effective_se(p_i, s_raw, logse);
+        let (lo, hi) = match conf_type {
+            ConfType::Log => {
+                if se_i == 0.0 {
+                    (p_i, if ulimit { r_pmin(p_i, 1.0) } else { p_i })
+                } else {
+                    let se2 = zval * se_i;
+                    let lo_arg = se2 * scale;
+                    if p_i > 0.0 && p_i.is_finite() && se2.abs() < 700.0 && lo_arg.abs() < 700.0 {
+                        let hi = p_i * se2.exp();
+                        (
+                            p_i * (-lo_arg).exp(),
+                            if ulimit { r_pmin(hi, 1.0) } else { hi },
+                        )
+                    } else {
+                        log_band_fallback(p_i, se_i, zval, scale, ulimit)
+                    }
+                }
+            }
+            ConfType::Plain => {
+                let se2 = se_i * p_i * zval;
+                let hi = p_i + se2;
+                (
+                    r_pmax(p_i - se2 * scale, 0.0),
+                    if ulimit { r_pmin(hi, 1.0) } else { hi },
+                )
+            }
+            ConfType::LogLog => {
+                if se_i == 0.0 {
+                    (p_i, p_i)
+                } else {
+                    let xx = if p_i == 0.0 || p_i == 1.0 {
+                        f64::NAN
+                    } else {
+                        p_i
+                    };
+                    let log_xx = r_log(xx);
+                    let se2 = zval * se_i / log_xx;
+                    let base = r_log(-log_xx);
+                    (
+                        (-(base - se2 * scale).exp()).exp(),
+                        (-(base + se2).exp()).exp(),
+                    )
+                }
+            }
+            ConfType::Logit => {
+                if se_i == 0.0 {
+                    (p_i, p_i)
+                } else {
+                    let xx = if p_i == 0.0 { f64::NAN } else { p_i };
+                    let se2 = zval * se_i * (1.0 + xx / (1.0 - xx));
+                    let logit = r_log(p_i / (1.0 - p_i));
+                    (
+                        1.0 - 1.0 / (1.0 + (logit - se2 * scale).exp()),
+                        1.0 - 1.0 / (1.0 + (logit + se2).exp()),
+                    )
+                }
+            }
+            ConfType::Arcsin => {
+                let xx = if p_i == 0.0 { f64::NAN } else { p_i };
+                let se2 = 0.5 * zval * se_i * (xx / (1.0 - xx)).sqrt();
+                let angle = xx.sqrt().asin();
+                (
+                    r_pmax(angle - se2 * scale, 0.0).sin().powi(2),
+                    r_pmin(angle + se2, std::f64::consts::FRAC_PI_2)
+                        .sin()
+                        .powi(2),
+                )
+            }
+            ConfType::None => unreachable!("validated before dispatch"),
+        };
+        lower[i] = lo;
+        upper[i] = hi;
     }
 }
 
@@ -144,99 +333,36 @@ pub fn survfit_confint(
     }
     let zval = qnorm(1.0 - (1.0 - conf_int) / 2.0, true, false);
     let n = p.len();
-    let mut lower = Vec::with_capacity(n);
-    let mut upper = Vec::with_capacity(n);
-    for i in 0..n {
-        let p_i = p[i];
-        let scale = match selow {
-            Some(selow) if selow[i] != 0.0 => selow[i] / se[i],
-            _ => 1.0,
-        };
-        let se_i = if logse {
-            se[i]
-        } else if se[i] == 0.0 {
-            0.0
-        } else {
-            se[i] / p_i
-        };
-        let (lo, hi) = match conf_type {
-            ConfType::Plain => {
-                let se2 = se_i * p_i * zval;
-                let hi = p_i + se2;
-                (
-                    r_pmax(p_i - se2 * scale, 0.0),
-                    if ulimit { r_pmin(hi, 1.0) } else { hi },
-                )
-            }
-            ConfType::Log => {
-                let xx = if p_i == 0.0 { f64::NAN } else { p_i };
-                let se2 = zval * se_i;
-                let lo = if se_i == 0.0 {
-                    p_i
-                } else {
-                    (r_log(xx) - se2 * scale).exp()
-                };
-                let hi = if se_i == 0.0 {
-                    p_i
-                } else {
-                    (r_log(xx) + se2).exp()
-                };
-                (lo, if ulimit { r_pmin(hi, 1.0) } else { hi })
-            }
-            ConfType::LogLog => {
-                let xx = if p_i == 0.0 || p_i == 1.0 {
-                    f64::NAN
-                } else {
-                    p_i
-                };
-                let se2 = zval * se_i / r_log(xx);
-                let base = r_log(-r_log(xx));
-                let lo = if se_i == 0.0 {
-                    p_i
-                } else {
-                    (-(base - se2 * scale).exp()).exp()
-                };
-                let hi = if se_i == 0.0 {
-                    p_i
-                } else {
-                    (-(base + se2).exp()).exp()
-                };
-                (lo, hi)
-            }
-            ConfType::Logit => {
-                let xx = if p_i == 0.0 { f64::NAN } else { p_i };
-                let se2 = zval * se_i * (1.0 + xx / (1.0 - xx));
-                let logit = r_log(p_i / (1.0 - p_i));
-                let lo = if se_i == 0.0 {
-                    p_i
-                } else {
-                    1.0 - 1.0 / (1.0 + (logit - se2 * scale).exp())
-                };
-                let hi = if se_i == 0.0 {
-                    p_i
-                } else {
-                    1.0 - 1.0 / (1.0 + (logit + se2).exp())
-                };
-                (lo, hi)
-            }
-            ConfType::Arcsin => {
-                let xx = if p_i == 0.0 { f64::NAN } else { p_i };
-                let se2 = 0.5 * zval * se_i * (xx / (1.0 - xx)).sqrt();
-                let angle = xx.sqrt().asin();
-                (
-                    r_pmax(angle - se2 * scale, 0.0).sin().powi(2),
-                    r_pmin(angle + se2, std::f64::consts::FRAC_PI_2)
-                        .sin()
-                        .powi(2),
-                )
-            }
-            ConfType::None => {
-                return Err(SurvivalError::invalid_input("invalid conf.int type"));
-            }
-        };
-        lower.push(lo);
-        upper.push(hi);
+    let mut lower = vec![0.0; n];
+    let mut upper = vec![0.0; n];
+
+    if n >= PARALLEL_CONFINT_THRESHOLD && rayon::current_num_threads() > 1 {
+        let chunk_size = (n / (rayon::current_num_threads() * 2)).max(CONFINT_CHUNK);
+        lower
+            .par_chunks_mut(chunk_size)
+            .zip(upper.par_chunks_mut(chunk_size))
+            .enumerate()
+            .for_each(|(idx, (lo_chunk, hi_chunk))| {
+                let start = idx * chunk_size;
+                let end = start + lo_chunk.len();
+                fill_chunk(
+                    &p[start..end],
+                    &se[start..end],
+                    selow.map(|sl| &sl[start..end]),
+                    logse,
+                    conf_type,
+                    zval,
+                    ulimit,
+                    lo_chunk,
+                    hi_chunk,
+                );
+            });
+    } else {
+        fill_chunk(
+            p, se, selow, logse, conf_type, zval, ulimit, &mut lower, &mut upper,
+        );
     }
+
     Ok(ConfidenceBands { lower, upper })
 }
 
@@ -335,6 +461,44 @@ mod tests {
         assert_close(&out.upper, &[0.3959964, 0.695996398]);
         let out = survfit_confint(&[0.9], &[0.5], true, ConfType::Log, 0.95, None, false).unwrap();
         assert!(out.upper[0] > 1.0);
+    }
+
+    #[test]
+    fn log_fast_path_matches_exact_formula_for_large_and_edge_inputs() {
+        let n = PARALLEL_CONFINT_THRESHOLD + 123;
+        let mut p: Vec<f64> = (0..n).map(|i| (i + 1) as f64 / (n + 2) as f64).collect();
+        let mut se: Vec<f64> = (0..n).map(|i| 0.01 + (i % 50) as f64 * 0.005).collect();
+        p[0] = 0.0;
+        se[0] = 0.0;
+        p[1] = 0.0;
+        se[1] = 0.2;
+        p[2] = 1e-300;
+        se[2] = 500.0;
+        p[3] = f64::NAN;
+        se[3] = 0.1;
+        let zval = qnorm(0.975, true, false);
+        let out = survfit_confint(&p, &se, true, ConfType::Log, 0.95, None, true).unwrap();
+        for i in 0..n {
+            let (exp_lo, exp_hi) = log_band_fallback(p[i], se[i], zval, 1.0, true);
+            if exp_lo.is_nan() {
+                assert!(out.lower[i].is_nan(), "i={i}");
+            } else {
+                assert!(
+                    (out.lower[i] - exp_lo).abs() <= 1e-14 * exp_lo.abs().max(1e-300),
+                    "i={i}: {} != {exp_lo}",
+                    out.lower[i]
+                );
+            }
+            if exp_hi.is_nan() {
+                assert!(out.upper[i].is_nan(), "i={i}");
+            } else {
+                assert!(
+                    (out.upper[i] - exp_hi).abs() <= 1e-14 * exp_hi.abs().max(1e-300),
+                    "i={i}: {} != {exp_hi}",
+                    out.upper[i]
+                );
+            }
+        }
     }
 
     #[test]

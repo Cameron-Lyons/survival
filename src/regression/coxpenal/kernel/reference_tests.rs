@@ -860,7 +860,12 @@ fn compare(case: &Case, efron: bool, label: &str) -> Evaluation {
             &mut old.fdiag,
         );
         assert_bits(&format!("{label} loglik"), &[new.loglik], &[old.loglik]);
-        assert_bits(&format!("{label} u"), &new.u[nf..], &old.u[nf..]);
+        let score_check = if gram && case.has_tied_deaths() {
+            assert_close
+        } else {
+            assert_bits
+        };
+        score_check(&format!("{label} u"), &new.u[nf..], &old.u[nf..]);
         frailty_check(&format!("{label} frailty u"), &new.u[..nf], &old.u[..nf]);
         frailty_check(
             &format!("{label} fdiag"),

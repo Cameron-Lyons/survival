@@ -405,8 +405,9 @@ impl ContrastiveSurvNetwork {
 
     fn forward(&self, x: Tensor<2>, training: bool) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
         let embeddings = self.encoder.forward(x, training);
-        let projections = self.projection_head.forward(embeddings.clone(), training);
-        let predictions = self.survival_head.forward(embeddings.clone(), training);
+        let detached = embeddings.clone().detach();
+        let projections = self.projection_head.forward(detached.clone(), training);
+        let predictions = self.survival_head.forward(detached, training);
 
         (embeddings, projections, predictions)
     }
@@ -426,66 +427,63 @@ fn compute_contrastive_loss(
         return 0.0;
     }
 
+    let mut normed = vec![0.0f64; batch_size * projection_dim];
+    let mut valid_norm = vec![false; batch_size];
+    for i in 0..batch_size {
+        let src = &projections[i * projection_dim..(i + 1) * projection_dim];
+        let norm_sq: f64 = src.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        let norm = norm_sq.sqrt();
+        if norm > 1e-8 {
+            valid_norm[i] = true;
+            let inv_norm = 1.0 / norm;
+            let dst = &mut normed[i * projection_dim..(i + 1) * projection_dim];
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d = s as f64 * inv_norm;
+            }
+        }
+    }
+
+    let inv_temp = 1.0 / temperature;
     let mut loss = 0.0;
-    let mut n_pairs = 0;
 
     for i in 0..batch_size {
         let idx_i = batch_indices[i];
-        let proj_i: Vec<f32> = projections[i * projection_dim..(i + 1) * projection_dim].to_vec();
+        let ev_i = events[idx_i];
+        if ev_i <= 0 {
+            continue;
+        }
+        let t_i = times[idx_i];
+        let valid_i = valid_norm[i];
+        let pi = &normed[i * projection_dim..(i + 1) * projection_dim];
 
-        for j in 0..batch_size {
-            if i == j {
+        for j in (i + 1)..batch_size {
+            let idx_j = batch_indices[j];
+            let ev_j = events[idx_j];
+            if ev_j <= 0 {
                 continue;
             }
 
-            let idx_j = batch_indices[j];
-            let proj_j: Vec<f32> =
-                projections[j * projection_dim..(j + 1) * projection_dim].to_vec();
-
-            let similarity: f64 = proj_i
-                .iter()
-                .zip(proj_j.iter())
-                .map(|(&a, &b)| (a as f64) * (b as f64))
-                .sum();
-
-            let norm_i: f64 = proj_i
-                .iter()
-                .map(|&x| (x as f64).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            let norm_j: f64 = proj_j
-                .iter()
-                .map(|&x| (x as f64).powi(2))
-                .sum::<f64>()
-                .sqrt();
-
-            let cos_sim = if norm_i > 1e-8 && norm_j > 1e-8 {
-                similarity / (norm_i * norm_j)
+            let cos_sim = if valid_i && valid_norm[j] {
+                let pj = &normed[j * projection_dim..(j + 1) * projection_dim];
+                pi.iter().zip(pj.iter()).map(|(&a, &b)| a * b).sum::<f64>()
             } else {
                 0.0
             };
 
-            let time_diff = (times[idx_i] - times[idx_j]).abs();
-            let same_event = events[idx_i] == events[idx_j] && events[idx_i] > 0;
-            let both_uncensored = events[idx_i] > 0 && events[idx_j] > 0;
+            let time_diff = (t_i - times[idx_j]).abs();
+            let is_positive = ev_i == ev_j && time_diff < margin;
 
-            let is_positive = same_event && time_diff < margin;
-
-            if is_positive {
-                loss += (1.0 - cos_sim) / temperature;
-            } else if both_uncensored {
-                loss += (cos_sim + margin).max(0.0) / temperature;
-            }
-
-            n_pairs += 1;
+            let pair_loss = if is_positive {
+                (1.0 - cos_sim) * inv_temp
+            } else {
+                (cos_sim + margin).max(0.0) * inv_temp
+            };
+            loss += 2.0 * pair_loss;
         }
     }
 
-    if n_pairs > 0 {
-        loss / n_pairs as f64
-    } else {
-        0.0
-    }
+    let n_pairs = batch_size * (batch_size - 1);
+    loss / n_pairs as f64
 }
 
 fn compute_cox_loss(
@@ -634,8 +632,10 @@ fn fit_contrastive_surv_inner(
     let n_train = split.train_indices.len();
     let train_indices = split.train_indices;
 
-    let mut train_loss_history = Vec::new();
-    let mut val_loss_history = Vec::new();
+    let x_f32: Vec<f32> = x.iter().map(|&v| v as f32).collect();
+
+    let mut train_loss_history = Vec::with_capacity(config.n_epochs);
+    let mut val_loss_history = Vec::with_capacity(config.n_epochs);
     let mut early_stopping = EarlyStopping::new(config.early_stopping_patience);
 
     for _epoch in 0..config.n_epochs {
@@ -646,27 +646,27 @@ fn fit_contrastive_surv_inner(
 
         for batch_start in (0..n_train).step_by(config.batch_size) {
             let batch_end = (batch_start + config.batch_size).min(n_train);
-            let batch_indices: Vec<usize> = epoch_indices[batch_start..batch_end].to_vec();
+            let batch_indices = &epoch_indices[batch_start..batch_end];
             let batch_size = batch_indices.len();
 
-            let x_batch: Vec<f32> = batch_indices
-                .iter()
-                .flat_map(|&i| (0..n_features).map(move |j| x[i * n_features + j] as f32))
-                .collect();
+            let mut x_batch = Vec::with_capacity(batch_size * n_features);
+            for &i in batch_indices {
+                x_batch.extend_from_slice(&x_f32[i * n_features..(i + 1) * n_features]);
+            }
 
             let x_data = burn::tensor::TensorData::new(x_batch, [batch_size, n_features]);
             let x_tensor: Tensor<2> = Tensor::from_data(x_data, &device);
 
             let (embeddings, projections, predictions) = model.forward(x_tensor, true);
 
-            let proj_vec = tensor_to_vec_f32(projections.clone().without_autodiff());
-            let pred_vec = tensor_to_vec_f32(predictions.clone().without_autodiff());
+            let proj_vec = tensor_to_vec_f32(projections.without_autodiff());
+            let pred_vec = tensor_to_vec_f32(predictions.without_autodiff());
 
             let contrastive_loss = compute_contrastive_loss(
                 &proj_vec,
                 time,
                 event,
-                &batch_indices,
+                batch_indices,
                 config.temperature,
                 config.margin,
                 config.projection_dim,
@@ -674,13 +674,13 @@ fn fit_contrastive_surv_inner(
 
             let survival_loss = match config.survival_loss_type {
                 SurvivalLossType::CoxPartialLikelihood => {
-                    compute_cox_loss(&pred_vec, time, event, &batch_indices)
+                    compute_cox_loss(&pred_vec, time, event, batch_indices)
                 }
                 SurvivalLossType::RankingLoss => {
-                    compute_ranking_loss(&pred_vec, time, event, &batch_indices, 0.1)
+                    compute_ranking_loss(&pred_vec, time, event, batch_indices, 0.1)
                 }
                 SurvivalLossType::DiscreteHazard => {
-                    compute_cox_loss(&pred_vec, time, event, &batch_indices)
+                    compute_cox_loss(&pred_vec, time, event, batch_indices)
                 }
             };
 
@@ -857,13 +857,15 @@ mod tests {
 
     #[test]
     fn test_contrastive_loss() {
-        let projections = vec![1.0f32, 0.0, 0.0, 1.0, 0.5, 0.5];
-        let times = vec![1.0, 2.0, 3.0];
-        let events = vec![1, 1, 0];
+        let projections = vec![1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let times = vec![1.0, 1.2, 3.0];
+        let events = vec![1, 1, 1];
         let indices = vec![0, 1, 2];
 
-        let loss = compute_contrastive_loss(&projections, &times, &events, &indices, 0.1, 1.0, 2);
-        assert!(loss.is_finite());
+        // Pair (0,1): orthogonal positive -> (1 - 0)/0.1 = 10; pairs with zero-norm row 2: negative -> 0.5/0.1 = 5.
+        let loss = compute_contrastive_loss(&projections, &times, &events, &indices, 0.1, 0.5, 2);
+        let expected = (2.0 * 10.0 + 4.0 * 5.0) / 6.0;
+        assert!((loss - expected).abs() < 1e-12);
     }
 
     #[test]

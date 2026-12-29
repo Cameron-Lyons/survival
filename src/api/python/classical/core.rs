@@ -1,4 +1,5 @@
 use super::*;
+use crate::internal::numpy_utils::{extract_opt_vec_f64, extract_opt_vec_i32, extract_vec_f64};
 
 #[doc = " Sum rows by ascending integer group; squares returns error quadrature."]
 #[pyfunction(name = "grouped_sum")]
@@ -17,74 +18,66 @@ fn grouped_sum_py(
 #[doc = " `coxcount1`: risk sets of right-censored data for `tt()` terms."]
 #[pyfunction(name = "coxcount1")]
 #[pyo3(signature = (survival, strata=None))]
-fn coxcount1_py(survival: &SurvivalData, strata: Option<Vec<i32>>) -> PyResult<CoxCountOutput> {
-    Ok(crate::core::coxcount1(survival, strata.as_deref())?)
+fn coxcount1_py(
+    py: Python<'_>,
+    survival: &SurvivalData,
+    #[pyo3(from_py_with = extract_opt_vec_i32)] strata: Option<Vec<i32>>,
+) -> PyResult<CoxCountOutput> {
+    Ok(py.detach(|| crate::core::coxcount1(survival, strata.as_deref()))?)
 }
 
 #[doc = " `coxcount2`: risk sets of (start, stop] data for `tt()` terms."]
 #[pyfunction(name = "coxcount2")]
 #[pyo3(signature = (counting, strata=None))]
 fn coxcount2_py(
+    py: Python<'_>,
     counting: &CountingProcessData,
-    strata: Option<Vec<i32>>,
+    #[pyo3(from_py_with = extract_opt_vec_i32)] strata: Option<Vec<i32>>,
 ) -> PyResult<CoxCountOutput> {
-    Ok(crate::core::coxcount2(counting, strata.as_deref())?)
+    Ok(py.detach(|| crate::core::coxcount2(counting, strata.as_deref()))?)
 }
 
 #[doc = " The B-spline basis of a `pspline()` term."]
 #[pyfunction(name = "pspline_basis")]
 fn pspline_basis_py(
-    x: Vec<f64>,
+    py: Python<'_>,
+    #[pyo3(from_py_with = extract_vec_f64)] x: Vec<f64>,
     nterm: usize,
     degree: usize,
     boundary_knots: (f64, f64),
 ) -> PyResult<PsplineBasis> {
-    Ok(crate::core::pspline_basis(
-        &x,
-        nterm,
-        degree,
-        boundary_knots,
-    )?)
+    Ok(py.detach(|| crate::core::pspline_basis(&x, nterm, degree, boundary_knots))?)
 }
 
 #[doc = " R's `ns(x, df, knots, intercept, Boundary.knots)` natural spline basis."]
 #[pyfunction(name = "ns_basis")]
 #[pyo3(signature = (x, df=None, knots=None, intercept=false, boundary_knots=None))]
 fn ns_basis_py(
-    x: Vec<f64>,
+    py: Python<'_>,
+    #[pyo3(from_py_with = extract_vec_f64)] x: Vec<f64>,
     df: Option<usize>,
-    knots: Option<Vec<f64>>,
+    #[pyo3(from_py_with = extract_opt_vec_f64)] knots: Option<Vec<f64>>,
     intercept: bool,
     boundary_knots: Option<(f64, f64)>,
 ) -> PyResult<crate::core::SplineBasisResult> {
-    Ok(crate::core::ns_basis(
-        &x,
-        df,
-        knots.as_deref(),
-        intercept,
-        boundary_knots,
-    )?)
+    Ok(py.detach(|| crate::core::ns_basis(&x, df, knots.as_deref(), intercept, boundary_knots))?)
 }
 
 #[doc = " R's `bs(x, df, knots, degree, intercept, Boundary.knots)` B-spline basis."]
 #[pyfunction(name = "bs_basis")]
 #[pyo3(signature = (x, df=None, knots=None, degree=3, intercept=false, boundary_knots=None))]
 fn bs_basis_py(
-    x: Vec<f64>,
+    py: Python<'_>,
+    #[pyo3(from_py_with = extract_vec_f64)] x: Vec<f64>,
     df: Option<usize>,
-    knots: Option<Vec<f64>>,
+    #[pyo3(from_py_with = extract_opt_vec_f64)] knots: Option<Vec<f64>>,
     degree: usize,
     intercept: bool,
     boundary_knots: Option<(f64, f64)>,
 ) -> PyResult<crate::core::SplineBasisResult> {
-    Ok(crate::core::bs_basis(
-        &x,
-        df,
-        knots.as_deref(),
-        degree,
-        intercept,
-        boundary_knots,
-    )?)
+    Ok(py.detach(|| {
+        crate::core::bs_basis(&x, df, knots.as_deref(), degree, intercept, boundary_knots)
+    })?)
 }
 
 #[doc = " Rebuilds an object pickled by its class's `__reduce__` from the class"]

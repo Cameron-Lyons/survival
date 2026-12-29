@@ -1,6 +1,8 @@
 pub(crate) mod network_survival;
 pub(crate) mod spatial_frailty;
 
+pub(crate) use crate::causal::detach_gil as detach_if_python;
+
 pub use network_survival::{
     CentralityType, DiffusionSurvivalConfig, DiffusionSurvivalResult, NetworkHeterogeneityResult,
     NetworkSurvivalConfig, NetworkSurvivalResult, diffusion_survival_model,

@@ -1,4 +1,3 @@
-
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct SuperLandmarkResult {
@@ -33,196 +32,209 @@ pub fn super_landmark_model(
     horizon: f64,
     max_iter: usize,
 ) -> PyResult<SuperLandmarkResult> {
-    let n_subjects = event_time.len();
-    let n_landmarks = landmark_times.len();
+    crate::joint::detach_gil(move || {
+        let n_subjects = event_time.len();
+        let n_landmarks = landmark_times.len();
 
-    let mut all_coefs = Vec::new();
-    let mut all_ses = Vec::new();
-    let mut c_indices = Vec::new();
-    let mut brier_scores = Vec::new();
-    let mut n_at_risk_vec = Vec::new();
-    let mut n_events_vec = Vec::new();
+        type LandmarkFitOutput = (Vec<f64>, Vec<f64>, f64, f64, usize, usize);
+        let fit_one = |&lm: &f64| -> LandmarkFitOutput {
+            let mut eligible: Vec<usize> =
+                (0..n_subjects).filter(|&i| event_time[i] > lm).collect();
+            let n_eligible = eligible.len();
 
-    for &lm in &landmark_times {
-        let eligible: Vec<usize> = (0..n_subjects).filter(|&i| event_time[i] > lm).collect();
-        let n_eligible = eligible.len();
-        n_at_risk_vec.push(n_eligible);
+            if n_eligible < 20 {
+                return (
+                    vec![0.0; n_vars],
+                    vec![f64::INFINITY; n_vars],
+                    0.5,
+                    0.25,
+                    n_eligible,
+                    0,
+                );
+            }
 
-        if n_eligible < 20 {
-            all_coefs.push(vec![0.0; n_vars]);
-            all_ses.push(vec![f64::INFINITY; n_vars]);
-            c_indices.push(0.5);
-            brier_scores.push(0.25);
-            n_events_vec.push(0);
-            continue;
-        }
+            let cap = horizon - lm;
+            eligible.sort_by(|&a, &b| {
+                let ta = (event_time[a] - lm).min(cap);
+                let tb = (event_time[b] - lm).min(cap);
+                tb.total_cmp(&ta)
+            });
 
-        let lm_time: Vec<f64> = eligible
-            .iter()
-            .map(|&i| (event_time[i] - lm).min(horizon - lm))
-            .collect();
+            let mut lm_time = Vec::with_capacity(n_eligible);
+            let mut lm_status = Vec::with_capacity(n_eligible);
+            let mut lm_x = Vec::with_capacity(n_eligible * n_vars);
+            let mut n_events_lm = 0usize;
 
-        let lm_status: Vec<i32> = eligible
-            .iter()
-            .map(|&i| {
-                if event_time[i] <= horizon && event_status[i] == 1 {
+            for &i in &eligible {
+                lm_time.push((event_time[i] - lm).min(cap));
+                let st = if event_time[i] <= horizon && event_status[i] == 1 {
+                    n_events_lm += 1;
                     1
                 } else {
                     0
-                }
-            })
-            .collect();
-
-        let n_events_lm = lm_status.iter().filter(|&&s| s == 1).count();
-        n_events_vec.push(n_events_lm);
-
-        let lm_x: Vec<f64> = {
-            let mut result = Vec::with_capacity(n_eligible * n_vars);
-            for &i in &eligible {
-                for j in 0..n_vars {
-                    result.push(covariates[i * n_vars + j]);
-                }
+                };
+                lm_status.push(st);
+                lm_x.extend_from_slice(&covariates[i * n_vars..(i + 1) * n_vars]);
             }
-            result
-        };
 
-        let mut beta = vec![0.0; n_vars];
-        let mut info_diag = vec![0.0; n_vars];
-
-        for _ in 0..max_iter {
+            let mut beta = vec![0.0; n_vars];
+            let mut info_diag = vec![0.0; n_vars];
             let mut gradient = vec![0.0; n_vars];
             let mut hessian_diag = vec![0.0; n_vars];
-
-            let mut indices: Vec<usize> = (0..n_eligible).collect();
-            indices.sort_by(|&a, &b| {
-                lm_time[b].total_cmp(&lm_time[a])
-            });
-
-            let eta: Vec<f64> = (0..n_eligible)
-                .map(|i| {
-                    let mut e = 0.0;
-                    for j in 0..n_vars {
-                        e += lm_x[i * n_vars + j] * beta[j];
-                    }
-                    e.clamp(-700.0, 700.0)
-                })
-                .collect();
-
-            let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
-
-            let mut risk_sum = 0.0;
             let mut weighted_x = vec![0.0; n_vars];
             let mut weighted_x_sq = vec![0.0; n_vars];
 
-            for &i in &indices {
-                risk_sum += exp_eta[i];
-                for j in 0..n_vars {
-                    weighted_x[j] += exp_eta[i] * lm_x[i * n_vars + j];
-                    weighted_x_sq[j] += exp_eta[i] * lm_x[i * n_vars + j] * lm_x[i * n_vars + j];
+            for _ in 0..max_iter {
+                gradient.fill(0.0);
+                hessian_diag.fill(0.0);
+                weighted_x.fill(0.0);
+                weighted_x_sq.fill(0.0);
+
+                let mut risk_sum = 0.0;
+
+                for i in 0..n_eligible {
+                    let row = &lm_x[i * n_vars..(i + 1) * n_vars];
+                    let mut e = 0.0;
+                    for j in 0..n_vars {
+                        e += row[j] * beta[j];
+                    }
+                    let exp_e = e.clamp(-700.0, 700.0).exp();
+
+                    risk_sum += exp_e;
+                    for j in 0..n_vars {
+                        let xij = row[j];
+                        let wx = exp_e * xij;
+                        weighted_x[j] += wx;
+                        weighted_x_sq[j] += wx * xij;
+                    }
+
+                    if lm_status[i] == 1 && risk_sum > 0.0 {
+                        let inv_risk = 1.0 / risk_sum;
+                        for j in 0..n_vars {
+                            let x_bar = weighted_x[j] * inv_risk;
+                            let x_sq_bar = weighted_x_sq[j] * inv_risk;
+                            gradient[j] += row[j] - x_bar;
+                            hessian_diag[j] += x_sq_bar - x_bar * x_bar;
+                        }
+                    }
                 }
 
-                if lm_status[i] == 1 && risk_sum > 0.0 {
-                    for j in 0..n_vars {
-                        let x_bar = weighted_x[j] / risk_sum;
-                        let x_sq_bar = weighted_x_sq[j] / risk_sum;
-                        gradient[j] += lm_x[i * n_vars + j] - x_bar;
-                        hessian_diag[j] += x_sq_bar - x_bar * x_bar;
+                let mut max_delta = 0.0f64;
+                for j in 0..n_vars {
+                    if hessian_diag[j].abs() > 1e-10 {
+                        let old = beta[j];
+                        beta[j] = (old + gradient[j] / hessian_diag[j]).clamp(-10.0, 10.0);
+                        max_delta = max_delta.max((beta[j] - old).abs());
                     }
+                    info_diag[j] = hessian_diag[j];
+                }
+
+                if max_delta < 1e-12 {
+                    break;
                 }
             }
 
-            for j in 0..n_vars {
-                if hessian_diag[j].abs() > 1e-10 {
-                    beta[j] += gradient[j] / hessian_diag[j];
-                    beta[j] = beta[j].clamp(-10.0, 10.0);
+            let std_errs: Vec<f64> = info_diag
+                .iter()
+                .map(|&info| {
+                    if info > 1e-10 {
+                        (1.0 / info).sqrt()
+                    } else {
+                        f64::INFINITY
+                    }
+                })
+                .collect();
+
+            let mut risk_scores = Vec::with_capacity(n_eligible);
+            let mut brier = 0.0;
+            for i in 0..n_eligible {
+                let row = &lm_x[i * n_vars..(i + 1) * n_vars];
+                let mut eta = 0.0;
+                for j in 0..n_vars {
+                    eta += row[j] * beta[j];
                 }
-                info_diag[j] = hessian_diag[j];
+                risk_scores.push(eta);
+                let pred_surv = (-eta.exp() * 0.1).exp();
+                let outcome = if lm_status[i] == 1 { 0.0 } else { 1.0 };
+                let diff = pred_surv - outcome;
+                brier += diff * diff;
+            }
+
+            let c_idx = concordance_index_with_horizon(&risk_scores, &lm_time, &lm_status, None);
+            let brier_score = if n_eligible > 0 {
+                brier / n_eligible as f64
+            } else {
+                0.25
+            };
+
+            (beta, std_errs, c_idx, brier_score, n_eligible, n_events_lm)
+        };
+        let lm_work = n_landmarks
+            .saturating_mul(n_subjects)
+            .saturating_mul(n_vars.max(1));
+        let per_lm: Vec<LandmarkFitOutput> = if n_landmarks > 1 && lm_work >= 4_096 {
+            landmark_times.par_iter().map(fit_one).collect()
+        } else {
+            landmark_times.iter().map(fit_one).collect()
+        };
+
+        let mut all_coefs = Vec::with_capacity(n_landmarks);
+        let mut all_ses = Vec::with_capacity(n_landmarks);
+        let mut c_indices = Vec::with_capacity(n_landmarks);
+        let mut brier_scores = Vec::with_capacity(n_landmarks);
+        let mut n_at_risk_vec = Vec::with_capacity(n_landmarks);
+        let mut n_events_vec = Vec::with_capacity(n_landmarks);
+
+        for (beta, ses, c_idx, brier, n_at_risk, n_events) in per_lm {
+            all_coefs.push(beta);
+            all_ses.push(ses);
+            c_indices.push(c_idx);
+            brier_scores.push(brier);
+            n_at_risk_vec.push(n_at_risk);
+            n_events_vec.push(n_events);
+        }
+
+        let mut pooled_coef = vec![0.0; n_vars];
+        let mut pooled_weights = vec![0.0; n_vars];
+
+        for lm_idx in 0..n_landmarks {
+            for j in 0..n_vars {
+                let se = all_ses[lm_idx][j];
+                if se.is_finite() && se > 1e-10 {
+                    let weight = 1.0 / (se * se);
+                    pooled_coef[j] += weight * all_coefs[lm_idx][j];
+                    pooled_weights[j] += weight;
+                }
             }
         }
 
-        let std_errs: Vec<f64> = info_diag
+        for j in 0..n_vars {
+            if pooled_weights[j] > 0.0 {
+                pooled_coef[j] /= pooled_weights[j];
+            }
+        }
+
+        let pooled_se: Vec<f64> = pooled_weights
             .iter()
-            .map(|&info| {
-                if info > 1e-10 {
-                    (1.0 / info).sqrt()
+            .map(|&w| {
+                if w > 0.0 {
+                    (1.0 / w).sqrt()
                 } else {
                     f64::INFINITY
                 }
             })
             .collect();
 
-        let c_idx = compute_concordance(&lm_time, &lm_status, &lm_x, n_eligible, n_vars, &beta);
-
-        let risk_scores: Vec<f64> = (0..n_eligible)
-            .map(|i| {
-                let mut eta = 0.0;
-                for j in 0..n_vars {
-                    eta += lm_x[i * n_vars + j] * beta[j];
-                }
-                eta
-            })
-            .collect();
-
-        let pred_surv: Vec<f64> = risk_scores
-            .iter()
-            .map(|&r| (-r.exp() * 0.1).exp())
-            .collect();
-
-        let mut brier = 0.0;
-        let mut brier_n = 0.0;
-        for i in 0..n_eligible {
-            let outcome = if lm_status[i] == 1 { 0.0 } else { 1.0 };
-            brier += (pred_surv[i] - outcome).powi(2);
-            brier_n += 1.0;
-        }
-        let brier_score = if brier_n > 0.0 { brier / brier_n } else { 0.25 };
-
-        all_coefs.push(beta);
-        all_ses.push(std_errs);
-        c_indices.push(c_idx);
-        brier_scores.push(brier_score);
-    }
-
-    let mut pooled_coef = vec![0.0; n_vars];
-    let mut pooled_weights = vec![0.0; n_vars];
-
-    for lm_idx in 0..n_landmarks {
-        for j in 0..n_vars {
-            let se = all_ses[lm_idx][j];
-            if se.is_finite() && se > 1e-10 {
-                let weight = 1.0 / (se * se);
-                pooled_coef[j] += weight * all_coefs[lm_idx][j];
-                pooled_weights[j] += weight;
-            }
-        }
-    }
-
-    for j in 0..n_vars {
-        if pooled_weights[j] > 0.0 {
-            pooled_coef[j] /= pooled_weights[j];
-        }
-    }
-
-    let pooled_se: Vec<f64> = pooled_weights
-        .iter()
-        .map(|&w| {
-            if w > 0.0 {
-                (1.0 / w).sqrt()
-            } else {
-                f64::INFINITY
-            }
+        Ok(SuperLandmarkResult {
+            landmark_times,
+            coefficients: all_coefs,
+            std_errors: all_ses,
+            c_indices,
+            brier_scores,
+            n_at_risk: n_at_risk_vec,
+            n_events: n_events_vec,
+            pooled_coef,
+            pooled_se,
         })
-        .collect();
-
-    Ok(SuperLandmarkResult {
-        landmark_times,
-        coefficients: all_coefs,
-        std_errors: all_ses,
-        c_indices,
-        brier_scores,
-        n_at_risk: n_at_risk_vec,
-        n_events: n_events_vec,
-        pooled_coef,
-        pooled_se,
     })
 }

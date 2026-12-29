@@ -9,6 +9,22 @@ pub(crate) mod standardization;
 pub(crate) mod target_trial;
 pub(crate) mod tmle;
 
+#[cfg(feature = "python")]
+#[inline]
+pub(crate) fn detach_gil<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    let mut f = Some(f);
+    match pyo3::Python::try_attach(|py| py.detach(|| (f.take().unwrap())())) {
+        Some(result) => result,
+        None => (f.take().unwrap())(),
+    }
+}
+
+#[cfg(not(feature = "python"))]
+#[inline]
+pub(crate) fn detach_gil<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
+
 pub use causal_forest::{
     CausalForestConfig, CausalForestResult, CausalForestSurvival, causal_forest_survival,
 };

@@ -316,19 +316,31 @@ def test_strata_labels_read_the_levels_once(monkeypatch):
 
     monkeypatch.setattr(r_surv._core, "strata", counting)
     ids = np.repeat(np.arange(500), 2)
+    grp = np.tile([0, 1], 500)
+    # Single-column numeric strata take the NumPy fast path without calling _core.strata.
     factor = r.strata(ids)
     assert len(factor.levels) == 500
     assert factor.labels[:3] == ["v1=0", "v1=0", "v1=1"]
+    assert factor.counts == [2] * 500
+    assert len(reads) == 0
+    # Multi-column strata use _core.strata and read its levels getter once.
+    multi = r.strata(ids, grp)
+    assert len(multi.levels) == 1000
+    assert multi.labels[:3] == ["v1=0, v2=0", "v1=0, v2=1", "v1=1, v2=0"]
     assert len(reads) == 1
     reads.clear()
     data = {
         "time": np.arange(1.0, 1001.0),
         "status": np.tile([1, 1, 0, 1], 250),
-        "grp": np.tile([0, 1], 500),
+        "grp": grp,
         "gg": ids,
+        "hh": np.tile([0, 0, 1, 1], 250),
     }
-    r.survdiff("Surv(time, status) ~ grp + strata(gg)", data)
-    assert len(reads) == 2
+    single_diff = r.survdiff("Surv(time, status) ~ grp + strata(gg)", data)
+    assert single_diff.n == [500, 500]
+    assert len(reads) == 0
+    r.survdiff("Surv(time, status) ~ grp + strata(gg, hh)", data)
+    assert len(reads) == 1
 
 
 def test_grouping_by_a_strata_term_keeps_its_level_order():

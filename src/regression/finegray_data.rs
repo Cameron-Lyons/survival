@@ -3,6 +3,7 @@ use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::numpy_utils::{BoolVec, FloatVec};
 use crate::internal::validation::validate_finite;
 use pyo3::prelude::*;
+use rayon::prelude::*;
 
 #[doc = " The expanded data; every vector has one entry per output row."]
 #[derive(Debug, Clone)]
@@ -145,6 +146,44 @@ impl FineGrayOutput {
     }
 }
 
+#[inline]
+fn find_cut_hinted(ctime: &[f64], stop: f64, prev_cut: usize) -> usize {
+    let ncut = ctime.len();
+    if prev_cut < ncut {
+        if ctime[prev_cut] >= stop {
+            if prev_cut == 0 || ctime[prev_cut - 1] < stop {
+                return prev_cut;
+            }
+        } else {
+            let next = prev_cut + 1;
+            if next == ncut || ctime[next] >= stop {
+                return next;
+            }
+        }
+    }
+    ctime.partition_point(|&v| v < stop)
+}
+
+#[inline]
+fn write_weights_exact(dst: &mut [f64], numerators: &[f64], denom: f64) {
+    if denom == 1.0 {
+        dst.copy_from_slice(numerators);
+    } else {
+        for (out, &num) in dst.iter_mut().zip(numerators.iter()) {
+            *out = num / denom;
+        }
+    }
+}
+
+#[inline]
+fn extend_weights_exact(dst: &mut Vec<f64>, numerators: &[f64], denom: f64) {
+    if denom == 1.0 {
+        dst.extend_from_slice(numerators);
+    } else {
+        dst.extend(numerators.iter().map(|&num| num / denom));
+    }
+}
+
 pub fn finegray(
     tstart: &[f64],
     tstop: &[f64],
@@ -154,35 +193,135 @@ pub fn finegray(
     keep: &[bool],
 ) -> SurvivalResult<FineGrayOutput> {
     validate_finegray_inputs(tstart, tstop, ctime, cprob, extend, keep)?;
+    let n = tstart.len();
     let ncut = ctime.len();
-    let kept: Vec<usize> = (0..ncut).filter(|&idx| keep[idx]).collect();
-    let plans: Vec<(usize, usize)> = tstop
-        .iter()
-        .zip(extend)
-        .map(|(&stop, &extended)| {
-            if extended {
-                let cut = ctime.partition_point(|&time| time < stop);
-                (cut, kept.partition_point(|&idx| idx <= cut))
-            } else {
-                (ncut, kept.len())
-            }
-        })
-        .collect();
-    if plans
-        .iter()
-        .any(|&(cut, first_kept)| first_kept < kept.len() && cprob[cut] == 0.0)
-    {
-        return Err(SurvivalError::invalid_input(
-            "censoring probability is zero before a selected event",
-        ));
+
+    if n == 0 {
+        return Ok(FineGrayOutput {
+            row: Vec::new(),
+            start: Vec::new(),
+            end: Vec::new(),
+            wt: Vec::new(),
+            add: Vec::new(),
+        });
     }
-    let total = plans
-        .iter()
-        .try_fold(tstart.len(), |total, &(_, first_kept)| {
-            total.checked_add(kept.len() - first_kept).ok_or_else(|| {
-                SurvivalError::invalid_input("expanded row count exceeds addressable memory")
-            })
-        })?;
+
+    // Fast path when every cut is kept: avoids allocating `kept` and intermediate gather buffers,
+    // and copies directly from contiguous slices of `ctime` and `cprob`.
+    if ncut > 0 && keep.iter().all(|&k| k) {
+        return finegray_all_kept(tstart, tstop, ctime, cprob, extend);
+    }
+
+    let mut kept = Vec::new();
+    let mut base = 0usize;
+    for chunk in keep.chunks(64) {
+        if chunk.iter().any(|&k| k) {
+            for (off, &k) in chunk.iter().enumerate() {
+                if k {
+                    kept.push(base + off);
+                }
+            }
+        }
+        base += chunk.len();
+    }
+    let n_kept = kept.len();
+
+    if n_kept == 0 {
+        let mut end = Vec::with_capacity(n);
+        let mut prev_cut = 0usize;
+        for (&stop, &extended) in tstop.iter().zip(extend.iter()) {
+            if extended {
+                let cut = find_cut_hinted(ctime, stop, prev_cut);
+                prev_cut = cut;
+                end.push(if cut == ncut { stop } else { ctime[cut] });
+            } else {
+                end.push(stop);
+            }
+        }
+        return Ok(FineGrayOutput {
+            row: (1..=n).collect(),
+            start: tstart.to_vec(),
+            end,
+            wt: vec![1.0; n],
+            add: vec![0; n],
+        });
+    } else if n_kept == 1 {
+        return finegray_single_kept(tstart, tstop, ctime, cprob, extend, kept[0]);
+    }
+
+    let mut plans: Vec<(usize, usize)> = Vec::with_capacity(n);
+    let mut total = n;
+    let mut prev_cut = 0usize;
+
+    // General multi-kept-cut path.
+    let mut expanding_rows = 0usize;
+    for (&stop, &extended) in tstop.iter().zip(extend.iter()) {
+        if extended {
+            let cut = find_cut_hinted(ctime, stop, prev_cut);
+            prev_cut = cut;
+            let first_kept = kept.partition_point(|&k| k <= cut);
+            if first_kept < n_kept {
+                if cprob[cut] == 0.0 {
+                    return Err(SurvivalError::invalid_input(
+                        "censoring probability is zero before a selected event",
+                    ));
+                }
+                expanding_rows += 1;
+                total = total.checked_add(n_kept - first_kept).ok_or_else(|| {
+                    SurvivalError::invalid_input("expanded row count exceeds addressable memory")
+                })?;
+            }
+            plans.push((cut, first_kept));
+        } else {
+            plans.push((ncut, n_kept));
+        }
+    }
+
+    // Pre-extract kept slices so every expanded row fills via contiguous memcpy / vectorized div.
+    let mut kept_start = Vec::with_capacity(n_kept);
+    let mut kept_end = Vec::with_capacity(n_kept);
+    let mut kept_cprob = Vec::with_capacity(n_kept);
+    for &idx in &kept {
+        kept_start.push(if idx > 0 { ctime[idx - 1] } else { 0.0 });
+        kept_end.push(ctime[idx]);
+        kept_cprob.push(cprob[idx]);
+    }
+
+    Ok(fill_finegray(
+        tstart,
+        tstop,
+        ctime,
+        cprob,
+        &plans,
+        &kept_start,
+        &kept_end,
+        &kept_cprob,
+        total,
+        expanding_rows,
+    ))
+}
+
+fn fill_finegray(
+    tstart: &[f64],
+    tstop: &[f64],
+    ctime: &[f64],
+    cprob: &[f64],
+    plans: &[(usize, usize)],
+    kept_start: &[f64],
+    kept_end: &[f64],
+    kept_cprob: &[f64],
+    total: usize,
+    expanding_rows: usize,
+) -> FineGrayOutput {
+    const PARALLEL_TOTAL_THRESHOLD: usize = 262_144;
+    if total >= PARALLEL_TOTAL_THRESHOLD && expanding_rows >= 32 {
+        return fill_finegray_parallel(
+            tstart, tstop, ctime, cprob, plans, kept_start, kept_end, kept_cprob, total,
+        );
+    }
+
+    let ncut = ctime.len();
+    let n_kept = kept_cprob.len();
     let mut out = FineGrayOutput {
         row: Vec::with_capacity(total),
         start: Vec::with_capacity(total),
@@ -191,24 +330,340 @@ pub fn finegray(
         add: Vec::with_capacity(total),
     };
     for (i, &(cut, first_kept)) in plans.iter().enumerate() {
-        out.row.push(i + 1);
+        let row_id = i + 1;
+        let n_add = n_kept - first_kept;
+        out.row.resize(out.row.len() + 1 + n_add, row_id);
         out.start.push(tstart[i]);
         out.wt.push(1.0);
-        out.add.push(0);
+        out.add.extend(0..=n_add);
         if cut == ncut {
             out.end.push(tstop[i]);
             continue;
         }
         out.end.push(ctime[cut]);
-        for (iadd, &idx) in kept[first_kept..].iter().enumerate() {
-            out.row.push(i + 1);
-            out.start.push(ctime[idx - 1]);
-            out.end.push(ctime[idx]);
-            out.wt.push(cprob[idx] / cprob[cut]);
-            out.add.push(iadd + 1);
+        if n_add > 0 {
+            out.start.extend_from_slice(&kept_start[first_kept..]);
+            out.end.extend_from_slice(&kept_end[first_kept..]);
+            extend_weights_exact(&mut out.wt, &kept_cprob[first_kept..], cprob[cut]);
+        }
+    }
+    out
+}
+
+fn finegray_single_kept(
+    tstart: &[f64],
+    tstop: &[f64],
+    ctime: &[f64],
+    cprob: &[f64],
+    extend: &[bool],
+    only_kept: usize,
+) -> SurvivalResult<FineGrayOutput> {
+    let n = tstart.len();
+    let ncut = ctime.len();
+    let mut cuts = Vec::with_capacity(n);
+    let mut total = n;
+    let mut prev_cut = 0usize;
+    let mut all_unit_denom = true;
+
+    for (&stop, &extended) in tstop.iter().zip(extend.iter()) {
+        if extended {
+            let cut = find_cut_hinted(ctime, stop, prev_cut);
+            prev_cut = cut;
+            if cut < only_kept {
+                let denom = cprob[cut];
+                if denom == 0.0 {
+                    return Err(SurvivalError::invalid_input(
+                        "censoring probability is zero before a selected event",
+                    ));
+                }
+                if denom != 1.0 {
+                    all_unit_denom = false;
+                }
+                total = total.checked_add(1).ok_or_else(|| {
+                    SurvivalError::invalid_input("expanded row count exceeds addressable memory")
+                })?;
+            }
+            cuts.push(cut);
+        } else {
+            cuts.push(ncut);
+        }
+    }
+
+    let kept_start = if only_kept > 0 {
+        ctime[only_kept - 1]
+    } else {
+        0.0
+    };
+    let kept_end = ctime[only_kept];
+    let kept_cprob = cprob[only_kept];
+
+    // Fast branchless path when every input row expands by exactly one kept interval.
+    if total == n.saturating_mul(2) {
+        let mut row = vec![0usize; total];
+        for (i, pair) in row.chunks_exact_mut(2).enumerate() {
+            let id = i + 1;
+            pair[0] = id;
+            pair[1] = id;
+        }
+
+        let mut start = vec![0.0f64; total];
+        for (pair, &s) in start.chunks_exact_mut(2).zip(tstart.iter()) {
+            pair[0] = s;
+            pair[1] = kept_start;
+        }
+
+        let mut end = vec![0.0f64; total];
+        for (pair, &cut) in end.chunks_exact_mut(2).zip(cuts.iter()) {
+            pair[0] = ctime[cut];
+            pair[1] = kept_end;
+        }
+
+        let mut wt = vec![0.0f64; total];
+        if all_unit_denom {
+            for pair in wt.chunks_exact_mut(2) {
+                pair[0] = 1.0;
+                pair[1] = kept_cprob;
+            }
+        } else {
+            for (pair, &cut) in wt.chunks_exact_mut(2).zip(cuts.iter()) {
+                let denom = cprob[cut];
+                pair[0] = 1.0;
+                pair[1] = if denom == 1.0 {
+                    kept_cprob
+                } else {
+                    kept_cprob / denom
+                };
+            }
+        }
+
+        let mut add = vec![0usize; total];
+        for pair in add.chunks_exact_mut(2) {
+            pair[0] = 0;
+            pair[1] = 1;
+        }
+
+        return Ok(FineGrayOutput {
+            row,
+            start,
+            end,
+            wt,
+            add,
+        });
+    }
+
+    let plans: Vec<(usize, usize)> = cuts
+        .iter()
+        .map(|&cut| (cut, usize::from(cut >= only_kept)))
+        .collect();
+    Ok(fill_finegray(
+        tstart,
+        tstop,
+        ctime,
+        cprob,
+        &plans,
+        &[kept_start],
+        &[kept_end],
+        &[kept_cprob],
+        total,
+        total - n,
+    ))
+}
+
+fn finegray_all_kept(
+    tstart: &[f64],
+    tstop: &[f64],
+    ctime: &[f64],
+    cprob: &[f64],
+    extend: &[bool],
+) -> SurvivalResult<FineGrayOutput> {
+    let n = tstart.len();
+    let ncut = ctime.len();
+    let mut cuts = Vec::with_capacity(n);
+    let mut total = n;
+    let mut expanding_rows = 0usize;
+    let mut prev_cut = 0usize;
+
+    for (&stop, &extended) in tstop.iter().zip(extend.iter()) {
+        if extended {
+            let cut = find_cut_hinted(ctime, stop, prev_cut);
+            prev_cut = cut;
+            if cut + 1 < ncut {
+                if cprob[cut] == 0.0 {
+                    return Err(SurvivalError::invalid_input(
+                        "censoring probability is zero before a selected event",
+                    ));
+                }
+                expanding_rows += 1;
+                total = total.checked_add(ncut - 1 - cut).ok_or_else(|| {
+                    SurvivalError::invalid_input("expanded row count exceeds addressable memory")
+                })?;
+            }
+            cuts.push(cut);
+        } else {
+            cuts.push(ncut);
+        }
+    }
+
+    const PARALLEL_TOTAL_THRESHOLD: usize = 262_144;
+    if total >= PARALLEL_TOTAL_THRESHOLD && expanding_rows >= 32 {
+        let plans: Vec<(usize, usize)> =
+            cuts.iter().map(|&cut| (cut, (cut + 1).min(ncut))).collect();
+        let mut kept_start = Vec::with_capacity(ncut);
+        kept_start.push(0.0);
+        kept_start.extend_from_slice(&ctime[..ncut - 1]);
+        return Ok(fill_finegray_parallel(
+            tstart,
+            tstop,
+            ctime,
+            cprob,
+            &plans,
+            &kept_start,
+            ctime,
+            cprob,
+            total,
+        ));
+    }
+
+    let mut out = FineGrayOutput {
+        row: Vec::with_capacity(total),
+        start: Vec::with_capacity(total),
+        end: Vec::with_capacity(total),
+        wt: Vec::with_capacity(total),
+        add: Vec::with_capacity(total),
+    };
+    for (i, &cut) in cuts.iter().enumerate() {
+        let row_id = i + 1;
+        if cut == ncut {
+            out.row.push(row_id);
+            out.start.push(tstart[i]);
+            out.end.push(tstop[i]);
+            out.wt.push(1.0);
+            out.add.push(0);
+            continue;
+        }
+        let n_add = ncut - 1 - cut;
+        out.row.resize(out.row.len() + 1 + n_add, row_id);
+        out.start.push(tstart[i]);
+        out.end.extend_from_slice(&ctime[cut..ncut]);
+        out.wt.push(1.0);
+        out.add.extend(0..=n_add);
+        if n_add > 0 {
+            out.start.extend_from_slice(&ctime[cut..ncut - 1]);
+            extend_weights_exact(&mut out.wt, &cprob[cut + 1..ncut], cprob[cut]);
         }
     }
     Ok(out)
+}
+
+fn split_mut_chunks<'a, T>(mut slice: &'a mut [T], lens: &[usize]) -> Vec<&'a mut [T]> {
+    let mut out = Vec::with_capacity(lens.len());
+    for &len in lens {
+        let (head, tail) = slice.split_at_mut(len);
+        out.push(head);
+        slice = tail;
+    }
+    out
+}
+
+fn fill_finegray_parallel(
+    tstart: &[f64],
+    tstop: &[f64],
+    ctime: &[f64],
+    cprob: &[f64],
+    plans: &[(usize, usize)],
+    kept_start: &[f64],
+    kept_end: &[f64],
+    kept_cprob: &[f64],
+    total: usize,
+) -> FineGrayOutput {
+    let n = plans.len();
+    let ncut = ctime.len();
+    let n_kept = kept_cprob.len();
+
+    let mut offsets = Vec::with_capacity(n + 1);
+    let mut acc = 0usize;
+    offsets.push(0);
+    for &(_, first_kept) in plans {
+        acc += 1 + (n_kept - first_kept);
+        offsets.push(acc);
+    }
+
+    let n_threads = rayon::current_num_threads().max(1);
+    let target_chunk = total.div_ceil(n_threads * 2).max(4096);
+    let mut row_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut chunk_lens: Vec<usize> = Vec::new();
+    let mut r_start = 0usize;
+    while r_start < n {
+        let base_out = offsets[r_start];
+        let mut r_end = r_start + 1;
+        while r_end < n && offsets[r_end] - base_out < target_chunk {
+            r_end += 1;
+        }
+        row_ranges.push((r_start, r_end));
+        chunk_lens.push(offsets[r_end] - base_out);
+        r_start = r_end;
+    }
+
+    let mut row = vec![0usize; total];
+    let mut start = vec![0.0f64; total];
+    let mut end = vec![0.0f64; total];
+    let mut wt = vec![0.0f64; total];
+    let mut add = vec![0usize; total];
+
+    let mut row_slices = split_mut_chunks(&mut row, &chunk_lens);
+    let mut start_slices = split_mut_chunks(&mut start, &chunk_lens);
+    let mut end_slices = split_mut_chunks(&mut end, &chunk_lens);
+    let mut wt_slices = split_mut_chunks(&mut wt, &chunk_lens);
+    let mut add_slices = split_mut_chunks(&mut add, &chunk_lens);
+
+    row_ranges
+        .par_iter()
+        .zip(row_slices.par_iter_mut())
+        .zip(start_slices.par_iter_mut())
+        .zip(end_slices.par_iter_mut())
+        .zip(wt_slices.par_iter_mut())
+        .zip(add_slices.par_iter_mut())
+        .for_each(|(((((&(rs, re), r_out), s_out), e_out), w_out), a_out)| {
+            let mut pos = 0usize;
+            for i in rs..re {
+                let (cut, first_kept) = plans[i];
+                let n_add = n_kept - first_kept;
+                let span = 1 + n_add;
+                r_out[pos..pos + span].fill(i + 1);
+                s_out[pos] = tstart[i];
+                w_out[pos] = 1.0;
+                a_out[pos] = 0;
+                if cut == ncut {
+                    e_out[pos] = tstop[i];
+                    pos += 1;
+                    continue;
+                }
+                e_out[pos] = ctime[cut];
+                if n_add > 0 {
+                    let add_start = pos + 1;
+                    let add_end = pos + span;
+                    s_out[add_start..add_end].copy_from_slice(&kept_start[first_kept..]);
+                    e_out[add_start..add_end].copy_from_slice(&kept_end[first_kept..]);
+                    write_weights_exact(
+                        &mut w_out[add_start..add_end],
+                        &kept_cprob[first_kept..],
+                        cprob[cut],
+                    );
+                    for (k, dst) in a_out[add_start..add_end].iter_mut().enumerate() {
+                        *dst = k + 1;
+                    }
+                }
+                pos += span;
+            }
+        });
+
+    FineGrayOutput {
+        row,
+        start,
+        end,
+        wt,
+        add,
+    }
 }
 
 fn validate_finegray_inputs(
@@ -227,13 +682,19 @@ fn validate_finegray_inputs(
             )));
         }
     }
-    validate_finite(tstart, "tstart")?;
-    validate_finite(tstop, "tstop")?;
-    if let Some(idx) = (0..n).find(|&idx| tstart[idx] > tstop[idx]) {
-        return Err(SurvivalError::invalid_input(format!(
-            "tstart value {} exceeds tstop value {} at index {idx}",
-            tstart[idx], tstop[idx]
-        )));
+    if !tstart
+        .iter()
+        .zip(tstop.iter())
+        .all(|(&s, &e)| s.is_finite() && e.is_finite() && s <= e)
+    {
+        validate_finite(tstart, "tstart")?;
+        validate_finite(tstop, "tstop")?;
+        if let Some(idx) = (0..n).find(|&idx| tstart[idx] > tstop[idx]) {
+            return Err(SurvivalError::invalid_input(format!(
+                "tstart value {} exceeds tstop value {} at index {idx}",
+                tstart[idx], tstop[idx]
+            )));
+        }
     }
     let ncut = ctime.len();
     for (name, len) in [("cprob", cprob.len()), ("keep", keep.len())] {
@@ -243,18 +704,29 @@ fn validate_finegray_inputs(
             )));
         }
     }
-    validate_finite(ctime, "ctime")?;
-    if ctime.windows(2).any(|pair| pair[1] < pair[0]) {
-        return Err(SurvivalError::invalid_input(
-            "ctime must be sorted in nondecreasing order",
-        ));
+    let ctime_ok = if ncut == 0 {
+        true
+    } else {
+        ctime[0].is_finite()
+            && ctime[ncut - 1].is_finite()
+            && ctime.windows(2).all(|pair| pair[0] <= pair[1])
+    };
+    if !ctime_ok {
+        validate_finite(ctime, "ctime")?;
+        if ctime.windows(2).any(|pair| pair[1] < pair[0]) {
+            return Err(SurvivalError::invalid_input(
+                "ctime must be sorted in nondecreasing order",
+            ));
+        }
     }
-    validate_finite(cprob, "cprob")?;
-    if let Some(idx) = cprob.iter().position(|p| !(0.0..=1.0).contains(p)) {
-        return Err(SurvivalError::invalid_input(format!(
-            "cprob must contain values in [0, 1]; found {} at index {idx}",
-            cprob[idx]
-        )));
+    if !cprob.iter().all(|p| (0.0..=1.0).contains(p)) {
+        validate_finite(cprob, "cprob")?;
+        if let Some(idx) = cprob.iter().position(|p| !(0.0..=1.0).contains(p)) {
+            return Err(SurvivalError::invalid_input(format!(
+                "cprob must contain values in [0, 1]; found {} at index {idx}",
+                cprob[idx]
+            )));
+        }
     }
     Ok(())
 }
@@ -569,5 +1041,42 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("probability is zero"));
+    }
+
+    #[test]
+    fn test_finegray_parallel_and_unit_denom_match_naive_bitwise() {
+        // Exercises parallel fill path (total >= 262_144) with non-trivial cprob ratios and
+        // verifies exact `.to_bits()` parity against the naive reference.
+        let n = 1200usize;
+        let ncut = 600usize;
+        let ctime: Vec<f64> = (0..ncut).map(|i| (i + 1) as f64).collect();
+        let cprob: Vec<f64> = (0..ncut)
+            .map(|i| {
+                if i == 0 {
+                    1.0
+                } else {
+                    1.0 / (1.0 + 0.003 * i as f64)
+                }
+            })
+            .collect();
+        let keep: Vec<bool> = (0..ncut).map(|i| i % 2 == 1).collect();
+        let tstart = vec![0.0; n];
+        let tstop: Vec<f64> = (0..n).map(|i| ((i * 7) % 100) as f64 + 0.5).collect();
+        let extend: Vec<bool> = (0..n).map(|i| i % 9 != 0).collect();
+
+        let actual = finegray(&tstart, &tstop, &ctime, &cprob, &extend, &keep).unwrap();
+        assert!(actual.row.len() >= 262_144);
+        let expected = compute_finegray_naive(&tstart, &tstop, &ctime, &cprob, &extend, &keep);
+        assert_output_eq(&actual, &expected);
+
+        // Also test all_kept parallel path and -0.0 / 1.0 bitwise identity.
+        let keep_all = vec![true; ncut];
+        let mut cprob_neg_zero = cprob.clone();
+        cprob_neg_zero[ncut - 1] = -0.0;
+        let actual_all =
+            finegray(&tstart, &tstop, &ctime, &cprob_neg_zero, &extend, &keep_all).unwrap();
+        let expected_all =
+            compute_finegray_naive(&tstart, &tstop, &ctime, &cprob_neg_zero, &extend, &keep_all);
+        assert_output_eq(&actual_all, &expected_all);
     }
 }

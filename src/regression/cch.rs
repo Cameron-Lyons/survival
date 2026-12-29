@@ -1,12 +1,13 @@
+use crate::constants::{COX_CONVERGENCE_TOLERANCE, COX_RANK_TOLERANCE};
+use crate::core::strata_order::{DenseGroups, validate_intervals, weighted_rowsum};
 use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::matrix::matrix_rows;
 #[cfg(feature = "python")]
 use crate::internal::numpy_utils::{FloatMatrix, FloatVec, IntVec};
-use crate::regression::cox_optimizer::TieMethod;
+use crate::regression::cox_optimizer::{CoxFitBuilder, TieMethod};
 use crate::regression::coxph::{CoxPHFit, CoxphData, CoxphOptions};
 use ndarray::{Array2, ArrayView2, Axis};
 use pyo3::prelude::*;
-use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UnstratifiedMethod {
@@ -241,10 +242,14 @@ fn validate_cch_inputs(
             "{outside_censored} censored observations not in subcohort"
         )));
     }
-    if id.iter().copied().collect::<HashSet<_>>().len() != n {
-        return Err(SurvivalError::invalid_input(
-            "Multiple records per id not allowed",
-        ));
+    if !id.windows(2).all(|pair| pair[0] < pair[1]) {
+        let mut sorted = id.to_vec();
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(SurvivalError::invalid_input(
+                "Multiple records per id not allowed",
+            ));
+        }
     }
     if stop.iter().any(|value| !value.is_finite()) {
         return Err(SurvivalError::invalid_input(
@@ -337,36 +342,147 @@ fn validate_borgan_inputs(
 }
 
 fn event_time_delta(stop: &[f64], status: &[i32]) -> f64 {
+    let mut prev: Option<f64> = None;
+    let mut non_decreasing = true;
+    let mut min_diff = f64::INFINITY;
+    for (&time, &event) in stop.iter().zip(status) {
+        if event != 1 {
+            continue;
+        }
+        if let Some(last) = prev {
+            if time < last {
+                non_decreasing = false;
+                break;
+            }
+            if time > last {
+                let diff = time - last;
+                if diff < min_diff {
+                    min_diff = diff;
+                }
+            }
+        }
+        prev = Some(time);
+    }
+    if non_decreasing {
+        return if min_diff.is_finite() {
+            min_diff / 2.0
+        } else {
+            1.0
+        };
+    }
     let mut times: Vec<f64> = stop
         .iter()
         .zip(status)
         .filter_map(|(&time, &event)| (event == 1).then_some(time))
         .collect();
-    times.sort_by(f64::total_cmp);
-    times.dedup();
-    if times.len() <= 1 {
-        return 1.0;
+    times.sort_unstable_by(f64::total_cmp);
+    let mut min_diff = f64::INFINITY;
+    for pair in times.windows(2) {
+        let diff = pair[1] - pair[0];
+        if diff > 0.0 && diff < min_diff {
+            min_diff = diff;
+        }
     }
-    times
-        .windows(2)
-        .map(|pair| pair[1] - pair[0])
-        .fold(f64::INFINITY, f64::min)
-        / 2.0
+    if min_diff.is_finite() {
+        min_diff / 2.0
+    } else {
+        1.0
+    }
+}
+
+fn gather_rows(covariates: ArrayView2<'_, f64>, rows: &[usize]) -> Array2<f64> {
+    let ncols = covariates.ncols();
+    if let Some(src) = covariates.as_slice() {
+        let mut out = Vec::with_capacity(rows.len() * ncols);
+        for &row in rows {
+            let start = row * ncols;
+            out.extend_from_slice(&src[start..start + ncols]);
+        }
+        Array2::from_shape_vec((rows.len(), ncols), out).expect("gathered covariate matrix")
+    } else {
+        covariates.select(Axis(0), rows)
+    }
+}
+
+fn fit_prentice_coefficients(
+    stop: &[f64],
+    status: &[i32],
+    covariates: ArrayView2<'_, f64>,
+    entry: &[f64],
+    has_events: bool,
+) -> SurvivalResult<Vec<f64>> {
+    validate_intervals(entry, stop)?;
+    let nvar = covariates.ncols();
+    if !has_events {
+        return Ok(vec![0.0; nvar]);
+    }
+    let doscale: Vec<bool> = if let Some(flat) = covariates.as_slice() {
+        let mut skip = vec![true; nvar];
+        let mut remaining = nvar;
+        for row in flat.chunks_exact(nvar) {
+            for (flag, &v) in skip.iter_mut().zip(row) {
+                if *flag && v != -1.0 && v != 0.0 && v != 1.0 {
+                    *flag = false;
+                    remaining -= 1;
+                }
+            }
+            if remaining == 0 {
+                break;
+            }
+        }
+        skip.into_iter().map(|s| !s).collect()
+    } else {
+        (0..nvar)
+            .map(|col| {
+                !covariates
+                    .column(col)
+                    .iter()
+                    .all(|&v| v == -1.0 || v == 0.0 || v == 1.0)
+            })
+            .collect()
+    };
+    let mut engine = CoxFitBuilder::new(stop, status, covariates)
+        .entry_times(entry)
+        .method(TieMethod::Efron)
+        .max_iter(20)
+        .iterate_empty(false)
+        .eps(COX_CONVERGENCE_TOLERANCE)
+        .toler(COX_RANK_TOLERANCE)
+        .doscale(doscale)
+        .initial_beta(vec![0.0; nvar])
+        .build()?;
+    engine.fit()?;
+    let results = engine.results();
+    let mut coefficients = results.coefficients;
+    let rank = results.info.map_or(results.flag, |info| info[0]);
+    if i64::from(rank) < nvar as i64 {
+        for (j, coefficient) in coefficients.iter_mut().enumerate() {
+            if results.var[(j, j)] == 0.0 {
+                *coefficient = f64::NAN;
+            }
+        }
+    }
+    Ok(coefficients)
 }
 
 struct CoxInput {
     stop: Vec<f64>,
     status: Vec<i32>,
     x: Array2<f64>,
-    start: Vec<f64>,
+    start: Option<Vec<f64>>,
     offset: Vec<f64>,
     weights: Option<Vec<f64>>,
 }
 
-fn fit_cox(input: CoxInput, init: Option<Vec<f64>>, iter_max: usize) -> SurvivalResult<CoxPHFit> {
+fn fit_cox_with_scores_and<T: Send>(
+    input: CoxInput,
+    init: Option<Vec<f64>>,
+    iter_max: usize,
+    post: impl FnOnce(&CoxPHFit, Array2<f64>) -> T + Send,
+) -> SurvivalResult<(CoxPHFit, T)> {
     let data = CoxphData::try_new(
         input.stop,
-        Some(input.start),
+        input.start,
         input.status,
         input.x,
         input.weights,
@@ -381,7 +497,17 @@ fn fit_cox(input: CoxInput, init: Option<Vec<f64>>, iter_max: usize) -> Survival
         robust: Some(false),
         ..CoxphOptions::default()
     };
-    CoxPHFit::fit(data, options)
+    CoxPHFit::fit_with_scores_and(data, options, post)
+}
+
+fn validate_positive_stop_for_zero_entry(stop: &[f64]) -> SurvivalResult<()> {
+    if let Some(index) = stop.iter().position(|&t| t <= 0.0) {
+        return Err(SurvivalError::invalid_input(format!(
+            "Stop time must be > start time (row {index}: 0 >= {})",
+            stop[index]
+        )));
+    }
+    Ok(())
 }
 
 struct CchComputation {
@@ -396,80 +522,90 @@ fn augmented_fit(
     stop: &[f64],
     status: &[i32],
     covariates: ArrayView2<'_, f64>,
-    start: &[f64],
+    start: Option<&[f64]>,
     subcohort: &[i32],
     cohort_size: usize,
     prentice: bool,
 ) -> SurvivalResult<CchComputation> {
+    if start.is_none() {
+        validate_positive_stop_for_zero_entry(stop)?;
+    }
     let case_indices: Vec<usize> = (0..stop.len()).filter(|&i| status[i] == 1).collect();
     let subcohort_indices: Vec<usize> = (0..stop.len()).filter(|&i| subcohort[i] == 1).collect();
 
-    let initial_coefficients = if prentice {
-        let delta = event_time_delta(stop, status);
-        let mut entry = start.to_vec();
-        for idx in 0..stop.len() {
-            if status[idx] == 1 && subcohort[idx] == 0 {
-                let candidate = stop[idx] - delta;
-                entry[idx] = if candidate < stop[idx] {
-                    candidate
-                } else {
-                    stop[idx].next_down()
-                };
+    let build_augmented_input = || {
+        let total_rows = case_indices.len() + subcohort_indices.len();
+        let mut rows = Vec::with_capacity(total_rows);
+        rows.extend_from_slice(&case_indices);
+        rows.extend_from_slice(&subcohort_indices);
+        let mut input = CoxInput {
+            stop: Vec::with_capacity(total_rows),
+            status: Vec::with_capacity(total_rows),
+            x: gather_rows(covariates, &rows),
+            start: start.map(|_| Vec::with_capacity(total_rows)),
+            offset: Vec::with_capacity(total_rows),
+            weights: None,
+        };
+        for &idx in &case_indices {
+            input.stop.push(stop[idx]);
+            input.status.push(1);
+            if let (Some(dst), Some(src)) = (&mut input.start, start) {
+                dst.push(src[idx]);
             }
+            input.offset.push(-100.0);
         }
-        let fit = fit_cox(
-            CoxInput {
-                stop: stop.to_vec(),
-                status: status.to_vec(),
-                x: covariates.to_owned(),
-                start: entry,
-                offset: vec![0.0; stop.len()],
-                weights: None,
-            },
-            None,
-            20,
-        )?;
-        Some(fit.coefficients)
-    } else {
-        None
+        for &idx in &subcohort_indices {
+            input.stop.push(stop[idx]);
+            input.status.push(0);
+            if let (Some(dst), Some(src)) = (&mut input.start, start) {
+                dst.push(src[idx]);
+            }
+            input.offset.push(0.0);
+        }
+        input
     };
 
-    let rows: Vec<usize> = case_indices
-        .iter()
-        .chain(&subcohort_indices)
-        .copied()
-        .collect();
-    let mut input = CoxInput {
-        stop: Vec::new(),
-        status: Vec::new(),
-        x: covariates.select(Axis(0), &rows),
-        start: Vec::new(),
-        offset: Vec::new(),
-        weights: None,
+    let (initial_coefficients, input) = if prentice {
+        let run_prentice = || -> SurvivalResult<Vec<f64>> {
+            let delta = event_time_delta(stop, status);
+            let mut entry = start.map_or_else(|| vec![0.0; stop.len()], |s| s.to_vec());
+            for idx in 0..stop.len() {
+                if status[idx] == 1 && subcohort[idx] == 0 {
+                    let candidate = stop[idx] - delta;
+                    entry[idx] = if candidate < stop[idx] {
+                        candidate
+                    } else {
+                        stop[idx].next_down()
+                    };
+                }
+            }
+            fit_prentice_coefficients(stop, status, covariates, &entry, !case_indices.is_empty())
+        };
+        if stop.len() >= 4096 {
+            let (coef_res, input) = rayon::join(run_prentice, build_augmented_input);
+            (Some(coef_res?), input)
+        } else {
+            (Some(run_prentice()?), build_augmented_input())
+        }
+    } else {
+        (None, build_augmented_input())
     };
-    for &idx in &case_indices {
-        input.stop.push(stop[idx]);
-        input.status.push(1);
-        input.start.push(start[idx]);
-        input.offset.push(-100.0);
-    }
-    for &idx in &subcohort_indices {
-        input.stop.push(stop[idx]);
-        input.status.push(0);
-        input.start.push(start[idx]);
-        input.offset.push(0.0);
-    }
-    let mut fit = fit_cox(
+
+    let n_cases = case_indices.len();
+    let phase2_scale = 1.0 - subcohort_indices.len() as f64 / cohort_size as f64;
+    let (mut fit, phase2var) = fit_cox_with_scores_and(
         input,
         initial_coefficients.clone(),
         if prentice { 35 } else { 20 },
+        |fit, scores| {
+            let phase2_scores = scores.slice(ndarray::s![n_cases.., ..]);
+            let phase2_rows = phase2_scores.dot(&fit.var);
+            phase2_rows.t().dot(&phase2_rows) * phase2_scale
+        },
     )?;
-    let dfbeta = fit.dfbeta(true, None)?;
-    let phase2_rows = dfbeta
-        .slice(ndarray::s![case_indices.len().., ..])
-        .to_owned();
-    let phase2_scale = 1.0 - subcohort_indices.len() as f64 / cohort_size as f64;
-    let phase2var = phase2_rows.t().dot(&phase2_rows) * phase2_scale;
+    if start.is_none() {
+        fit.entry = Some(vec![0.0; fit.n]);
+    }
     let naive_var = &fit.var + &phase2var;
     if let Some(coefficients) = initial_coefficients {
         fit.coefficients = coefficients;
@@ -483,15 +619,43 @@ fn augmented_fit(
     })
 }
 
+#[inline]
+fn add_upper_outer(gram: &mut [f64], row: &[f64], scale: f64) {
+    let width = row.len();
+    for i in 0..width {
+        let ri = row[i] * scale;
+        let gram_row = &mut gram[i * width..(i + 1) * width];
+        for j in i..width {
+            gram_row[j] += ri * row[j];
+        }
+    }
+}
+
+fn symmetric_from_upper(upper: &[f64], width: usize, scale: f64) -> Array2<f64> {
+    let mut mat = vec![0.0; width * width];
+    for i in 0..width {
+        mat[i * width + i] = upper[i * width + i] * scale;
+        for j in (i + 1)..width {
+            let v = upper[i * width + j] * scale;
+            mat[i * width + j] = v;
+            mat[j * width + i] = v;
+        }
+    }
+    Array2::from_shape_vec((width, width), mat).expect("symmetric matrix")
+}
+
 fn lin_ying_fit(
     stop: &[f64],
     status: &[i32],
     covariates: ArrayView2<'_, f64>,
-    start: &[f64],
+    start: Option<&[f64]>,
     subcohort: &[i32],
     cohort_size: usize,
     robust: bool,
 ) -> SurvivalResult<CchComputation> {
+    if start.is_none() {
+        validate_positive_stop_for_zero_entry(stop)?;
+    }
     let n_events = status.iter().filter(|&&event| event == 1).count();
     let subcohort_size = subcohort.iter().filter(|&&sampled| sampled == 1).count();
     let subcohort_events = (0..stop.len())
@@ -515,41 +679,74 @@ fn lin_ying_fit(
             }
         })
         .collect();
-    let fit = fit_cox(
+    let (mut fit, (phase2var, robust_gram)) = fit_cox_with_scores_and(
         CoxInput {
             stop: stop.to_vec(),
             status: status.to_vec(),
             x: covariates.to_owned(),
-            start: start.to_vec(),
+            start: start.map(|s| s.to_vec()),
             offset: offsets,
             weights: None,
         },
         None,
         20,
-    )?;
-    let dfbeta = fit.dfbeta(true, None)?;
-    let noncase_rows: Vec<usize> = (0..stop.len()).filter(|&i| status[i] == 0).collect();
-    let mut db0 = Array2::zeros((noncase_rows.len(), dfbeta.ncols()));
-    for (position, &row) in noncase_rows.iter().enumerate() {
-        db0.row_mut(position).assign(&dfbeta.row(row));
-    }
-    let means = db0
-        .mean_axis(ndarray::Axis(0))
-        .expect("at least one noncase");
-    let centered = &db0 - &means;
-    let phase2_scale = 1.0 - sampled_noncases as f64 / cohort_noncases as f64;
-    let phase2var = centered.t().dot(&centered) * phase2_scale;
-    let naive_var = &fit.var + &phase2var;
-    let var = if robust {
-        let mut scaled = dfbeta.clone();
-        for (i, mut row) in scaled.outer_iter_mut().enumerate() {
-            if status[i] == 0 {
-                row.mapv_inplace(|value| value / sampling_inverse);
+        |fit, scores| {
+            let dfbeta = scores.dot(&fit.var);
+            let width = dfbeta.ncols();
+            let mut means = vec![0.0; width];
+            let mut noncase_count = 0usize;
+            let dfbeta_layout = dfbeta.as_standard_layout();
+            let dfbeta_flat = dfbeta_layout.as_slice().expect("standard layout");
+            for (idx, &event) in status.iter().enumerate() {
+                if event == 0 {
+                    noncase_count += 1;
+                    let row = &dfbeta_flat[idx * width..(idx + 1) * width];
+                    for (mean, &val) in means.iter_mut().zip(row) {
+                        *mean += val;
+                    }
+                }
             }
-        }
-        dfbeta.t().dot(&scaled) + &phase2var
-    } else {
-        naive_var.clone()
+            let inv_noncases = 1.0 / noncase_count as f64;
+            for mean in &mut means {
+                *mean *= inv_noncases;
+            }
+            let mut centered_gram = vec![0.0; width * width];
+            let mut robust_gram = if robust {
+                vec![0.0; width * width]
+            } else {
+                Vec::new()
+            };
+            let inv_sampling = 1.0 / sampling_inverse;
+            let mut diff = vec![0.0; width];
+            for (idx, &event) in status.iter().enumerate() {
+                let row = &dfbeta_flat[idx * width..(idx + 1) * width];
+                if event == 0 {
+                    for k in 0..width {
+                        diff[k] = row[k] - means[k];
+                    }
+                    add_upper_outer(&mut centered_gram, &diff, 1.0);
+                }
+                if robust {
+                    add_upper_outer(
+                        &mut robust_gram,
+                        row,
+                        if event == 0 { inv_sampling } else { 1.0 },
+                    );
+                }
+            }
+            let phase2_scale = 1.0 - sampled_noncases as f64 / cohort_noncases as f64;
+            let phase2var = symmetric_from_upper(&centered_gram, width, phase2_scale);
+            let robust_mat = robust.then(|| symmetric_from_upper(&robust_gram, width, 1.0));
+            (phase2var, robust_mat)
+        },
+    )?;
+    if start.is_none() {
+        fit.entry = Some(vec![0.0; fit.n]);
+    }
+    let naive_var = &fit.var + &phase2var;
+    let var = match robust_gram {
+        Some(rg) => rg + &phase2var,
+        None => naive_var.clone(),
     };
     Ok(CchComputation {
         fit,
@@ -567,7 +764,8 @@ struct BorganPhaseTwo {
 }
 
 fn borgan_phase_two(
-    score_rows: &Array2<f64>,
+    score_rows: ArrayView2<'_, f64>,
+    phase2_rows: &[usize],
     row_strata: &[usize],
     sample_sizes: &[usize],
     population_sizes: &[usize],
@@ -576,35 +774,42 @@ fn borgan_phase_two(
 ) -> BorganPhaseTwo {
     let stratum_count = sample_sizes.len();
     let width = model_var.nrows();
-    let mut means = vec![vec![0.0; width]; stratum_count];
-    for (row, &stratum) in score_rows.outer_iter().zip(row_strata) {
-        for (mean, &value) in means[stratum].iter_mut().zip(row.iter()) {
-            *mean += value;
+    let score_layout = score_rows.as_standard_layout();
+    let score_flat = score_layout.as_slice().expect("standard layout");
+    let mut means = vec![0.0; stratum_count * width];
+    for (&row_idx, &stratum) in phase2_rows.iter().zip(row_strata) {
+        let row = &score_flat[row_idx * width..(row_idx + 1) * width];
+        let mean = &mut means[stratum * width..(stratum + 1) * width];
+        for (m, &value) in mean.iter_mut().zip(row) {
+            *m += value;
         }
     }
-    for (mean, &sample_size) in means.iter_mut().zip(sample_sizes) {
-        for value in mean.iter_mut() {
-            *value /= sample_size as f64;
+    for (stratum, &sample_size) in sample_sizes.iter().enumerate() {
+        let inv = 1.0 / sample_size as f64;
+        for value in &mut means[stratum * width..(stratum + 1) * width] {
+            *value *= inv;
         }
+    }
+    let mat_len = width * width;
+    let mut crossproducts = vec![0.0; stratum_count * mat_len];
+    let mut diff = vec![0.0; width];
+    for (&row_idx, &stratum) in phase2_rows.iter().zip(row_strata) {
+        let row = &score_flat[row_idx * width..(row_idx + 1) * width];
+        let mean = &means[stratum * width..(stratum + 1) * width];
+        for k in 0..width {
+            diff[k] = row[k] - mean[k];
+        }
+        let cp = &mut crossproducts[stratum * mat_len..(stratum + 1) * mat_len];
+        add_upper_outer(cp, &diff, 1.0);
     }
     let mut delta = Array2::zeros((width, width));
     let mut opt = vec![vec![0.0; width]; stratum_count];
     for stratum in 0..stratum_count {
-        let mut crossproduct = Array2::zeros((width, width));
-        for (row, &s) in score_rows.outer_iter().zip(row_strata) {
-            if s != stratum {
-                continue;
-            }
-            for i in 0..width {
-                for j in 0..width {
-                    crossproduct[(i, j)] +=
-                        (row[i] - means[stratum][i]) * (row[j] - means[stratum][j]);
-                }
-            }
-        }
-        crossproduct /= (sample_sizes[stratum] - 1) as f64;
+        let inv_df = 1.0 / (sample_sizes[stratum] - 1) as f64;
+        let cp = &crossproducts[stratum * mat_len..(stratum + 1) * mat_len];
+        let crossproduct = symmetric_from_upper(cp, width, inv_df);
         let scale = (sampling_inverse[stratum] - 1.0) * population_sizes[stratum] as f64;
-        delta = delta + &crossproduct * scale;
+        delta.scaled_add(scale, &crossproduct);
         let stratum_variance = model_var.dot(&crossproduct).dot(model_var);
         for column in 0..width {
             opt[stratum][column] = population_sizes[stratum] as f64
@@ -630,20 +835,23 @@ struct BorganComputation {
     computation: CchComputation,
     opt: Vec<Vec<f64>>,
     delta: Array2<f64>,
-    sc: Array2<f64>,
+    sc: Vec<Vec<f64>>,
 }
 
 fn borgan_fit(
     stop: &[f64],
     status: &[i32],
     covariates: ArrayView2<'_, f64>,
-    start: &[f64],
+    start: Option<&[f64]>,
     subcohort: &[i32],
     id: &[i64],
     stratum: &[usize],
     cohort_sizes: &[usize],
     method: BorganMethod,
 ) -> SurvivalResult<BorganComputation> {
+    if start.is_none() {
+        validate_positive_stop_for_zero_entry(stop)?;
+    }
     let observed_n = stop.len();
     let stratum_count = cohort_sizes.len();
     let mut event_counts = vec![0usize; stratum_count];
@@ -714,8 +922,8 @@ fn borgan_fit(
     let input = CoxInput {
         stop: source_indices.iter().map(|&i| stop[i]).collect(),
         status: cases.iter().map(|&case| i32::from(case)).collect(),
-        x: covariates.select(Axis(0), &source_indices),
-        start: source_indices.iter().map(|&i| start[i]).collect(),
+        x: gather_rows(covariates, &source_indices),
+        start: start.map(|src| source_indices.iter().map(|&i| src[i]).collect()),
         offset: cases
             .iter()
             .map(|&case| if case { case_offset } else { 0.0 })
@@ -734,41 +942,60 @@ fn borgan_fit(
                 .collect(),
         ),
     };
-    let fit = fit_cox(input, None, 25)?;
-    let score_rows = fit.score_residuals(false, None)?;
+    let n_total_rows = source_indices.len();
     let phase2_rows: Vec<usize> = match method {
-        BorganMethod::I => {
-            (cases.iter().filter(|&&case| case).count()..score_rows.nrows()).collect()
-        }
+        BorganMethod::I => (cases.iter().filter(|&&case| case).count()..n_total_rows).collect(),
         BorganMethod::II => (0..observed_n).filter(|&i| status[i] == 0).collect(),
     };
-    let mut phase2_scores = Array2::zeros((phase2_rows.len(), score_rows.ncols()));
-    for (position, &row) in phase2_rows.iter().enumerate() {
-        phase2_scores.row_mut(position).assign(&score_rows.row(row));
-    }
     let phase2_strata: Vec<usize> = phase2_rows
         .iter()
         .map(|&row| stratum[source_indices[row]])
         .collect();
-    let phase_two = borgan_phase_two(
-        &phase2_scores,
-        &phase2_strata,
-        &sample_sizes,
-        &population_sizes,
-        &sampling_inverse,
-        &fit.var,
-    );
+    let id_groups = if id.windows(2).all(|pair| pair[0] < pair[1]) {
+        DenseGroups {
+            ids: source_indices,
+            count: observed_n,
+        }
+    } else {
+        let mut order: Vec<usize> = (0..observed_n).collect();
+        order.sort_unstable_by_key(|&i| id[i]);
+        let mut rank_of = vec![0usize; observed_n];
+        for (rank, &idx) in order.iter().enumerate() {
+            rank_of[idx] = rank;
+        }
+        let ids: Vec<usize> = source_indices.iter().map(|&idx| rank_of[idx]).collect();
+        DenseGroups {
+            ids,
+            count: observed_n,
+        }
+    };
+    let (mut fit, (phase_two, sc_rows)) =
+        fit_cox_with_scores_and(input, None, 25, |fit, score_rows| {
+            let compute_phase2 = || {
+                borgan_phase_two(
+                    score_rows.view(),
+                    &phase2_rows,
+                    &phase2_strata,
+                    &sample_sizes,
+                    &population_sizes,
+                    &sampling_inverse,
+                    &fit.var,
+                )
+            };
+            let compute_sc = || {
+                let sc = weighted_rowsum(score_rows.view(), Some(&fit.weights), &id_groups);
+                matrix_rows(&sc)
+            };
+            if score_rows.nrows() >= 32_768 {
+                rayon::join(compute_phase2, compute_sc)
+            } else {
+                (compute_phase2(), compute_sc())
+            }
+        })?;
+    if start.is_none() {
+        fit.entry = Some(vec![0.0; fit.n]);
+    }
     let naive_var = &fit.var + &phase_two.variance;
-    let mut sorted_ids = id.to_vec();
-    sorted_ids.sort_unstable();
-    let id_rank = source_indices
-        .iter()
-        .map(|&idx| {
-            let rank = sorted_ids.partition_point(|&other| other < id[idx]);
-            i32::try_from(rank).map_err(|_| SurvivalError::invalid_input("too many ids"))
-        })
-        .collect::<SurvivalResult<Vec<i32>>>()?;
-    let sc = fit.score_residuals(true, Some(&id_rank))?;
     Ok(BorganComputation {
         computation: CchComputation {
             fit,
@@ -779,7 +1006,7 @@ fn borgan_fit(
         },
         opt: phase_two.opt,
         delta: phase_two.delta,
-        sc,
+        sc: sc_rows,
     })
 }
 
@@ -790,7 +1017,7 @@ struct CchMetadata {
     stratum: Option<Vec<usize>>,
     opt: Option<Vec<Vec<f64>>>,
     delta: Option<Array2<f64>>,
-    sc: Option<Array2<f64>>,
+    sc: Option<Vec<Vec<f64>>>,
 }
 
 fn finish(computation: CchComputation, metadata: CchMetadata) -> CchFitResult {
@@ -807,7 +1034,7 @@ fn finish(computation: CchComputation, metadata: CchMetadata) -> CchFitResult {
         robust: computation.robust,
         opt: metadata.opt,
         delta: metadata.delta.as_ref().map(matrix_rows),
-        sc: metadata.sc.as_ref().map(matrix_rows),
+        sc: metadata.sc,
         fit: computation.fit,
     }
 }
@@ -894,14 +1121,13 @@ fn cch_unstratified(
         &id,
         cohort_size,
     )?;
-    let entry = start.unwrap_or_else(|| vec![0.0; stop.len()]);
     let subcohort_size = subcohort.iter().filter(|&&sampled| sampled == 1).count();
     let computation = match method {
         UnstratifiedMethod::Prentice => augmented_fit(
             &stop,
             &status,
             covariates,
-            &entry,
+            start.as_deref(),
             &subcohort,
             cohort_size,
             true,
@@ -910,7 +1136,7 @@ fn cch_unstratified(
             &stop,
             &status,
             covariates,
-            &entry,
+            start.as_deref(),
             &subcohort,
             cohort_size,
             false,
@@ -919,7 +1145,7 @@ fn cch_unstratified(
             &stop,
             &status,
             covariates,
-            &entry,
+            start.as_deref(),
             &subcohort,
             cohort_size,
             robust,
@@ -961,7 +1187,6 @@ fn cch_stratified(
         &stratum,
         &cohort_sizes,
     )?;
-    let entry = start.unwrap_or_else(|| vec![0.0; stop.len()]);
     let mut subcohort_size = vec![0usize; cohort_sizes.len()];
     for &s in &stratum {
         subcohort_size[s] += 1;
@@ -970,7 +1195,7 @@ fn cch_stratified(
         &stop,
         &status,
         covariates,
-        &entry,
+        start.as_deref(),
         &subcohort,
         &id,
         &stratum,
@@ -1496,6 +1721,90 @@ mod tests {
                     panic!("{method} benchmark-style fit failed for n={n}: {err}")
                 });
             }
+        }
+    }
+
+    #[test]
+    fn fused_cch_martingale_and_scores_match_log_risk_including_late_cases() {
+        // Place tied cases strictly AFTER the last subcohort observation so
+        // backward-cumhaz sweeps would cancel while our forward-hazard fused
+        // sweep must match LogRiskSweep to high precision.
+        let n = 60usize;
+        let p = 3usize;
+        let stop: Vec<f64> = (0..n)
+            .map(|i| {
+                if i < 54 {
+                    1.0 + (i / 3) as f64
+                } else {
+                    100.0 + ((i - 54) / 2) as f64
+                }
+            })
+            .collect();
+        let subcohort: Vec<i32> = (0..n).map(|i| i32::from(i < 54 && i % 4 != 0)).collect();
+        let status: Vec<i32> = (0..n)
+            .map(|i| i32::from(subcohort[i] == 0 || i % 3 == 0))
+            .collect();
+        let covariates =
+            Array2::from_shape_fn((n, p), |(i, j)| ((i * (j + 2)) % 13) as f64 * 0.15 - 0.9);
+        let id: Vec<i64> = (0..n).map(|i| i as i64).collect();
+        let stratum: Vec<usize> = (0..n).map(|i| i % 2).collect();
+
+        let assert_matches_ref = |fit_ref: &CoxPHFit, method: &str| {
+            let mut ref_fit = fit_ref.clone();
+            ref_fit.entry = None;
+            let ref_mart = crate::regression::coxph_diagnostics::martingale_residuals_at(
+                &ref_fit,
+                &ref_fit.linear_predictors,
+            )
+            .unwrap();
+            let ref_scores = ref_fit.score_residuals(false, None).unwrap();
+            for (i, (&actual, &expected)) in fit_ref.residuals.iter().zip(&ref_mart).enumerate() {
+                assert!(
+                    (actual - expected).abs() <= 1e-11 * expected.abs().max(1.0),
+                    "{method} mart[{i}]: {actual} vs {expected}"
+                );
+            }
+            let fused = ref_fit
+                .fused_mart_and_score()
+                .expect("fused path should activate for ordinary case-cohort fit");
+            for ((i, j), &expected) in ref_scores.indexed_iter() {
+                let actual = fused.1[(i, j)];
+                assert!(
+                    (actual - expected).abs() <= 1e-10 * expected.abs().max(1.0),
+                    "{method} score[{i},{j}]: {actual} vs {expected}"
+                );
+            }
+        };
+
+        for method in ["Prentice", "SelfPrentice", "LinYing"] {
+            let res = fit(
+                stop.clone(),
+                status.clone(),
+                covariates.clone(),
+                subcohort.clone(),
+                id.clone(),
+                n * 4,
+                None,
+                method,
+                method == "LinYing",
+            )
+            .unwrap();
+            assert_matches_ref(&res.fit, method);
+        }
+        for method in ["I.Borgan", "II.Borgan"] {
+            let res = fit_borgan(
+                stop.clone(),
+                status.clone(),
+                covariates.clone(),
+                subcohort.clone(),
+                id.clone(),
+                stratum.clone(),
+                vec![n * 2, n * 2],
+                None,
+                method,
+            )
+            .unwrap();
+            assert_matches_ref(&res.fit, method);
         }
     }
 }

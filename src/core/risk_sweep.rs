@@ -1,5 +1,113 @@
+use crate::core::time_order::total_order_key;
 use crate::error::{SurvivalError, SurvivalResult};
-use ndarray::ArrayView2;
+use crate::regression::cox_gram::GRAM_MIN_VARIABLES;
+use ndarray::linalg::general_mat_mul;
+use ndarray::{Array2, ArrayView2, ArrayViewMut2, s};
+
+/// Stable adaptive LSD radix sort on `(key, row)` pairs, falling back to
+/// in-place `sort_unstable` when `n < 128` or keys span `>= 4` differing bytes
+/// (where comparison sort beats multi-pass radix sort on continuous `f64`s).
+pub(crate) fn sort_rows_by_u64_key(items: &mut [(u64, u32)]) {
+    let n = items.len();
+    if n <= 1 {
+        return;
+    }
+    let first_key = items[0].0;
+    let mut sorted = true;
+    let mut monotone_idx = true;
+    let mut diff = 0u64;
+    let mut prev = items[0];
+    for &item in &items[1..] {
+        if item.0 < prev.0 {
+            sorted = false;
+        }
+        if item.1 <= prev.1 {
+            monotone_idx = false;
+        }
+        prev = item;
+        diff |= item.0 ^ first_key;
+    }
+    if sorted {
+        return;
+    }
+    let active_bytes = (0..64)
+        .step_by(8)
+        .filter(|&shift| ((diff >> shift) & 0xff) != 0)
+        .count();
+    if n < 128 || (active_bytes >= 4 && monotone_idx) {
+        if monotone_idx {
+            items.sort_unstable();
+        } else {
+            items.sort_by_key(|&(k, _)| k);
+        }
+        return;
+    }
+    let mut active_shifts = [0u32; 8];
+    let mut n_active = 0usize;
+    for shift in (0..64u32).step_by(8) {
+        if ((diff >> shift) & 0xff) != 0 {
+            active_shifts[n_active] = shift;
+            n_active += 1;
+        }
+    }
+    let mut hists = [[0usize; 256]; 8];
+    for &(k, _) in items.iter() {
+        for p in 0..n_active {
+            hists[p][((k >> active_shifts[p]) & 0xff) as usize] += 1;
+        }
+    }
+    let mut buf = vec![(0u64, 0u32); n];
+    let mut in_buf = false;
+    for p in 0..n_active {
+        let shift = active_shifts[p];
+        type RadixEntry = (u64, u32);
+        let (src, dst): (&[RadixEntry], &mut [RadixEntry]) = if in_buf {
+            (&buf, items)
+        } else {
+            (items, &mut buf)
+        };
+        let counts = &mut hists[p];
+        let mut offset = 0usize;
+        for c in counts.iter_mut() {
+            let count = *c;
+            *c = offset;
+            offset += count;
+        }
+        for &item in src {
+            let b = ((item.0 >> shift) & 0xff) as usize;
+            let pos = counts[b];
+            counts[b] = pos + 1;
+            dst[pos] = item;
+        }
+        in_buf = !in_buf;
+    }
+    if in_buf {
+        items.copy_from_slice(&buf);
+    }
+}
+
+/// Returns `rows` stably sorted in ascending order of `times[row]`, using
+/// adaptive radix sort when `times.len()` fits in `u32`.
+pub(crate) fn sort_rows_by_time(times: &[f64], rows: &[usize]) -> Vec<usize> {
+    if rows
+        .windows(2)
+        .all(|w| times[w[0]].total_cmp(&times[w[1]]).is_le())
+    {
+        return rows.to_vec();
+    }
+    if u32::try_from(times.len()).is_ok() {
+        let mut keyed: Vec<(u64, u32)> = rows
+            .iter()
+            .map(|&row| (total_order_key(times[row]), row as u32))
+            .collect();
+        sort_rows_by_u64_key(&mut keyed);
+        keyed.into_iter().map(|(_, row)| row as usize).collect()
+    } else {
+        let mut order = rows.to_vec();
+        order.sort_by(|&a, &b| times[a].total_cmp(&times[b]));
+        order
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct RiskSetSums {
@@ -52,21 +160,129 @@ impl RiskSetSums {
     }
 
     #[inline]
+    pub(crate) fn add_scalar_only(&mut self, weight: f64, risk: f64) {
+        self.count += 1;
+        self.weight += weight;
+        self.denom += risk;
+    }
+
+    #[inline(always)]
+    fn accumulate_first_fixed<const P: usize>(&mut self, risk: f64, x: &[f64]) {
+        for (a, &xi) in self.a[..P].iter_mut().zip(&x[..P]) {
+            *a += risk * xi;
+        }
+    }
+
+    #[inline(always)]
+    fn accumulate_both_fixed<const P: usize>(&mut self, risk: f64, x: &[f64]) {
+        let a = &mut self.a[..P];
+        let cmat = &mut self.cmat[..P * P];
+        let xv = &x[..P];
+        for i in 0..P {
+            let ri = risk * xv[i];
+            a[i] += ri;
+            let base = i * P;
+            for j in 0..=i {
+                cmat[base + j] += ri * xv[j];
+            }
+        }
+    }
+
+    #[inline]
     fn accumulate(&mut self, risk: f64, x: &[f64]) {
         self.denom += risk;
+        let nvar = x.len();
         if self.cmat.is_empty() {
-            for (a, &xi) in self.a.iter_mut().zip(x) {
-                *a += risk * xi;
+            match nvar {
+                0 => {}
+                1 => self.accumulate_first_fixed::<1>(risk, x),
+                2 => self.accumulate_first_fixed::<2>(risk, x),
+                3 => self.accumulate_first_fixed::<3>(risk, x),
+                4 => self.accumulate_first_fixed::<4>(risk, x),
+                _ => {
+                    for (a, &xi) in self.a.iter_mut().zip(x) {
+                        *a += risk * xi;
+                    }
+                }
             }
             return;
         }
-        let nvar = x.len();
-        for (i, (a, &xi)) in self.a.iter_mut().zip(x).enumerate() {
-            let risk_xi = risk * xi;
-            *a += risk_xi;
-            for (c, &xj) in self.cmat[i * nvar..i * nvar + i + 1].iter_mut().zip(x) {
-                *c += risk_xi * xj;
+        match nvar {
+            0 => {}
+            1 => self.accumulate_both_fixed::<1>(risk, x),
+            2 => self.accumulate_both_fixed::<2>(risk, x),
+            3 => self.accumulate_both_fixed::<3>(risk, x),
+            4 => self.accumulate_both_fixed::<4>(risk, x),
+            _ => {
+                for (i, (a, &xi)) in self.a.iter_mut().zip(x).enumerate() {
+                    let risk_xi = risk * xi;
+                    *a += risk_xi;
+                    for (c, &xj) in self.cmat[i * nvar..i * nvar + i + 1].iter_mut().zip(x) {
+                        *c += risk_xi * xj;
+                    }
+                }
             }
+        }
+    }
+
+    /// Batched update for `rows` with signed risk factors (`sign = +1.0` for add, `-1.0` for remove)
+    /// using BLAS GEMM for `cmat` when `nvar >= GRAM_MIN_VARIABLES`.
+    fn accumulate_batch(
+        &mut self,
+        batch_rows: &[usize],
+        weights: &[f64],
+        risks: &[f64],
+        x_flat: &[f64],
+        nvar: usize,
+        sign: f64,
+        bx: &mut Array2<f64>,
+        bwx: &mut Array2<f64>,
+    ) {
+        if batch_rows.is_empty() {
+            return;
+        }
+        if sign < 0.0 && self.count == batch_rows.len() {
+            self.clear();
+            return;
+        }
+        if sign > 0.0 {
+            self.count += batch_rows.len();
+        } else {
+            self.count -= batch_rows.len();
+        }
+        let block_cap = bx.nrows();
+        let mut offset = 0;
+        while offset < batch_rows.len() {
+            let len = (batch_rows.len() - offset).min(block_cap);
+            let slice = &batch_rows[offset..offset + len];
+            let bx_slice = bx.as_slice_mut().expect("contiguous");
+            let bwx_slice = bwx.as_slice_mut().expect("contiguous");
+            for (r, &row) in slice.iter().enumerate() {
+                let w = weights[row];
+                let wr = w * risks[row];
+                self.weight += sign * w;
+                let signed_risk = sign * wr;
+                self.denom += signed_risk;
+                let xr = &x_flat[row * nvar..(row + 1) * nvar];
+                let dst_x = &mut bx_slice[r * nvar..(r + 1) * nvar];
+                let dst_wx = &mut bwx_slice[r * nvar..(r + 1) * nvar];
+                for (a, (&xi, (dx, dwx))) in self
+                    .a
+                    .iter_mut()
+                    .zip(xr.iter().zip(dst_x.iter_mut().zip(dst_wx.iter_mut())))
+                {
+                    let rxi = signed_risk * xi;
+                    *a += rxi;
+                    *dx = xi;
+                    *dwx = rxi;
+                }
+            }
+            let bx_view = bx.slice(s![..len, ..]);
+            let bwx_view = bwx.slice(s![..len, ..]);
+            let mut cmat_view = ArrayViewMut2::from_shape((nvar, nvar), &mut self.cmat)
+                .expect("cmat has nvar * nvar entries");
+            general_mat_mul(1.0, &bx_view.t(), &bwx_view, 1.0, &mut cmat_view);
+            offset += len;
         }
     }
 
@@ -205,7 +421,15 @@ pub(crate) struct StratumSweep<'a> {
 }
 
 impl StratumSweep<'_> {
-    pub fn for_each_death_time(&self, mut visit: impl FnMut(&DeathTime<'_>)) {
+    pub fn for_each_death_time(&self, visit: impl FnMut(&DeathTime<'_>)) {
+        self.for_each_death_time_opts(true, visit);
+    }
+
+    pub fn for_each_death_time_opts(
+        &self,
+        tied_moments: bool,
+        mut visit: impl FnMut(&DeathTime<'_>),
+    ) {
         let nvar = self.x.ncols();
         let x = self.x.as_standard_layout();
         let x = x.as_slice().expect("standard layout");
@@ -220,14 +444,36 @@ impl StratumSweep<'_> {
                     .rev()
                     .filter_map(|(&row, &spans)| spans.then_some(row))
                     .collect();
-                let mut leaving = joining.clone();
-                leaving.sort_by(|&l, &r| entry[r].total_cmp(&entry[l]));
+                let leaving = if u32::try_from(self.stop.len()).is_ok() {
+                    let mut keyed: Vec<(u64, u32)> = joining
+                        .iter()
+                        .map(|&row| (!total_order_key(entry[row]), row as u32))
+                        .collect();
+                    sort_rows_by_u64_key(&mut keyed);
+                    keyed.into_iter().map(|(_, row)| row as usize).collect()
+                } else {
+                    let mut leaving = joining.clone();
+                    leaving.sort_by(|&l, &r| entry[r].total_cmp(&entry[l]));
+                    leaving
+                };
                 (joining, leaving)
             }
             None => (rows.iter().rev().copied().collect(), Vec::new()),
         };
         let mut risk_set = RiskSetSums::zeros(nvar, self.second_moments);
-        let mut tied = risk_set.clone();
+        let mut tied = RiskSetSums::zeros(nvar, self.second_moments && tied_moments);
+        let use_batch_gram = self.second_moments && nvar >= GRAM_MIN_VARIABLES;
+        let batch_cap = 2048.min(rows.len().max(1));
+        let mut bx = if use_batch_gram {
+            Array2::zeros((batch_cap, nvar))
+        } else {
+            Array2::zeros((0, 0))
+        };
+        let mut bwx = if use_batch_gram {
+            Array2::zeros((batch_cap, nvar))
+        } else {
+            Array2::zeros((0, 0))
+        };
         let (mut joined, mut left) = (0, 0);
         let mut deaths = Vec::new();
         let mut end = rows.len();
@@ -250,32 +496,81 @@ impl StratumSweep<'_> {
                 continue;
             }
             if let Some(entry) = self.entry {
+                let left_start = left;
                 while left < leaving.len() && entry[leaving[left]] >= time {
-                    let row = leaving[left];
-                    risk_set.remove(
+                    left += 1;
+                }
+                let batch = &leaving[left_start..left];
+                if use_batch_gram && batch.len() >= 8 {
+                    risk_set.accumulate_batch(
+                        batch,
+                        self.weights,
+                        self.risk,
+                        x,
+                        nvar,
+                        -1.0,
+                        &mut bx,
+                        &mut bwx,
+                    );
+                } else {
+                    for &row in batch {
+                        risk_set.remove(
+                            self.weights[row],
+                            self.weights[row] * self.risk[row],
+                            row_x(row),
+                        );
+                    }
+                }
+            }
+            let joined_start = joined;
+            while joined < joining.len() && self.stop[joining[joined]] >= time {
+                joined += 1;
+            }
+            let batch = &joining[joined_start..joined];
+            if use_batch_gram && batch.len() >= 8 {
+                risk_set.accumulate_batch(
+                    batch,
+                    self.weights,
+                    self.risk,
+                    x,
+                    nvar,
+                    1.0,
+                    &mut bx,
+                    &mut bwx,
+                );
+            } else {
+                for &row in batch {
+                    risk_set.add(
                         self.weights[row],
                         self.weights[row] * self.risk[row],
                         row_x(row),
                     );
-                    left += 1;
                 }
             }
-            while joined < joining.len() && self.stop[joining[joined]] >= time {
-                let row = joining[joined];
-                risk_set.add(
-                    self.weights[row],
-                    self.weights[row] * self.risk[row],
-                    row_x(row),
-                );
-                joined += 1;
-            }
             tied.clear();
-            for &row in &deaths {
-                tied.add(
-                    self.weights[row],
-                    self.weights[row] * self.risk[row],
-                    row_x(row),
+            if !tied_moments {
+                for &row in &deaths {
+                    tied.add_scalar_only(self.weights[row], self.weights[row] * self.risk[row]);
+                }
+            } else if use_batch_gram && deaths.len() >= 8 {
+                tied.accumulate_batch(
+                    &deaths,
+                    self.weights,
+                    self.risk,
+                    x,
+                    nvar,
+                    1.0,
+                    &mut bx,
+                    &mut bwx,
                 );
+            } else {
+                for &row in &deaths {
+                    tied.add(
+                        self.weights[row],
+                        self.weights[row] * self.risk[row],
+                        row_x(row),
+                    );
+                }
             }
             visit(&DeathTime {
                 time,

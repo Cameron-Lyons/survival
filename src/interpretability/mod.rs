@@ -7,6 +7,8 @@ pub(crate) mod shapley;
 pub(crate) mod time_varying;
 pub(crate) mod variable_groups;
 
+pub(crate) use crate::causal::detach_gil;
+
 pub use ale_plots::{
     ALE2DResult, ALEResult, compute_ale, compute_ale_2d, compute_time_varying_ale,
 };

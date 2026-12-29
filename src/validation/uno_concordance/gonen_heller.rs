@@ -1,4 +1,3 @@
-
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", str, get_all, from_py_object)]
 pub struct GonenHellerResult {
@@ -46,65 +45,6 @@ impl GonenHellerResult {
     }
 }
 
-struct GonenHellerAccumulator {
-    total_sum: f64,
-    total_pairs: usize,
-    total_ties: usize,
-    influence_sums: Vec<f64>,
-}
-
-impl GonenHellerAccumulator {
-    fn new(n: usize) -> Self {
-        Self {
-            total_sum: 0.0,
-            total_pairs: 0,
-            total_ties: 0,
-            influence_sums: vec![0.0; n],
-        }
-    }
-
-    fn merge(&mut self, other: Self) {
-        self.total_sum += other.total_sum;
-        self.total_pairs += other.total_pairs;
-        self.total_ties += other.total_ties;
-        for (left, right) in self
-            .influence_sums
-            .iter_mut()
-            .zip(other.influence_sums.iter())
-        {
-            *left += right;
-        }
-    }
-}
-
-fn accumulate_gonen_heller_row(
-    accumulator: &mut GonenHellerAccumulator,
-    linear_predictor: &[f64],
-    i: usize,
-) {
-    for j in (i + 1)..linear_predictor.len() {
-        let diff = linear_predictor[i] - linear_predictor[j];
-
-        if diff.abs() < 1e-10 {
-            accumulator.total_ties += 1;
-            continue;
-        }
-
-        accumulator.total_pairs += 1;
-        let contribution = 1.0 / (1.0 + (-diff.abs()).exp());
-        accumulator.total_sum += contribution;
-
-        let deriv = contribution * (1.0 - contribution);
-        if diff > 0.0 {
-            accumulator.influence_sums[i] += deriv;
-            accumulator.influence_sums[j] -= deriv;
-        } else {
-            accumulator.influence_sums[i] -= deriv;
-            accumulator.influence_sums[j] += deriv;
-        }
-    }
-}
-
 pub(crate) fn gonen_heller_core(linear_predictor: &[f64]) -> GonenHellerResult {
     let n = linear_predictor.len();
 
@@ -120,48 +60,89 @@ pub(crate) fn gonen_heller_core(linear_predictor: &[f64]) -> GonenHellerResult {
         };
     }
 
-    let accumulator = if n > PARALLEL_THRESHOLD_LARGE {
-        (0..n)
-            .into_par_iter()
-            .fold(
-                || GonenHellerAccumulator::new(n),
-                |mut accumulator, i| {
-                    accumulate_gonen_heller_row(&mut accumulator, linear_predictor, i);
-                    accumulator
-                },
-            )
-            .reduce(
-                || GonenHellerAccumulator::new(n),
-                |mut left, right| {
-                    left.merge(right);
-                    left
-                },
-            )
-    } else {
-        let mut accumulator = GonenHellerAccumulator::new(n);
-        for i in 0..n {
-            accumulate_gonen_heller_row(&mut accumulator, linear_predictor, i);
+    // Sort linear predictors ascending so:
+    // 1. Ties (|diff| < 1e-10) are contiguous at the start of each row's window.
+    // 2. Far pairs (diff > 37.0) have exp(-diff) < 1e-16 => contribution == 1.0, deriv == 0.0 in O(1).
+    // 3. Near pairs (diff <= 37.0) compute exp(lp_a - lp_b) via precomputed per-block
+    //    exponentials (zero exp() calls inside the inner loop!).
+    let mut sorted_lp: Vec<f64> = linear_predictor.to_vec();
+    sorted_lp.sort_unstable_by(f64::total_cmp);
+
+    const BLOCK_WIDTH: f64 = 32.0;
+    const FAR_CUTOFF: f64 = 37.0;
+    const TIE_EPS: f64 = 1e-10;
+    let exp_neg_block = (-BLOCK_WIDTH).exp();
+    let exp_neg_2block = (-2.0 * BLOCK_WIDTH).exp();
+
+    let mut block_id: Vec<i64> = Vec::with_capacity(n);
+    let mut e_pos: Vec<f64> = Vec::with_capacity(n);
+    let mut e_neg: Vec<f64> = Vec::with_capacity(n);
+    for &lp in &sorted_lp {
+        let b = (lp / BLOCK_WIDTH).floor();
+        let rem = lp - b * BLOCK_WIDTH;
+        block_id.push(b as i64);
+        e_pos.push(rem.exp());
+        e_neg.push((-rem).exp());
+    }
+
+    let exp_pair = |lo: usize, hi: usize| -> f64 {
+        match block_id[hi] - block_id[lo] {
+            0 => e_pos[lo] * e_neg[hi],
+            1 => (e_pos[lo] * exp_neg_block) * e_neg[hi],
+            2 => (e_pos[lo] * exp_neg_2block) * e_neg[hi],
+            _ => (sorted_lp[lo] - sorted_lp[hi]).exp(),
         }
-        accumulator
     };
 
-    let cpe = if accumulator.total_pairs > 0 {
-        accumulator.total_sum / accumulator.total_pairs as f64
+    // Compute per-sorted-index totals and influence: for sorted a < b, lp[a] <= lp[b],
+    // so diff = lp[a] - lp[b] <= 0 => influence[a] -= deriv, influence[b] += deriv.
+    let eval_row = |a: usize| -> (f64, usize, usize, f64) {
+        let lp_a = sorted_lp[a];
+        let after_ties = (a + 1) + sorted_lp[a + 1..].partition_point(|&v| v - lp_a < TIE_EPS);
+        let far_start =
+            after_ties + sorted_lp[after_ties..].partition_point(|&v| v - lp_a <= FAR_CUTOFF);
+
+        let mut row_sum = (n - far_start) as f64;
+        let mut neg_deriv_a = 0.0;
+        for b in after_ties..far_start {
+            let contrib = 1.0 / (1.0 + exp_pair(a, b));
+            row_sum += contrib;
+            neg_deriv_a += contrib * (1.0 - contrib);
+        }
+
+        let before_ties = sorted_lp[..a].partition_point(|&v| lp_a - v >= TIE_EPS);
+        let near_start = sorted_lp[..before_ties].partition_point(|&v| lp_a - v > FAR_CUTOFF);
+        let mut pos_deriv_a = 0.0;
+        for b in near_start..before_ties {
+            let contrib = 1.0 / (1.0 + exp_pair(b, a));
+            pos_deriv_a += contrib * (1.0 - contrib);
+        }
+
+        let inf = pos_deriv_a - neg_deriv_a;
+        (row_sum, n - after_ties, after_ties - (a + 1), inf * inf)
+    };
+
+    let merge = |a: (f64, usize, usize, f64), b: (f64, usize, usize, f64)| {
+        (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3)
+    };
+    let (total_sum, total_pairs, total_ties, var_numer) = if n >= 256 {
+        (0..n)
+            .into_par_iter()
+            .map(eval_row)
+            .reduce(|| (0.0, 0, 0, 0.0), merge)
+    } else {
+        (0..n).map(eval_row).fold((0.0, 0, 0, 0.0), merge)
+    };
+
+    let cpe = if total_pairs > 0 {
+        total_sum / total_pairs as f64
     } else {
         0.5
     };
 
-    let variance = if accumulator.total_pairs > 0 {
-        let n_f = n as f64;
-        let pairs_f = accumulator.total_pairs as f64;
-        let mut var_sum = 0.0;
-
-        for &inf in &accumulator.influence_sums {
-            let normalized = inf / pairs_f;
-            var_sum += normalized * normalized;
-        }
-
-        var_sum / n_f
+    let variance = if total_pairs > 0 {
+        let pairs_f = total_pairs as f64;
+        var_numer / (pairs_f * pairs_f * n as f64)
     } else {
         0.0
     };
@@ -171,8 +152,8 @@ pub(crate) fn gonen_heller_core(linear_predictor: &[f64]) -> GonenHellerResult {
 
     GonenHellerResult {
         cpe,
-        n_pairs: accumulator.total_pairs,
-        n_ties: accumulator.total_ties,
+        n_pairs: total_pairs,
+        n_ties: total_ties,
         variance,
         std_error,
         ci_lower,

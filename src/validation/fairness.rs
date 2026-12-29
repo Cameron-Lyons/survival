@@ -3,6 +3,7 @@ use crate::internal::statistical::concordance_index_with_horizon;
 use crate::internal::validation::{validate_risk_survival_inputs, value_error};
 use pyo3::prelude::*;
 use rayon::prelude::*;
+use std::collections::BTreeMap;
 
 const DEFAULT_NOISE_LEVELS: &[f64] = &[0.01, 0.05, 0.1, 0.2];
 
@@ -113,30 +114,17 @@ pub fn compute_fairness_metrics(
     let threshold_time =
         threshold_time.unwrap_or_else(|| time.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
 
-    let unique_groups: Vec<i32> = {
-        let mut groups: Vec<i32> = protected_attribute.clone();
-        groups.sort();
-        groups.dedup();
-        groups
-    };
-
-    let group_data: Vec<(Vec<f64>, Vec<f64>, Vec<i32>)> = unique_groups
-        .iter()
-        .map(|g| {
-            let indices: Vec<usize> = protected_attribute
-                .iter()
-                .enumerate()
-                .filter(|(_, attr)| **attr == *g)
-                .map(|(i, _)| i)
-                .collect();
-
-            let risks: Vec<f64> = indices.iter().map(|&i| risk_scores[i]).collect();
-            let times: Vec<f64> = indices.iter().map(|&i| time[i]).collect();
-            let events: Vec<i32> = indices.iter().map(|&i| event[i]).collect();
-
-            (risks, times, events)
-        })
-        .collect();
+    type SurvivalBucket = (Vec<f64>, Vec<f64>, Vec<i32>);
+    let mut group_buckets: BTreeMap<i32, SurvivalBucket> = BTreeMap::new();
+    for i in 0..n {
+        let entry = group_buckets
+            .entry(protected_attribute[i])
+            .or_insert_with(|| (Vec::new(), Vec::new(), Vec::new()));
+        entry.0.push(risk_scores[i]);
+        entry.1.push(time[i]);
+        entry.2.push(event[i]);
+    }
+    let group_data: Vec<SurvivalBucket> = group_buckets.into_values().collect();
 
     let group_sizes: Vec<usize> = group_data.iter().map(|(r, _, _)| r.len()).collect();
 
@@ -147,8 +135,8 @@ pub fn compute_fairness_metrics(
 
     let median_risk: f64 = {
         let mut sorted: Vec<f64> = risk_scores.clone();
-        sorted.sort_by(f64::total_cmp);
-        sorted[sorted.len() / 2]
+        let mid = sorted.len() / 2;
+        *sorted.select_nth_unstable_by(mid, f64::total_cmp).1
     };
 
     let group_high_risk_rates: Vec<f64> = group_data
@@ -295,26 +283,33 @@ pub fn assess_model_robustness(
         var.sqrt()
     };
 
-    let perturbed_c_indices: Vec<f64> = noise_levels
-        .iter()
-        .flat_map(|&noise| {
-            (0..n_perturbations)
-                .map(|_| {
-                    let perturbed: Vec<f64> = risk_scores
-                        .iter()
-                        .map(|&r| {
-                            let u1: f64 = rng.f64().max(1e-10);
-                            let u2: f64 = rng.f64();
-                            let normal =
-                                (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
-                            r + noise * risk_std * normal
-                        })
-                        .collect();
-                    compute_c_index(&perturbed, &time, &event)
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let total_perturbations = noise_levels.len() * n_perturbations;
+    let mut perturbed_sets: Vec<Vec<f64>> = Vec::with_capacity(total_perturbations);
+    for &noise in noise_levels {
+        let scale = noise * risk_std;
+        for _ in 0..n_perturbations {
+            let mut perturbed = Vec::with_capacity(n);
+            for &r in &risk_scores {
+                let u1: f64 = rng.f64().max(1e-10);
+                let u2: f64 = rng.f64();
+                let normal = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
+                perturbed.push(r + scale * normal);
+            }
+            perturbed_sets.push(perturbed);
+        }
+    }
+
+    let perturbed_c_indices: Vec<f64> = if total_perturbations >= 4 && n >= 64 {
+        perturbed_sets
+            .par_iter()
+            .map(|perturbed| compute_c_index(perturbed, &time, &event))
+            .collect()
+    } else {
+        perturbed_sets
+            .iter()
+            .map(|perturbed| compute_c_index(perturbed, &time, &event))
+            .collect()
+    };
 
     let sensitivities: Vec<f64> = perturbed_c_indices
         .iter()
@@ -380,37 +375,30 @@ pub fn subgroup_analysis(
     validate_risk_survival_inputs(&risk_scores, &time, &event)?;
     validate_subgroup_labels(&subgroup_labels, n)?;
 
-    let unique_subgroups: Vec<String> = {
-        let mut groups: Vec<String> = subgroup_labels.clone();
-        groups.sort();
-        groups.dedup();
-        groups
-    };
-
-    let subgroup_data: Vec<(Vec<f64>, Vec<f64>, Vec<i32>)> = unique_subgroups
-        .iter()
-        .map(|g| {
-            let indices: Vec<usize> = subgroup_labels
-                .iter()
-                .enumerate()
-                .filter(|(_, label)| *label == g)
-                .map(|(i, _)| i)
-                .collect();
-
-            let risks: Vec<f64> = indices.iter().map(|&i| risk_scores[i]).collect();
-            let times: Vec<f64> = indices.iter().map(|&i| time[i]).collect();
-            let events: Vec<i32> = indices.iter().map(|&i| event[i]).collect();
-
-            (risks, times, events)
-        })
-        .collect();
+    type SurvivalBucket = (Vec<f64>, Vec<f64>, Vec<i32>);
+    let mut subgroup_buckets: BTreeMap<&str, SurvivalBucket> = BTreeMap::new();
+    for i in 0..n {
+        let entry = subgroup_buckets
+            .entry(subgroup_labels[i].as_str())
+            .or_insert_with(|| (Vec::new(), Vec::new(), Vec::new()));
+        entry.0.push(risk_scores[i]);
+        entry.1.push(time[i]);
+        entry.2.push(event[i]);
+    }
+    let unique_subgroups: Vec<String> = subgroup_buckets.keys().map(|&k| k.to_string()).collect();
+    let subgroup_data: Vec<SurvivalBucket> = subgroup_buckets.into_values().collect();
 
     let subgroup_sizes: Vec<usize> = subgroup_data.iter().map(|(r, _, _)| r.len()).collect();
 
-    let subgroup_c_indices: Vec<f64> = subgroup_data
-        .par_iter()
-        .map(|(risks, times, events)| compute_c_index(risks, times, events))
-        .collect();
+    let (subgroup_c_indices, overall_c_index): (Vec<f64>, f64) = rayon::join(
+        || {
+            subgroup_data
+                .par_iter()
+                .map(|(risks, times, events)| compute_c_index(risks, times, events))
+                .collect()
+        },
+        || compute_c_index(&risk_scores, &time, &event),
+    );
 
     let subgroup_event_rates: Vec<f64> = subgroup_data
         .iter()
@@ -419,8 +407,6 @@ pub fn subgroup_analysis(
             n_events as f64 / events.len().max(1) as f64
         })
         .collect();
-
-    let overall_c_index = compute_c_index(&risk_scores, &time, &event);
 
     let disparity_ratio = if subgroup_c_indices.len() >= 2 {
         let max_c = subgroup_c_indices

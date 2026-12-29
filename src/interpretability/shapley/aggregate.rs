@@ -1,3 +1,71 @@
+struct TimeAggregator {
+    method: AggregationMethod,
+    n_times: usize,
+    total_time: f64,
+    time_diffs: Vec<f64>,
+    time_weights: Vec<f64>,
+}
+
+impl TimeAggregator {
+    fn new(time_points: &[f64], method: AggregationMethod) -> Self {
+        let n_times = time_points.len();
+        let time_diffs = if n_times >= 2 {
+            time_points.windows(2).map(|w| w[1] - w[0]).collect()
+        } else {
+            Vec::new()
+        };
+        let total_time = time_points.last().unwrap_or(&1.0) - time_points.first().unwrap_or(&0.0);
+        let time_weights = if total_time > 0.0 {
+            time_points
+                .iter()
+                .map(|&t| 1.0 - (t - time_points[0]) / total_time)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            method,
+            n_times,
+            total_time,
+            time_diffs,
+            time_weights,
+        }
+    }
+
+    #[inline]
+    fn aggregate_series(&self, values: &[f64]) -> f64 {
+        match self.method {
+            AggregationMethod::Mean => {
+                values.iter().map(|v| v.abs()).sum::<f64>() / self.n_times as f64
+            }
+            AggregationMethod::MaxAbsolute => values.iter().map(|v| v.abs()).fold(0.0, f64::max),
+            AggregationMethod::Integral => {
+                if self.n_times < 2 {
+                    values.first().copied().unwrap_or(0.0).abs()
+                } else {
+                    self.time_diffs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &dt)| (values[i + 1].abs() + values[i].abs()) * 0.5 * dt)
+                        .sum()
+                }
+            }
+            AggregationMethod::TimeWeighted => {
+                if self.total_time <= 0.0 {
+                    values.iter().map(|v| v.abs()).sum::<f64>() / self.n_times as f64
+                } else {
+                    self.time_weights
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &w)| values[i].abs() * w)
+                        .sum::<f64>()
+                        / self.n_times as f64
+                }
+            }
+        }
+    }
+}
+
 fn aggregate_shap_values(
     shap_values: &[Vec<Vec<f64>>],
     time_points: &[f64],
@@ -10,69 +78,20 @@ fn aggregate_shap_values(
         return vec![0.0; n_features];
     }
 
-    let time_diffs: Vec<f64> = if n_times >= 2 {
-        time_points.windows(2).map(|w| w[1] - w[0]).collect()
-    } else {
-        Vec::new()
-    };
-
-    let total_time = time_points.last().unwrap_or(&1.0) - time_points.first().unwrap_or(&0.0);
-    let time_weights: Vec<f64> = if total_time > 0.0 {
-        time_points
+    let agg = TimeAggregator::new(time_points, method);
+    let agg_feature = |f: usize| {
+        let total: f64 = shap_values
             .iter()
-            .map(|&t| 1.0 - (t - time_points[0]) / total_time)
-            .collect()
-    } else {
-        Vec::new()
+            .map(|sample| agg.aggregate_series(&sample[f]))
+            .sum();
+        total / n_samples as f64
     };
 
-    let mut importance = vec![0.0; n_features];
-
-    for f in 0..n_features {
-        let mut feature_agg = 0.0;
-
-        for sample in shap_values.iter() {
-            let shap_t = &sample[f];
-
-            let sample_agg = match method {
-                AggregationMethod::Mean => {
-                    shap_t.iter().map(|v| v.abs()).sum::<f64>() / n_times as f64
-                }
-                AggregationMethod::MaxAbsolute => {
-                    shap_t.iter().map(|v| v.abs()).fold(0.0, f64::max)
-                }
-                AggregationMethod::Integral => {
-                    if n_times < 2 {
-                        shap_t.first().copied().unwrap_or(0.0).abs()
-                    } else {
-                        let mut integral = 0.0;
-                        for i in 0..time_diffs.len() {
-                            let avg = (shap_t[i + 1].abs() + shap_t[i].abs()) / 2.0;
-                            integral += avg * time_diffs[i];
-                        }
-                        integral
-                    }
-                }
-                AggregationMethod::TimeWeighted => {
-                    if total_time <= 0.0 {
-                        shap_t.iter().map(|v| v.abs()).sum::<f64>() / n_times as f64
-                    } else {
-                        let mut weighted_sum = 0.0;
-                        for (i, &weight) in time_weights.iter().enumerate() {
-                            weighted_sum += shap_t[i].abs() * weight;
-                        }
-                        weighted_sum / n_times as f64
-                    }
-                }
-            };
-
-            feature_agg += sample_agg;
-        }
-
-        importance[f] = feature_agg / n_samples as f64;
+    if n_features > 1 && n_features.saturating_mul(n_samples).saturating_mul(n_times) >= 16_384 {
+        (0..n_features).into_par_iter().map(agg_feature).collect()
+    } else {
+        (0..n_features).map(agg_feature).collect()
     }
-
-    importance
 }
 
 #[pyfunction]
@@ -109,13 +128,15 @@ pub fn aggregate_survshap(
         }
     }
 
-    Ok(aggregate_shap_values(
-        &shap_values,
-        &time_points,
-        method,
-        n_features,
-        n_times,
-    ))
+    crate::interpretability::detach_gil(move || {
+        Ok(aggregate_shap_values(
+            &shap_values,
+            &time_points,
+            method,
+            n_features,
+            n_times,
+        ))
+    })
 }
 
 #[pyfunction]
@@ -174,4 +195,3 @@ pub fn survshap_from_model(
         aggregation_method,
     )
 }
-

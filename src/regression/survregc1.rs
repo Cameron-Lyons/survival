@@ -1,14 +1,251 @@
 use crate::error::SurvivalResult;
 use crate::regression::cox_gram::{GRAM_MIN_VARIABLES, add_weighted_gram, gram_scratch};
 use crate::regression::survreg_density::{SurvregDensitySource, check_density_batch};
-use crate::regression::survreg_distributions::SurvregDistribution;
-use crate::regression::survreg_kernels::{BuiltinKernel, with_builtin_kernel};
-use ndarray::{Array2, ArrayView2};
+use crate::regression::survreg_distributions::{SurvregDistribution, SurvregFamily};
+use crate::regression::survreg_kernels::{
+    BuiltinKernel, ExtremeValue, exp_f64_fast_bounded, with_builtin_kernel,
+};
+use ndarray::{Array2, ArrayView2, s};
 use rayon::prelude::*;
 
 const SMALL: f64 = -200.0;
 const PARALLEL_SWEEP_THRESHOLD: usize = 8_192;
 const PARALLEL_SWEEP_CHUNK: usize = 4_096;
+const DIRECT_THRESHOLD: usize = 1000;
+const PARALLEL_THRESHOLD: usize = 16_384;
+const PARALLEL_WORK_THRESHOLD: usize = 48_000;
+const GRAM_PARALLEL_THRESHOLD: usize = 8192;
+
+/// Reusable scratch buffers for repeated `survreg6` likelihood evaluations
+/// across Newton-Raphson iterations.
+#[derive(Default)]
+pub(crate) struct SurvregWorkspace {
+    info_weights: Vec<f64>,
+    score_weights: Vec<f64>,
+    gram_scratch: Option<Array2<f64>>,
+    status_cache: Option<(usize, usize, bool)>,
+}
+
+impl SurvregWorkspace {
+    #[inline]
+    fn all_binary_status(&mut self, status: &[i32]) -> bool {
+        let key = (status.as_ptr() as usize, status.len());
+        if let Some((ptr, len, is_bin)) = self.status_cache
+            && ptr == key.0
+            && len == key.1
+        {
+            return is_bin;
+        }
+        let is_bin = status.iter().all(|&s| (s as u32) <= 1);
+        self.status_cache = Some((key.0, key.1, is_bin));
+        is_bin
+    }
+}
+
+fn sweep_extreme_value_binary_impl<const FIXED: usize>(
+    slices: SweepSlices<'_>,
+    start: usize,
+    end: usize,
+    beta: &[f64],
+    scales: &StratumScales,
+    u: &mut [f64],
+    imat: &mut [f64],
+) -> f64 {
+    const BLK: usize = 64;
+    let nvar = if FIXED > 0 { FIXED } else { slices.nvar };
+    let nvar2 = slices.nvar2;
+    let has_scale = slices.nstrat != 0;
+    let inv_sigma = scales.inv_sigma[0];
+    let inv_sigma2 = scales.inv_sigma2[0];
+    let log_sigma = scales.log_sigma[0];
+
+    let mut loglik = 0.0;
+    let mut z_buf = [0.0f64; BLK];
+    let mut zc_buf = [0.0f64; BLK];
+    let mut w_buf = [0.0f64; BLK];
+
+    let mut u_acc = [0.0f64; 4];
+    let mut imat_acc = [0.0f64; 16];
+    let mut us = 0.0;
+    let mut ms_acc = [0.0f64; 4];
+    let mut mss = 0.0;
+
+    let mut pos = start;
+    while pos < end {
+        let len = (end - pos).min(BLK);
+        let mut any_fallback = false;
+        for k in 0..len {
+            let p = pos + k;
+            let x = &slices.design[p * nvar..(p + 1) * nvar];
+            let mut eta = slices.offset[p];
+            for j in 0..nvar {
+                eta += x[j] * beta[j];
+            }
+            let z = (slices.y1[p] - eta) * inv_sigma;
+            let zc = z.clamp(-200.0, 200.0);
+            z_buf[k] = z;
+            zc_buf[k] = zc;
+            if !z.is_finite() || zc >= 6.55 {
+                any_fallback = true;
+            }
+        }
+        if any_fallback {
+            for p in pos..pos + len {
+                let x = &slices.design[p * nvar..(p + 1) * nvar];
+                let mut eta = slices.offset[p];
+                for j in 0..nvar {
+                    eta += x[j] * beta[j];
+                }
+                let c = slices.contribution_fast(ExtremeValue, p, eta, scales, 0);
+                let wt = slices.weights[p];
+                loglik += c.g * wt;
+                let scale = has_scale.then_some(nvar);
+                c.accumulate(x, scale, wt, u, imat, None);
+            }
+            pos += len;
+            continue;
+        }
+        for k in 0..len {
+            w_buf[k] = exp_f64_fast_bounded(zc_buf[k]);
+        }
+        for k in 0..len {
+            let p = pos + k;
+            let x = &slices.design[p * nvar..(p + 1) * nvar];
+            let d = slices.status[p] as f64;
+            let w = w_buf[k];
+            let z = z_buf[k];
+            let wt = slices.weights[p];
+            let wm_d = w - d;
+            loglik += wt * (d * (zc_buf[k] - log_sigma) - w);
+            if FIXED > 0 {
+                let g_wt = wm_d * wt;
+                let h_wt = w * wt;
+                for i in 0..nvar {
+                    let xi = x[i];
+                    u_acc[i] += g_wt * xi;
+                    let h_xi = h_wt * xi;
+                    for j in 0..=i {
+                        imat_acc[i * nvar + j] += h_xi * x[j];
+                    }
+                }
+                if has_scale {
+                    let wz_dm = w * (z + 1.0) - d;
+                    let s_wt = wz_dm * wt;
+                    us += wt * (wm_d * z - d);
+                    for j in 0..nvar {
+                        ms_acc[j] += s_wt * x[j];
+                    }
+                    mss += s_wt * z;
+                }
+            } else {
+                let dg_w = wm_d * inv_sigma * wt;
+                let h_w = w * inv_sigma2 * wt;
+                for i in 0..nvar {
+                    let xi = x[i];
+                    u[i] += dg_w * xi;
+                    let h_xi = h_w * xi;
+                    let base = i * nvar2;
+                    for j in 0..=i {
+                        imat[base + j] += h_xi * x[j];
+                    }
+                }
+                if has_scale {
+                    let wz_dm = w * (z + 1.0) - d;
+                    u[nvar] += wt * (wm_d * z - d);
+                    let dsg_w = wz_dm * inv_sigma * wt;
+                    let base = nvar * nvar2;
+                    for j in 0..nvar {
+                        imat[base + j] += dsg_w * x[j];
+                    }
+                    imat[base + nvar] += wt * z * wz_dm;
+                }
+            }
+        }
+        pos += len;
+    }
+    if FIXED > 0 {
+        for i in 0..nvar {
+            u[i] += u_acc[i] * inv_sigma;
+            let base = i * nvar2;
+            for j in 0..=i {
+                imat[base + j] += imat_acc[i * nvar + j] * inv_sigma2;
+            }
+        }
+        if has_scale {
+            u[nvar] += us;
+            let row = nvar * nvar2;
+            for j in 0..nvar {
+                imat[row + j] += ms_acc[j] * inv_sigma;
+            }
+            imat[row + nvar] += mss;
+        }
+    }
+    loglik
+}
+
+/// Branchless 64-row blocked Weibull / ExtremeValue sweep over `[start..end)`
+/// when all rows have `status` in `{0, 1}`, `!with_jj`, and `nstrat <= 1`.
+fn sweep_extreme_value_binary_range(
+    slices: SweepSlices<'_>,
+    start: usize,
+    end: usize,
+    beta: &[f64],
+    scales: &StratumScales,
+    u: &mut [f64],
+    imat: &mut [f64],
+) -> f64 {
+    match slices.nvar {
+        1 => sweep_extreme_value_binary_impl::<1>(slices, start, end, beta, scales, u, imat),
+        2 => sweep_extreme_value_binary_impl::<2>(slices, start, end, beta, scales, u, imat),
+        3 => sweep_extreme_value_binary_impl::<3>(slices, start, end, beta, scales, u, imat),
+        4 => sweep_extreme_value_binary_impl::<4>(slices, start, end, beta, scales, u, imat),
+        _ => sweep_extreme_value_binary_impl::<0>(slices, start, end, beta, scales, u, imat),
+    }
+}
+
+/// Computes `block += alpha * rows' diag(weights) rows`, splitting rows across
+/// Rayon threads when `rows.nrows() >= GRAM_PARALLEL_THRESHOLD`.
+pub(crate) fn add_weighted_gram_parallel(
+    block: &mut Array2<f64>,
+    rows: ArrayView2<'_, f64>,
+    weights: &[f64],
+    alpha: f64,
+    scratch: &mut Option<Array2<f64>>,
+) {
+    let n = rows.nrows();
+    let nvar = rows.ncols();
+    if n < GRAM_PARALLEL_THRESHOLD {
+        let buf = match scratch {
+            Some(existing) if existing.ncols() == nvar && existing.nrows() >= n.max(1) => existing,
+            slot => slot.insert(gram_scratch(n, nvar)),
+        };
+        add_weighted_gram(block, rows, weights, alpha, buf);
+        return;
+    }
+    let chunks = rayon::current_num_threads().clamp(2, 16);
+    let chunk_size = n.div_ceil(chunks).max(512);
+    let partials: Vec<Array2<f64>> = (0..n)
+        .into_par_iter()
+        .step_by(chunk_size)
+        .map(|start| {
+            let end = (start + chunk_size).min(n);
+            let mut local = Array2::zeros((nvar, nvar));
+            let mut local_scratch = gram_scratch(end - start, nvar);
+            add_weighted_gram(
+                &mut local,
+                rows.slice(s![start..end, ..]),
+                &weights[start..end],
+                alpha,
+                &mut local_scratch,
+            );
+            local
+        })
+        .collect();
+    // Deterministic chunk order accumulation.
+    for local in partials {
+        *block += &local;
+    }
+}
 
 pub(crate) struct SurvregKernel<'a> {
     pub y1: &'a [f64],
@@ -251,13 +488,184 @@ impl BlockLikelihood {
 struct StratumScales {
     sigma: Vec<f64>,
     log_sigma: Vec<f64>,
+    inv_sigma: Vec<f64>,
+    inv_sigma2: Vec<f64>,
 }
 
 impl StratumScales {
     fn new(log_scales: &[f64]) -> Self {
         let sigma: Vec<f64> = log_scales.iter().map(|value| value.exp()).collect();
         let log_sigma = sigma.iter().map(|value| value.ln()).collect();
-        Self { sigma, log_sigma }
+        let inv_sigma: Vec<f64> = sigma.iter().map(|&s| 1.0 / s).collect();
+        let inv_sigma2: Vec<f64> = inv_sigma.iter().map(|&is| is * is).collect();
+        Self {
+            sigma,
+            log_sigma,
+            inv_sigma,
+            inv_sigma2,
+        }
+    }
+
+    /// True iff `1 / sigma`, `1 / sigma^2`, and `ln(sigma)` are finite for
+    /// every stratum, ensuring `sz * inv_sigma` cannot spuriously overflow on
+    /// subnormal or non-finite scales.
+    #[inline]
+    fn all_finite(&self) -> bool {
+        self.inv_sigma.iter().all(|v| v.is_finite())
+            && self.inv_sigma2.iter().all(|v| v.is_finite())
+            && self.log_sigma.iter().all(|v| v.is_finite())
+    }
+}
+
+/// Sync view of `SurvregKernel`'s data slices (without `dyn SurvregDensitySource`)
+/// for Rayon-parallel builtin likelihood sweeps.
+#[derive(Clone, Copy)]
+struct SweepSlices<'a> {
+    y1: &'a [f64],
+    y2: &'a [f64],
+    status: &'a [i32],
+    design: &'a [f64],
+    weights: &'a [f64],
+    offset: &'a [f64],
+    strata: &'a [usize],
+    nvar: usize,
+    nstrat: usize,
+    nvar2: usize,
+}
+
+impl<'a> SweepSlices<'a> {
+    #[inline(always)]
+    fn stratum(self, person: usize) -> usize {
+        if self.nstrat > 1 {
+            self.strata[person]
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    fn contribution_fast<K: BuiltinKernel>(
+        self,
+        kernel: K,
+        person: usize,
+        eta: f64,
+        scales: &StratumScales,
+        stratum: usize,
+    ) -> Contribution {
+        let sigma = scales.sigma[stratum];
+        let inv_sigma = scales.inv_sigma[stratum];
+        let inv_sigma2 = scales.inv_sigma2[stratum];
+        let sz = self.y1[person] - eta;
+        let z = sz * inv_sigma;
+        match self.status[person] {
+            1 => {
+                let log_sigma = scales.log_sigma[stratum];
+                if let Some([g, dg, ddg, dsig, ddsig, dsg]) =
+                    kernel.direct_exact(z, inv_sigma, inv_sigma2, log_sigma)
+                {
+                    Contribution {
+                        g,
+                        dg,
+                        ddg,
+                        dsig,
+                        ddsig,
+                        dsg,
+                    }
+                } else {
+                    Contribution::exact_from(kernel.exact(z), z, sz, sigma, log_sigma)
+                }
+            }
+            0 => {
+                if let Some([g, dg, ddg, dsig, ddsig, dsg]) =
+                    kernel.direct_right(z, inv_sigma, inv_sigma2)
+                {
+                    Contribution {
+                        g,
+                        dg,
+                        ddg,
+                        dsig,
+                        ddsig,
+                        dsg,
+                    }
+                } else {
+                    Contribution::right_from(kernel.censored_right(z), z, sz, sigma)
+                }
+            }
+            2 => Contribution::left_from(kernel.censored_left(z), z, sz, sigma),
+            _ => {
+                let zu = (self.y2[person] - eta) * inv_sigma;
+                Contribution::interval_from(kernel.censored(z), kernel.censored(zu), z, zu, sigma)
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn loglik_fast<K: BuiltinKernel>(
+        self,
+        kernel: K,
+        person: usize,
+        eta: f64,
+        scales: &StratumScales,
+        stratum: usize,
+    ) -> f64 {
+        let inv_sigma = scales.inv_sigma[stratum];
+        let sz = self.y1[person] - eta;
+        let z = sz * inv_sigma;
+        match self.status[person] {
+            1 => {
+                let log_sigma = scales.log_sigma[stratum];
+                if let Some(g) = kernel.direct_exact_g(z, log_sigma) {
+                    g
+                } else {
+                    let f = kernel.exact(z)[1];
+                    if f <= 0.0 { SMALL } else { f.ln() - log_sigma }
+                }
+            }
+            0 => {
+                if let Some(g) = kernel.direct_right_g(z) {
+                    g
+                } else {
+                    let s = kernel.censored_right(z)[1];
+                    if s <= 0.0 { SMALL } else { s.ln() }
+                }
+            }
+            2 => {
+                let c = kernel.censored_left(z)[0];
+                if c <= 0.0 { SMALL } else { c.ln() }
+            }
+            _ => {
+                let zu = (self.y2[person] - eta) * inv_sigma;
+                let funs = kernel.censored(z);
+                let ufun = kernel.censored(zu);
+                let temp = if z > 0.0 {
+                    funs[1] - ufun[1]
+                } else {
+                    ufun[0] - funs[0]
+                };
+                if temp <= 0.0 { SMALL } else { temp.ln() }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn block_eta(
+        self,
+        person: usize,
+        x: &[f64],
+        beta: &[f64],
+        frailty: Option<&SparseFrailty<'_>>,
+    ) -> f64 {
+        let nf = frailty.map_or(0, |f| f.nf);
+        let nvar = x.len();
+        let mut eta = 0.0;
+        for (xi, b) in x.iter().zip(&beta[nf..nf + nvar]) {
+            eta += b * xi;
+        }
+        eta += self.offset[person];
+        if let Some(frailty) = frailty {
+            eta += beta[frailty.group[person]];
+        }
+        eta
     }
 }
 
@@ -333,10 +741,35 @@ impl SurvregKernel<'_> {
         StratumScales::new(&beta[first..first + self.nstrat.max(1)])
     }
 
+    fn slices<'a>(&'a self, design: &'a [f64]) -> SweepSlices<'a> {
+        SweepSlices {
+            y1: self.y1,
+            y2: self.y2,
+            status: self.status,
+            design,
+            weights: self.weights,
+            offset: self.offset,
+            strata: self.strata,
+            nvar: self.nvar(),
+            nstrat: self.nstrat,
+            nvar2: self.nvar2(),
+        }
+    }
+
     pub(crate) fn evaluate(
         &self,
         beta: &[f64],
         with_jj: bool,
+    ) -> SurvivalResult<SurvregLikelihood> {
+        let mut workspace = SurvregWorkspace::default();
+        self.evaluate_with_workspace(beta, with_jj, &mut workspace)
+    }
+
+    pub(crate) fn evaluate_with_workspace(
+        &self,
+        beta: &[f64],
+        with_jj: bool,
+        workspace: &mut SurvregWorkspace,
     ) -> SurvivalResult<SurvregLikelihood> {
         let nvar = self.nvar();
         debug_assert!(beta.len() > nvar, "beta must carry a log(scale)");
@@ -346,19 +779,324 @@ impl SurvregKernel<'_> {
         Ok(
             match self.prepare_contributions(beta, None, design, &scales)? {
                 Contributions::Batch(rows) => {
-                    self.likelihood_sweep(design, with_jj, &BatchTerms(&rows))
+                    self.likelihood_sweep(design, with_jj, &BatchTerms(&rows), workspace)
                 }
                 Contributions::Builtin(distribution) => {
+                    let n = self.n();
+                    let finite_scales = scales.all_finite();
+                    let use_parallel = finite_scales
+                        && (n >= PARALLEL_THRESHOLD || n * nvar >= PARALLEL_WORK_THRESHOLD);
+                    if finite_scales
+                        && distribution.family == SurvregFamily::ExtremeValue
+                        && !with_jj
+                        && self.nstrat <= 1
+                        && nvar < GRAM_MIN_VARIABLES
+                        && n >= DIRECT_THRESHOLD
+                        && workspace.all_binary_status(self.status)
+                    {
+                        let slices = self.slices(design);
+                        let nvar2 = slices.nvar2;
+                        let total = if use_parallel {
+                            let n_chunks = rayon::current_num_threads().clamp(2, 16);
+                            let chunk_size = n.div_ceil(n_chunks).max(1024);
+                            let parts: Vec<SweepSums> = (0..n)
+                                .into_par_iter()
+                                .step_by(chunk_size)
+                                .map(|start| {
+                                    let end = (start + chunk_size).min(n);
+                                    let mut sums = SweepSums::zeros(nvar2, false);
+                                    sums.loglik = sweep_extreme_value_binary_range(
+                                        slices,
+                                        start,
+                                        end,
+                                        beta,
+                                        &scales,
+                                        &mut sums.u,
+                                        &mut sums.imat,
+                                    );
+                                    sums
+                                })
+                                .collect();
+                            SweepSums::reduce(nvar2, false, parts)
+                        } else {
+                            let mut sums = SweepSums::zeros(nvar2, false);
+                            sums.loglik = sweep_extreme_value_binary_range(
+                                slices,
+                                0,
+                                n,
+                                beta,
+                                &scales,
+                                &mut sums.u,
+                                &mut sums.imat,
+                            );
+                            sums
+                        };
+                        return Ok(total.into_likelihood(nvar2));
+                    }
                     with_builtin_kernel!(distribution, kernel => {
-                        self.likelihood_sweep(
-                            design,
-                            with_jj,
-                            &BuiltinTerms { survreg: self, kernel, beta, scales: &scales },
-                        )
+                        if use_parallel || (finite_scales && n >= DIRECT_THRESHOLD) {
+                            self.likelihood_sweep_builtin(
+                                self.slices(design),
+                                kernel,
+                                beta,
+                                &scales,
+                                with_jj,
+                                use_parallel,
+                                workspace,
+                            )
+                        } else {
+                            self.likelihood_sweep(
+                                design,
+                                with_jj,
+                                &BuiltinTerms { survreg: self, kernel, beta, scales: &scales },
+                                workspace,
+                            )
+                        }
                     })
                 }
             },
         )
+    }
+
+    fn sweep_builtin_gram_chunk<K: BuiltinKernel>(
+        slices: SweepSlices<'_>,
+        kernel: K,
+        beta: &[f64],
+        scales: &StratumScales,
+        start: usize,
+        info_chunk: &mut [f64],
+        mut score_chunk: Option<&mut [f64]>,
+    ) -> SweepSums {
+        let nvar = slices.nvar;
+        let nvar2 = slices.nvar2;
+        let mut sums = SweepSums::zeros(nvar2, score_chunk.is_some());
+        for (local, info_slot) in info_chunk.iter_mut().enumerate() {
+            let person = start + local;
+            let stratum = slices.stratum(person);
+            let x = &slices.design[person * nvar..(person + 1) * nvar];
+            let eta = slices.offset[person]
+                + x.iter()
+                    .zip(&beta[..nvar])
+                    .map(|(xv, bv)| xv * bv)
+                    .sum::<f64>();
+            let c = slices.contribution_fast(kernel, person, eta, scales, stratum);
+            let w = slices.weights[person];
+            sums.loglik += c.g * w;
+            let scale = (slices.nstrat != 0).then_some(nvar + stratum);
+            c.accumulate_outside_block(
+                x,
+                scale,
+                w,
+                &mut sums.u,
+                &mut sums.imat,
+                sums.jj.as_deref_mut(),
+            );
+            *info_slot = c.ddg * w;
+            if let Some(sc) = score_chunk.as_deref_mut() {
+                sc[local] = c.dg * c.dg * w;
+            }
+        }
+        sums
+    }
+
+    fn sweep_builtin_scalar_fixed<const FIXED: usize, K: BuiltinKernel>(
+        slices: SweepSlices<'_>,
+        kernel: K,
+        beta: &[f64],
+        scales: &StratumScales,
+        start: usize,
+        end: usize,
+        with_jj: bool,
+    ) -> SweepSums {
+        let nvar = if FIXED > 0 { FIXED } else { slices.nvar };
+        let nvar2 = slices.nvar2;
+        let has_scale = slices.nstrat != 0;
+        let mut sums = SweepSums::zeros(nvar2, with_jj);
+        let mut u_acc = [0.0f64; 4];
+        let mut imat_acc = [0.0f64; 16];
+        let mut b_acc = [0.0f64; 4];
+        if FIXED > 0 {
+            b_acc[..FIXED].copy_from_slice(&beta[..FIXED]);
+        }
+        for person in start..end {
+            let stratum = slices.stratum(person);
+            let x = &slices.design[person * nvar..(person + 1) * nvar];
+            let mut eta = slices.offset[person];
+            if FIXED > 0 {
+                for j in 0..FIXED {
+                    eta += x[j] * b_acc[j];
+                }
+            } else {
+                for j in 0..nvar {
+                    eta += x[j] * beta[j];
+                }
+            }
+            let c = slices.contribution_fast(kernel, person, eta, scales, stratum);
+            let w = slices.weights[person];
+            sums.loglik += c.g * w;
+            let scale = has_scale.then_some(nvar + stratum);
+            if FIXED > 0 && !with_jj {
+                let dgw = c.dg * w;
+                let hw = -c.ddg * w;
+                for i in 0..nvar {
+                    let xi = x[i];
+                    u_acc[i] += dgw * xi;
+                    let hxi = hw * xi;
+                    let base = i * nvar;
+                    for j in 0..=i {
+                        imat_acc[base + j] += hxi * x[j];
+                    }
+                }
+                if let Some(k) = scale {
+                    sums.u[k] += w * c.dsig;
+                    let dsgw = -c.dsg * w;
+                    let row = k * nvar2;
+                    for (dst, &xj) in sums.imat[row..row + nvar].iter_mut().zip(&x[..nvar]) {
+                        *dst += dsgw * xj;
+                    }
+                    sums.imat[row + k] -= c.ddsig * w;
+                }
+            } else {
+                c.accumulate(
+                    x,
+                    scale,
+                    w,
+                    &mut sums.u,
+                    &mut sums.imat,
+                    sums.jj.as_deref_mut(),
+                );
+            }
+        }
+        if FIXED > 0 && !with_jj {
+            for (i, &ui) in u_acc.iter().enumerate().take(nvar) {
+                sums.u[i] += ui;
+                let dst_base = i * nvar2;
+                let src_base = i * nvar;
+                for j in 0..=i {
+                    sums.imat[dst_base + j] += imat_acc[src_base + j];
+                }
+            }
+        }
+        sums
+    }
+
+    /// Direct log-domain builtin sweep (serial for medium `n`, parallel deterministic
+    /// chunks for large `n`), using weighted Gram products when `nvar >= GRAM_MIN_VARIABLES`.
+    fn likelihood_sweep_builtin<K: BuiltinKernel>(
+        &self,
+        slices: SweepSlices<'_>,
+        kernel: K,
+        beta: &[f64],
+        scales: &StratumScales,
+        with_jj: bool,
+        parallel: bool,
+        workspace: &mut SurvregWorkspace,
+    ) -> SurvregLikelihood {
+        let n = slices.y1.len();
+        let nvar = slices.nvar;
+        let nvar2 = slices.nvar2;
+        let chunk_size = if parallel {
+            n.div_ceil(rayon::current_num_threads().clamp(2, 16))
+                .max(1024)
+        } else {
+            n
+        };
+
+        if nvar >= GRAM_MIN_VARIABLES {
+            workspace.info_weights.resize(n, 0.0);
+            if with_jj {
+                workspace.score_weights.resize(n, 0.0);
+            } else {
+                workspace.score_weights.clear();
+            }
+            let total = if parallel {
+                let parts: Vec<SweepSums> = if with_jj {
+                    workspace
+                        .info_weights
+                        .par_chunks_mut(chunk_size)
+                        .zip(workspace.score_weights.par_chunks_mut(chunk_size))
+                        .enumerate()
+                        .map(|(idx, (ic, sc))| {
+                            Self::sweep_builtin_gram_chunk(
+                                slices,
+                                kernel,
+                                beta,
+                                scales,
+                                idx * chunk_size,
+                                ic,
+                                Some(sc),
+                            )
+                        })
+                        .collect()
+                } else {
+                    workspace
+                        .info_weights
+                        .par_chunks_mut(chunk_size)
+                        .enumerate()
+                        .map(|(idx, ic)| {
+                            Self::sweep_builtin_gram_chunk(
+                                slices,
+                                kernel,
+                                beta,
+                                scales,
+                                idx * chunk_size,
+                                ic,
+                                None,
+                            )
+                        })
+                        .collect()
+                };
+                SweepSums::reduce(nvar2, with_jj, parts)
+            } else {
+                Self::sweep_builtin_gram_chunk(
+                    slices,
+                    kernel,
+                    beta,
+                    scales,
+                    0,
+                    &mut workspace.info_weights,
+                    with_jj.then_some(workspace.score_weights.as_mut_slice()),
+                )
+            };
+            if let Some(likelihood) = self.finish_gram(
+                slices.design,
+                total,
+                &workspace.info_weights,
+                &workspace.score_weights,
+                &mut workspace.gram_scratch,
+            ) {
+                return likelihood;
+            }
+        }
+
+        let run_scalar = |start: usize, end: usize| match nvar {
+            1 => Self::sweep_builtin_scalar_fixed::<1, _>(
+                slices, kernel, beta, scales, start, end, with_jj,
+            ),
+            2 => Self::sweep_builtin_scalar_fixed::<2, _>(
+                slices, kernel, beta, scales, start, end, with_jj,
+            ),
+            3 => Self::sweep_builtin_scalar_fixed::<3, _>(
+                slices, kernel, beta, scales, start, end, with_jj,
+            ),
+            4 => Self::sweep_builtin_scalar_fixed::<4, _>(
+                slices, kernel, beta, scales, start, end, with_jj,
+            ),
+            _ => Self::sweep_builtin_scalar_fixed::<0, _>(
+                slices, kernel, beta, scales, start, end, with_jj,
+            ),
+        };
+        let total = if parallel {
+            let parts: Vec<SweepSums> = (0..n)
+                .into_par_iter()
+                .step_by(chunk_size)
+                .map(|start| run_scalar(start, (start + chunk_size).min(n)))
+                .collect();
+            SweepSums::reduce(nvar2, with_jj, parts)
+        } else {
+            run_scalar(0, n)
+        };
+        total.into_likelihood(nvar2)
     }
 
     /// `survreg6`'s sweep over the observations: the log-likelihood, score,
@@ -371,9 +1109,10 @@ impl SurvregKernel<'_> {
         design: &[f64],
         with_jj: bool,
         terms: &T,
+        workspace: &mut SurvregWorkspace,
     ) -> SurvregLikelihood {
         if self.nvar() >= GRAM_MIN_VARIABLES
-            && let Some(likelihood) = self.likelihood_sweep_gram(design, with_jj, terms)
+            && let Some(likelihood) = self.likelihood_sweep_gram(design, with_jj, terms, workspace)
         {
             return likelihood;
         }
@@ -444,6 +1183,7 @@ impl SurvregKernel<'_> {
         design: &[f64],
         with_jj: bool,
         terms: &T,
+        workspace: &mut SurvregWorkspace,
     ) -> Option<SurvregLikelihood> {
         let nvar = self.nvar();
         let nvar2 = self.nvar2();
@@ -526,15 +1266,25 @@ impl SurvregKernel<'_> {
             };
             debug_assert_eq!(chunks.len(), n_chunks);
             let sums = Self::reduce_sweep_chunks(chunks, nvar2, with_jj);
-            return self.finish_gram(design, sums, &information_weights, &score_weights);
+            return self.finish_gram(
+                design,
+                sums,
+                &information_weights,
+                &score_weights,
+                &mut workspace.gram_scratch,
+            );
         }
 
         let mut loglik = 0.0;
         let mut u = vec![0.0; nvar2];
         let mut imat = vec![0.0; nvar2 * nvar2];
         let mut jj = with_jj.then(|| vec![0.0; nvar2 * nvar2]);
-        let mut information_weights = Vec::with_capacity(n);
-        let mut score_weights = Vec::with_capacity(if with_jj { n } else { 0 });
+        workspace.info_weights.clear();
+        workspace.info_weights.reserve(n);
+        workspace.score_weights.clear();
+        if with_jj {
+            workspace.score_weights.reserve(n);
+        }
         for person in 0..n {
             let stratum = self.stratum(person);
             let x = &design[person * nvar..(person + 1) * nvar];
@@ -550,9 +1300,11 @@ impl SurvregKernel<'_> {
                 &mut imat,
                 jj.as_deref_mut(),
             );
-            information_weights.push(contribution.ddg * w);
+            workspace.info_weights.push(contribution.ddg * w);
             if with_jj {
-                score_weights.push(contribution.dg * contribution.dg * w);
+                workspace
+                    .score_weights
+                    .push(contribution.dg * contribution.dg * w);
             }
         }
         self.finish_gram(
@@ -563,8 +1315,9 @@ impl SurvregKernel<'_> {
                 imat,
                 jj,
             },
-            &information_weights,
-            &score_weights,
+            &workspace.info_weights,
+            &workspace.score_weights,
+            &mut workspace.gram_scratch,
         )
     }
 
@@ -613,6 +1366,7 @@ impl SurvregKernel<'_> {
         sums: SweepSums,
         information_weights: &[f64],
         score_weights: &[f64],
+        scratch: &mut Option<Array2<f64>>,
     ) -> Option<SurvregLikelihood> {
         let nvar = self.nvar();
         let nvar2 = self.nvar2();
@@ -631,9 +1385,8 @@ impl SurvregKernel<'_> {
         }
         let rows = ArrayView2::from_shape((self.n(), nvar), design)
             .expect("one design row per observation");
-        let mut scratch = gram_scratch(self.n(), nvar);
         let mut block = Array2::zeros((nvar, nvar));
-        add_weighted_gram(&mut block, rows, information_weights, -1.0, &mut scratch);
+        add_weighted_gram_parallel(&mut block, rows, information_weights, -1.0, scratch);
         for i in 0..nvar {
             for j in 0..=i {
                 imat[i * nvar2 + j] += block[[i, j]];
@@ -641,7 +1394,7 @@ impl SurvregKernel<'_> {
         }
         if let Some(jj) = jj.as_deref_mut() {
             block.fill(0.0);
-            add_weighted_gram(&mut block, rows, score_weights, 1.0, &mut scratch);
+            add_weighted_gram_parallel(&mut block, rows, score_weights, 1.0, scratch);
             for i in 0..nvar {
                 for j in 0..=i {
                     jj[i * nvar2 + j] += block[[i, j]];
@@ -686,8 +1439,8 @@ impl SurvregKernel<'_> {
         let z = sz / sigma;
         match self.status[person] {
             1 => Contribution::exact_from(kernel.exact(z), z, sz, sigma, scales.log_sigma[stratum]),
-            0 => Contribution::right_from(kernel.censored(z), z, sz, sigma),
-            2 => Contribution::left_from(kernel.censored(z), z, sz, sigma),
+            0 => Contribution::right_from(kernel.censored_right(z), z, sz, sigma),
+            2 => Contribution::left_from(kernel.censored_left(z), z, sz, sigma),
             _ => {
                 let zu = (self.y2[person] - eta) / sigma;
                 Contribution::interval_from(kernel.censored(z), kernel.censored(zu), z, zu, sigma)
@@ -802,13 +1555,306 @@ impl SurvregKernel<'_> {
                 self.block_sweep(design, frailty, with_jj, out, |person, _, _| rows[person])
             }
             Contributions::Builtin(distribution) => with_builtin_kernel!(distribution, kernel => {
-                self.block_sweep(design, frailty, with_jj, out, |person, stratum, x| {
-                    let eta = self.block_eta(person, x, beta, frailty);
-                    self.builtin_contribution(kernel, person, eta, &scales, stratum)
-                })
+                let n = self.n();
+                let finite_scales = scales.all_finite();
+                if finite_scales
+                    && (n >= PARALLEL_THRESHOLD || n * self.nvar() >= PARALLEL_WORK_THRESHOLD)
+                {
+                    self.block_sweep_parallel(
+                        self.slices(design),
+                        kernel,
+                        beta,
+                        &scales,
+                        frailty,
+                        with_jj,
+                        out,
+                    )
+                } else if finite_scales && n >= DIRECT_THRESHOLD {
+                    let slices = self.slices(design);
+                    self.block_sweep(design, frailty, with_jj, out, |person, stratum, x| {
+                        let eta = slices.block_eta(person, x, beta, frailty);
+                        slices.contribution_fast(kernel, person, eta, &scales, stratum)
+                    })
+                } else {
+                    self.block_sweep(design, frailty, with_jj, out, |person, stratum, x| {
+                        let eta = self.block_eta(person, x, beta, frailty);
+                        self.builtin_contribution(kernel, person, eta, &scales, stratum)
+                    })
+                }
             }),
         };
         Ok(())
+    }
+
+    /// Accumulates one observation into block-likelihood slices (`u`, `fdiag`,
+    /// `jdiag`, `hmat`, `jj`). When `SKIP_COVAR_GRAM` is true, the covariate-covariate
+    /// lower triangle is omitted because `add_weighted_gram_parallel` fills it.
+    #[inline(always)]
+    fn accumulate_block_obs<const SKIP_COVAR_GRAM: bool>(
+        c: Contribution,
+        w: f64,
+        x: &[f64],
+        stratum: usize,
+        nstrat: usize,
+        group: Option<usize>,
+        nf: usize,
+        width: usize,
+        with_jj: bool,
+        u: &mut [f64],
+        fdiag: &mut [f64],
+        jdiag: &mut [f64],
+        hmat: &mut [f64],
+        jj: &mut [f64],
+    ) {
+        if let Some(g) = group {
+            u[g] += c.dg * w;
+            fdiag[g] -= c.ddg * w;
+            if with_jj {
+                jdiag[g] += c.dg * c.dg * w;
+            }
+        }
+        for (i, &xi) in x.iter().enumerate() {
+            let temp = c.dg * xi * w;
+            u[nf + i] += temp;
+            let row = i * width;
+            if !SKIP_COVAR_GRAM {
+                for (j, &xj) in x[..=i].iter().enumerate() {
+                    hmat[row + nf + j] -= xi * xj * c.ddg * w;
+                    if with_jj {
+                        jj[row + nf + j] += temp * xj * c.dg;
+                    }
+                }
+            }
+            if let Some(g) = group {
+                hmat[row + g] -= xi * c.ddg * w;
+                if with_jj {
+                    jj[row + g] += temp * c.dg;
+                }
+            }
+        }
+        if nstrat != 0 {
+            let k = stratum + x.len();
+            let row = k * width;
+            u[nf + k] += w * c.dsig;
+            for (i, &xi) in x.iter().enumerate() {
+                hmat[row + nf + i] -= c.dsg * xi * w;
+                if with_jj {
+                    jj[row + nf + i] += c.dsig * xi * c.dg * w;
+                }
+            }
+            hmat[row + nf + k] -= c.ddsig * w;
+            if with_jj {
+                jj[row + nf + k] += c.dsig * c.dsig * w;
+            }
+            if let Some(g) = group {
+                hmat[row + g] -= c.dsg * w;
+                if with_jj {
+                    jj[row + g] += c.dsig * c.dg * w;
+                }
+            }
+        }
+    }
+
+    /// Parallel deterministic-chunk block sweep for `survpenal` (`n >= PARALLEL_THRESHOLD`),
+    /// using direct log-domain kernels and parallel Gram products when `nvar >= GRAM_MIN_VARIABLES`.
+    fn block_sweep_parallel<K: BuiltinKernel>(
+        &self,
+        slices: SweepSlices<'_>,
+        kernel: K,
+        beta: &[f64],
+        scales: &StratumScales,
+        frailty: Option<&SparseFrailty<'_>>,
+        with_jj: bool,
+        out: &mut BlockLikelihood,
+    ) -> f64 {
+        let n = slices.y1.len();
+        let nvar = slices.nvar;
+        let nf = frailty.map_or(0, |f| f.nf);
+        let width = nf + slices.nvar2;
+        let nrows = slices.nvar2;
+        let n_chunks = rayon::current_num_threads().clamp(2, 16);
+        let chunk_size = n.div_ceil(n_chunks).max(1024);
+
+        struct BlockChunk {
+            loglik: f64,
+            u: Vec<f64>,
+            fdiag: Vec<f64>,
+            jdiag: Vec<f64>,
+            hmat: Vec<f64>,
+            jj: Vec<f64>,
+        }
+        impl BlockChunk {
+            fn zeros(nf: usize, nrows: usize, width: usize, with_jj: bool) -> Self {
+                Self {
+                    loglik: 0.0,
+                    u: vec![0.0; width],
+                    fdiag: vec![0.0; nf],
+                    jdiag: if with_jj { vec![0.0; nf] } else { Vec::new() },
+                    hmat: vec![0.0; nrows * width],
+                    jj: if with_jj {
+                        vec![0.0; nrows * width]
+                    } else {
+                        Vec::new()
+                    },
+                }
+            }
+            fn merge_all(chunks: Vec<Self>, with_jj: bool, out: &mut BlockLikelihood) -> f64 {
+                let hmat_out = out.hmat.as_slice_mut().expect("standard layout");
+                let jj_out = out.jj.as_slice_mut().expect("standard layout");
+                let mut loglik = 0.0;
+                for part in chunks {
+                    loglik += part.loglik;
+                    for (a, b) in out.u.iter_mut().zip(&part.u) {
+                        *a += b;
+                    }
+                    for (a, b) in out.fdiag.iter_mut().zip(&part.fdiag) {
+                        *a += b;
+                    }
+                    for (a, b) in hmat_out.iter_mut().zip(&part.hmat) {
+                        *a += b;
+                    }
+                    if with_jj {
+                        for (a, b) in out.jdiag.iter_mut().zip(&part.jdiag) {
+                            *a += b;
+                        }
+                        for (a, b) in jj_out.iter_mut().zip(&part.jj) {
+                            *a += b;
+                        }
+                    }
+                }
+                loglik
+            }
+        }
+
+        let sweep_range = |start: usize,
+                           end: usize,
+                           mut info_chunk: Option<&mut [f64]>,
+                           mut score_chunk: Option<&mut [f64]>| {
+            let skip_gram = info_chunk.is_some();
+            let mut chunk = BlockChunk::zeros(nf, nrows, width, with_jj);
+            for (local, person) in (start..end).enumerate() {
+                let x = &slices.design[person * nvar..(person + 1) * nvar];
+                let stratum = slices.stratum(person);
+                let eta = slices.block_eta(person, x, beta, frailty);
+                let c = slices.contribution_fast(kernel, person, eta, scales, stratum);
+                let w = slices.weights[person];
+                chunk.loglik += c.g * w;
+                if let Some(ic) = info_chunk.as_deref_mut() {
+                    ic[local] = c.ddg * w;
+                }
+                if let Some(sc) = score_chunk.as_deref_mut() {
+                    sc[local] = c.dg * c.dg * w;
+                }
+                let group = frailty.map(|f| f.group[person]);
+                if skip_gram {
+                    Self::accumulate_block_obs::<true>(
+                        c,
+                        w,
+                        x,
+                        stratum,
+                        slices.nstrat,
+                        group,
+                        nf,
+                        width,
+                        with_jj,
+                        &mut chunk.u,
+                        &mut chunk.fdiag,
+                        &mut chunk.jdiag,
+                        &mut chunk.hmat,
+                        &mut chunk.jj,
+                    );
+                } else {
+                    Self::accumulate_block_obs::<false>(
+                        c,
+                        w,
+                        x,
+                        stratum,
+                        slices.nstrat,
+                        group,
+                        nf,
+                        width,
+                        with_jj,
+                        &mut chunk.u,
+                        &mut chunk.fdiag,
+                        &mut chunk.jdiag,
+                        &mut chunk.hmat,
+                        &mut chunk.jj,
+                    );
+                }
+            }
+            chunk
+        };
+
+        if nvar >= GRAM_MIN_VARIABLES {
+            let mut info_weights = vec![0.0; n];
+            let mut score_weights = if with_jj { vec![0.0; n] } else { Vec::new() };
+            let chunks: Vec<BlockChunk> = if with_jj {
+                info_weights
+                    .par_chunks_mut(chunk_size)
+                    .zip(score_weights.par_chunks_mut(chunk_size))
+                    .enumerate()
+                    .map(|(idx, (ic, sc))| {
+                        let start = idx * chunk_size;
+                        sweep_range(start, start + ic.len(), Some(ic), Some(sc))
+                    })
+                    .collect()
+            } else {
+                info_weights
+                    .par_chunks_mut(chunk_size)
+                    .enumerate()
+                    .map(|(idx, ic)| {
+                        let start = idx * chunk_size;
+                        sweep_range(start, start + ic.len(), Some(ic), None)
+                    })
+                    .collect()
+            };
+
+            if info_weights
+                .iter()
+                .chain(&score_weights)
+                .all(|v| v.is_finite())
+            {
+                let loglik = BlockChunk::merge_all(chunks, with_jj, out);
+                let hmat_out = out.hmat.as_slice_mut().expect("standard layout");
+                let jj_out = out.jj.as_slice_mut().expect("standard layout");
+                let rows = ArrayView2::from_shape((n, nvar), slices.design)
+                    .expect("one design row per observation");
+                let mut scratch = None;
+                let mut block = Array2::zeros((nvar, nvar));
+                add_weighted_gram_parallel(&mut block, rows, &info_weights, -1.0, &mut scratch);
+                for i in 0..nvar {
+                    let row = i * width + nf;
+                    for j in 0..=i {
+                        hmat_out[row + j] += block[[i, j]];
+                    }
+                }
+                if with_jj {
+                    block.fill(0.0);
+                    add_weighted_gram_parallel(&mut block, rows, &score_weights, 1.0, &mut scratch);
+                    for i in 0..nvar {
+                        let row = i * width + nf;
+                        for j in 0..=i {
+                            jj_out[row + j] += block[[i, j]];
+                        }
+                    }
+                }
+                return loglik;
+            }
+            out.u.fill(0.0);
+            out.fdiag.fill(0.0);
+            out.hmat.fill(0.0);
+            if with_jj {
+                out.jdiag.fill(0.0);
+                out.jj.fill(0.0);
+            }
+        }
+
+        let chunks: Vec<BlockChunk> = (0..n)
+            .into_par_iter()
+            .step_by(chunk_size)
+            .map(|start| sweep_range(start, (start + chunk_size).min(n), None, None))
+            .collect();
+        BlockChunk::merge_all(chunks, with_jj, out)
     }
 
     /// The sweep of [`Self::evaluate_blocks`] into the zeroed blocks of `out`,
@@ -825,9 +1871,6 @@ impl SurvregKernel<'_> {
         let nvar = self.nvar();
         let nf = frailty.map_or(0, |f| f.nf);
         let width = nf + self.nvar2();
-        let u = &mut out.u;
-        let fdiag = &mut out.fdiag;
-        let jdiag = &mut out.jdiag;
         let hmat = out.hmat.as_slice_mut().expect("standard layout");
         let jj = out.jj.as_slice_mut().expect("standard layout");
         let mut loglik = 0.0;
@@ -837,52 +1880,22 @@ impl SurvregKernel<'_> {
             let c = contribution(person, stratum, x);
             let w = self.weights[person];
             loglik += c.g * w;
-            let group = frailty.map(|f| f.group[person]);
-            if let Some(g) = group {
-                u[g] += c.dg * w;
-                fdiag[g] -= c.ddg * w;
-                if with_jj {
-                    jdiag[g] += c.dg * c.dg * w;
-                }
-            }
-            for (i, &xi) in x.iter().enumerate() {
-                let temp = c.dg * xi * w;
-                u[nf + i] += temp;
-                let row = i * width;
-                for (j, &xj) in x[..=i].iter().enumerate() {
-                    hmat[row + nf + j] -= xi * xj * c.ddg * w;
-                    if with_jj {
-                        jj[row + nf + j] += temp * xj * c.dg;
-                    }
-                }
-                if let Some(g) = group {
-                    hmat[row + g] -= xi * c.ddg * w;
-                    if with_jj {
-                        jj[row + g] += temp * c.dg;
-                    }
-                }
-            }
-            if self.nstrat != 0 {
-                let k = stratum + nvar;
-                let row = k * width;
-                u[nf + k] += w * c.dsig;
-                for (i, &xi) in x.iter().enumerate() {
-                    hmat[row + nf + i] -= c.dsg * xi * w;
-                    if with_jj {
-                        jj[row + nf + i] += c.dsig * xi * c.dg * w;
-                    }
-                }
-                hmat[row + nf + k] -= c.ddsig * w;
-                if with_jj {
-                    jj[row + nf + k] += c.dsig * c.dsig * w;
-                }
-                if let Some(g) = group {
-                    hmat[row + g] -= c.dsg * w;
-                    if with_jj {
-                        jj[row + g] += c.dsig * c.dg * w;
-                    }
-                }
-            }
+            Self::accumulate_block_obs::<false>(
+                c,
+                w,
+                x,
+                stratum,
+                self.nstrat,
+                frailty.map(|f| f.group[person]),
+                nf,
+                width,
+                with_jj,
+                &mut out.u,
+                &mut out.fdiag,
+                &mut out.jdiag,
+                hmat,
+                jj,
+            );
         }
         loglik
     }
@@ -902,10 +1915,43 @@ impl SurvregKernel<'_> {
                 }
                 Contributions::Builtin(distribution) => {
                     with_builtin_kernel!(distribution, kernel => {
-                        self.loglik_sweep(design, |person, stratum, x| {
-                            let eta = self.block_eta(person, x, beta, frailty);
-                            self.builtin_contribution(kernel, person, eta, &scales, stratum)
-                        })
+                        let n = self.n();
+                        let finite_scales = scales.all_finite();
+                        let slices = self.slices(design);
+                        let sum_range = |start: usize, end: usize| {
+                            let nvar = slices.nvar;
+                            let mut sum = 0.0;
+                            for person in start..end {
+                                let x = &slices.design[person * nvar..(person + 1) * nvar];
+                                let eta = slices.block_eta(person, x, beta, frailty);
+                                let g = slices.loglik_fast(
+                                    kernel,
+                                    person,
+                                    eta,
+                                    &scales,
+                                    slices.stratum(person),
+                                );
+                                sum += g * slices.weights[person];
+                            }
+                            sum
+                        };
+                        if finite_scales && n >= PARALLEL_THRESHOLD {
+                            let n_chunks = rayon::current_num_threads().clamp(2, 16);
+                            let chunk_size = n.div_ceil(n_chunks).max(1024);
+                            let partials: Vec<f64> = (0..n)
+                                .into_par_iter()
+                                .step_by(chunk_size)
+                                .map(|start| sum_range(start, (start + chunk_size).min(n)))
+                                .collect();
+                            partials.into_iter().sum()
+                        } else if finite_scales && n >= DIRECT_THRESHOLD {
+                            sum_range(0, n)
+                        } else {
+                            self.loglik_sweep(design, |person, stratum, x| {
+                                let eta = self.block_eta(person, x, beta, frailty);
+                                self.builtin_contribution(kernel, person, eta, &scales, stratum)
+                            })
+                        }
                     })
                 }
             },
@@ -959,6 +2005,45 @@ struct SweepSums {
     u: Vec<f64>,
     imat: Vec<f64>,
     jj: Option<Vec<f64>>,
+}
+
+impl SweepSums {
+    fn zeros(nvar2: usize, with_jj: bool) -> Self {
+        Self {
+            loglik: 0.0,
+            u: vec![0.0; nvar2],
+            imat: vec![0.0; nvar2 * nvar2],
+            jj: with_jj.then(|| vec![0.0; nvar2 * nvar2]),
+        }
+    }
+
+    fn reduce(nvar2: usize, with_jj: bool, parts: Vec<Self>) -> Self {
+        let mut total = Self::zeros(nvar2, with_jj);
+        for part in parts {
+            total.loglik += part.loglik;
+            for (a, b) in total.u.iter_mut().zip(&part.u) {
+                *a += b;
+            }
+            for (a, b) in total.imat.iter_mut().zip(&part.imat) {
+                *a += b;
+            }
+            if let (Some(dst), Some(src)) = (total.jj.as_deref_mut(), part.jj.as_deref()) {
+                for (a, b) in dst.iter_mut().zip(src) {
+                    *a += b;
+                }
+            }
+        }
+        total
+    }
+
+    fn into_likelihood(self, nvar2: usize) -> SurvregLikelihood {
+        SurvregLikelihood {
+            loglik: self.loglik,
+            u: self.u,
+            imat: symmetric_from_lower(nvar2, self.imat),
+            jj: self.jj.map(|jj| symmetric_from_lower(nvar2, jj)),
+        }
+    }
 }
 
 fn symmetric_from_lower(n: usize, lower: Vec<f64>) -> Array2<f64> {
@@ -1378,5 +2463,155 @@ mod tests {
         assert_eq!(lik.u.len(), 1);
         assert_eq!(lik.imat.shape(), &[1, 1]);
         assert!(lik.loglik.is_finite());
+    }
+
+    #[test]
+    fn direct_and_parallel_sweeps_match_scalar_reference() {
+        for (dist_name, n, nvar, nstrat) in [
+            ("weibull", 1200, 1, 1),
+            ("weibull", 1200, 3, 1),
+            ("weibull", 1200, 4, 1),
+            ("weibull", 17_000, 3, 1),
+            ("lognormal", 1200, 3, 3),
+            ("lognormal", 17_000, 3, 2),
+        ] {
+            let dist = SurvregDistribution::from_name(dist_name, None).unwrap();
+            let y1: Vec<f64> = (0..n).map(|i| 0.5 + (i % 97) as f64 * 0.04).collect();
+            let status: Vec<i32> = (0..n).map(|i| i32::from(i % 4 != 0)).collect();
+            let covariates = Array2::from_shape_fn((n, nvar), |(i, j)| {
+                if j == 0 {
+                    1.0
+                } else {
+                    ((i * (j + 3)) % 19) as f64 * 0.05 - 0.4
+                }
+            });
+            let weights: Vec<f64> = (0..n).map(|i| 0.75 + (i % 5) as f64 * 0.1).collect();
+            let offset: Vec<f64> = (0..n).map(|i| ((i % 7) as f64 - 3.0) * 0.02).collect();
+            let strata: Vec<usize> = (0..n).map(|i| i % nstrat).collect();
+            let kernel = SurvregKernel {
+                y1: &y1,
+                y2: &y1,
+                status: &status,
+                covariates: covariates.view(),
+                weights: &weights,
+                offset: &offset,
+                strata: &strata,
+                nstrat,
+                distribution: &dist,
+            };
+            let mut beta = vec![0.2; nvar];
+            for s_idx in 0..nstrat {
+                beta.push(-0.3 + s_idx as f64 * 0.15);
+            }
+            let fast = kernel.evaluate(&beta, false).unwrap();
+            let design = covariates.as_standard_layout();
+            let design_slice = design.as_slice().unwrap();
+            let scales = kernel.scales(&beta, 0);
+            let mut ws = SurvregWorkspace::default();
+            let reference = with_builtin_kernel!(&dist, k => {
+                kernel.likelihood_sweep(
+                    design_slice,
+                    false,
+                    &BuiltinTerms { survreg: &kernel, kernel: k, beta: &beta, scales: &scales },
+                    &mut ws,
+                )
+            });
+            let tol = |v: f64| 1e-11 * v.abs().max(1.0);
+            assert_close(fast.loglik, reference.loglik, tol(reference.loglik));
+            for i in 0..beta.len() {
+                assert_close(fast.u[i], reference.u[i], tol(reference.u[i]));
+                for j in 0..beta.len() {
+                    assert_close(
+                        fast.imat[[i, j]],
+                        reference.imat[[i, j]],
+                        tol(reference.imat[[i, j]]),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn subnormal_scale_and_infinite_z_fall_back_to_scalar_division() {
+        let weibull = SurvregDistribution::from_name("weibull", None).unwrap();
+        let n = 1200; // >= DIRECT_THRESHOLD
+        let log_scale: f64 = -720.0; // sigma ~ 2e-313 (subnormal), inv_sigma = +inf
+        let sigma = log_scale.exp();
+        assert!(sigma > 0.0 && (1.0 / sigma).is_infinite());
+
+        let y1 = vec![sigma; n];
+        let status: Vec<i32> = (0..n).map(|i| i32::from(i % 2 == 0)).collect();
+        let covariates = Array2::from_shape_vec((n, 1), vec![1.0; n]).unwrap();
+        let weights = vec![1.0; n];
+        let offset = vec![0.0; n];
+        let strata = vec![0; n];
+        let kernel = SurvregKernel {
+            y1: &y1,
+            y2: &y1,
+            status: &status,
+            covariates: covariates.view(),
+            weights: &weights,
+            offset: &offset,
+            strata: &strata,
+            nstrat: 1,
+            distribution: &weibull,
+        };
+        let beta = [0.0, log_scale];
+        let design = covariates.as_standard_layout();
+        let design_slice = design.as_slice().unwrap();
+        let scales = kernel.scales(&beta, 0);
+        let mut ws = SurvregWorkspace::default();
+        let reference = with_builtin_kernel!(&weibull, k => {
+            kernel.likelihood_sweep(
+                design_slice,
+                false,
+                &BuiltinTerms { survreg: &kernel, kernel: k, beta: &beta, scales: &scales },
+                &mut ws,
+            )
+        });
+        let actual = kernel.evaluate(&beta, false).unwrap();
+        assert_eq!(actual.loglik.to_bits(), reference.loglik.to_bits());
+        assert_eq!(actual.u.len(), reference.u.len());
+        for (a, b) in actual.u.iter().zip(&reference.u) {
+            assert!(a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()));
+        }
+        let mut block = BlockLikelihood::new(0, 2);
+        kernel
+            .evaluate_blocks(&beta, None, false, &mut block)
+            .unwrap();
+        assert_eq!(block.loglik.to_bits(), reference.loglik.to_bits());
+        let ll = kernel.loglik_at(&beta, None).unwrap();
+        assert_eq!(ll.to_bits(), reference.loglik.to_bits());
+
+        // Also test z = -inf at normal scale with n >= DIRECT_THRESHOLD.
+        let mut y1_inf = vec![1.0; n];
+        y1_inf[0] = -1e308;
+        let offset_inf = vec![1e308; n];
+        let kernel_inf = SurvregKernel {
+            y1: &y1_inf,
+            y2: &y1_inf,
+            status: &status,
+            covariates: covariates.view(),
+            weights: &weights,
+            offset: &offset_inf,
+            strata: &strata,
+            nstrat: 1,
+            distribution: &weibull,
+        };
+        let beta_inf = [0.0, 0.0];
+        let scales_inf = kernel_inf.scales(&beta_inf, 0);
+        let ref_inf = with_builtin_kernel!(&weibull, k => {
+            kernel_inf.likelihood_sweep(
+                design_slice,
+                false,
+                &BuiltinTerms { survreg: &kernel_inf, kernel: k, beta: &beta_inf, scales: &scales_inf },
+                &mut ws,
+            )
+        });
+        let act_inf = kernel_inf.evaluate(&beta_inf, false).unwrap();
+        assert_eq!(act_inf.loglik.is_nan(), ref_inf.loglik.is_nan());
+        for (a, b) in act_inf.imat.iter().zip(&ref_inf.imat) {
+            assert_eq!(a.is_nan(), b.is_nan(), "imat NaN mismatch: {a} vs {b}");
+        }
     }
 }

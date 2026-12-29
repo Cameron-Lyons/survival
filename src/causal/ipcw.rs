@@ -1,4 +1,5 @@
 use pyo3::prelude::*;
+use rayon::prelude::*;
 
 use crate::constants::{DIVISION_FLOOR, Z_SCORE_95, normal_ci_95, same_time};
 
@@ -110,32 +111,44 @@ pub struct IPCWResult {
     pub n_effective: f64,
 }
 
-fn fit_logistic_model(
-    x: &[f64],
-    y: &[i32],
-    at_risk_indices: &[usize],
+fn fit_logistic_and_update_sorted(
+    x_sorted: &[f64],
+    status_sorted: &[i32],
+    risk_start: usize,
+    band_end: usize,
+    n_obs: usize,
     p: usize,
     max_iter: usize,
-) -> Vec<f64> {
-    let mut beta = vec![0.0; p];
+    beta: &mut [f64],
+    gradient: &mut [f64],
+    hessian_diag: &mut [f64],
+    censoring_probs_sorted: &mut [f64],
+) {
+    beta.fill(0.0);
 
     for _ in 0..max_iter {
-        let mut gradient = vec![0.0; p];
-        let mut hessian_diag = vec![0.0; p];
+        gradient.fill(0.0);
+        hessian_diag.fill(0.0);
 
-        for (idx, &obs) in at_risk_indices.iter().enumerate() {
-            let base = obs * p;
+        for k in risk_start..n_obs {
+            let row = &x_sorted[k * p..(k + 1) * p];
             let mut eta = 0.0;
             for j in 0..p {
-                eta += x[base + j] * beta[j];
+                eta += row[j] * beta[j];
             }
             let prob = 1.0 / (1.0 + (-eta.clamp(-700.0, 700.0)).exp());
-            let residual = y[idx] as f64 - prob;
+            let y_k = if k < band_end && status_sorted[k] == 0 {
+                1.0
+            } else {
+                0.0
+            };
+            let residual = y_k - prob;
+            let w_p = prob * (1.0 - prob);
 
             for j in 0..p {
-                let xij = x[base + j];
+                let xij = row[j];
                 gradient[j] += xij * residual;
-                hessian_diag[j] += xij * xij * prob * (1.0 - prob);
+                hessian_diag[j] += xij * xij * w_p;
             }
         }
 
@@ -153,96 +166,157 @@ fn fit_logistic_model(
         }
     }
 
-    beta
+    for k in risk_start..n_obs {
+        let row = &x_sorted[k * p..(k + 1) * p];
+        let mut eta = 0.0;
+        for j in 0..p {
+            eta += row[j] * beta[j];
+        }
+        let prob = 1.0 / (1.0 + (-eta.clamp(-700.0, 700.0)).exp());
+        censoring_probs_sorted[k] *= 1.0 - prob;
+    }
 }
 
-fn predict_probs(x: &[f64], beta: &[f64], at_risk_indices: &[usize], p: usize) -> Vec<f64> {
-    at_risk_indices
-        .iter()
-        .map(|&obs| {
-            let base = obs * p;
-            let mut eta = 0.0;
-            for j in 0..p {
-                eta += x[base + j] * beta[j];
-            }
-            1.0 / (1.0 + (-eta.clamp(-700.0, 700.0)).exp())
-        })
-        .collect()
-}
-
-fn compute_ipcw_weights_typed(input: &IPCWInput, config: &IPCWConfig) -> PyResult<IPCWResult> {
-    input.validate()?;
-
-    let time = &input.time;
-    let status = &input.status;
-    let x_censoring = &input.x_censoring;
-    let n_obs = input.n_obs;
-    let n_vars = input.n_vars;
-
-    let censored: Vec<i32> = status.iter().map(|&s| if s == 0 { 1 } else { 0 }).collect();
-
-    let mut unique_times: Vec<f64> = time.clone();
-    unique_times.sort_by(f64::total_cmp);
-    unique_times.dedup();
-
+fn compute_ipcw_weights_core(
+    time: &[f64],
+    status: &[i32],
+    x_censoring: &[f64],
+    n_obs: usize,
+    n_vars: usize,
+    stabilized: bool,
+    trim: Option<f64>,
+) -> IPCWResult {
     let mut sorted_indices: Vec<usize> = (0..n_obs).collect();
     sorted_indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
 
+    let mut time_sorted = Vec::with_capacity(n_obs);
+    let mut status_sorted = Vec::with_capacity(n_obs);
+    let mut x_sorted = Vec::with_capacity(n_obs * n_vars);
+    for &idx in &sorted_indices {
+        time_sorted.push(time[idx]);
+        status_sorted.push(status[idx]);
+        x_sorted.extend_from_slice(&x_censoring[idx * n_vars..(idx + 1) * n_vars]);
+    }
+
+    // Collect only unique times that actually have at least one censored observation.
+    let mut tasks: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < n_obs {
+        let t = time_sorted[pos];
+        let risk_start = pos;
+        while pos < n_obs && time_sorted[pos] == t {
+            pos += 1;
+        }
+        let mut band_end = pos;
+        while band_end < n_obs && (time_sorted[band_end] - t).abs() < DIVISION_FLOOR {
+            band_end += 1;
+        }
+        if status_sorted[risk_start..band_end].contains(&0) {
+            tasks.push((risk_start, band_end));
+        }
+    }
+
+    let censoring_probs_sorted = if tasks.len() >= 4 && tasks.len() * n_obs * n_vars.max(1) >= 4096
+    {
+        tasks
+            .par_iter()
+            .fold(
+                || {
+                    (
+                        vec![1.0; n_obs],
+                        vec![0.0; n_vars],
+                        vec![0.0; n_vars],
+                        vec![0.0; n_vars],
+                    )
+                },
+                |(mut probs, mut beta, mut grad, mut hess), &(risk_start, band_end)| {
+                    fit_logistic_and_update_sorted(
+                        &x_sorted,
+                        &status_sorted,
+                        risk_start,
+                        band_end,
+                        n_obs,
+                        n_vars,
+                        50,
+                        &mut beta,
+                        &mut grad,
+                        &mut hess,
+                        &mut probs,
+                    );
+                    (probs, beta, grad, hess)
+                },
+            )
+            .map(|(probs, _, _, _)| probs)
+            .reduce(
+                || vec![1.0; n_obs],
+                |mut a, b| {
+                    for k in 0..n_obs {
+                        a[k] *= b[k];
+                    }
+                    a
+                },
+            )
+    } else {
+        let mut probs = vec![1.0; n_obs];
+        let mut beta = vec![0.0; n_vars];
+        let mut grad = vec![0.0; n_vars];
+        let mut hess = vec![0.0; n_vars];
+        for &(risk_start, band_end) in &tasks {
+            fit_logistic_and_update_sorted(
+                &x_sorted,
+                &status_sorted,
+                risk_start,
+                band_end,
+                n_obs,
+                n_vars,
+                50,
+                &mut beta,
+                &mut grad,
+                &mut hess,
+                &mut probs,
+            );
+        }
+        probs
+    };
+
+    let trim_threshold = trim.unwrap_or(0.01);
     let mut censoring_probs = vec![1.0; n_obs];
-    let mut risk_start = 0usize;
+    let mut weights = vec![0.0; n_obs];
+    for (k, &idx) in sorted_indices.iter().enumerate() {
+        let p = censoring_probs_sorted[k].max(trim_threshold);
+        censoring_probs[idx] = p;
+        weights[idx] = 1.0 / p;
+    }
 
-    for &t in &unique_times {
-        while risk_start < n_obs && time[sorted_indices[risk_start]] < t {
-            risk_start += 1;
-        }
-        let at_risk = &sorted_indices[risk_start..];
-
-        if at_risk.is_empty() {
-            continue;
-        }
-
-        let mut y_risk = Vec::with_capacity(at_risk.len());
-        let mut has_events = false;
-        for &i in at_risk {
-            let yi = if (time[i] - t).abs() < DIVISION_FLOOR && censored[i] == 1 {
-                1
-            } else {
-                0
-            };
-            has_events |= yi == 1;
-            y_risk.push(yi);
-        }
-
-        if !has_events {
-            continue;
-        }
-
-        let beta = fit_logistic_model(x_censoring, &y_risk, at_risk, n_vars, 50);
-        let censor_probs_t = predict_probs(x_censoring, &beta, at_risk, n_vars);
-
-        for (idx, &i) in at_risk.iter().enumerate() {
-            censoring_probs[i] *= 1.0 - censor_probs_t[idx];
+    if stabilized {
+        let mut cum_surv = 1.0;
+        let mut at_risk = n_obs;
+        let mut i = 0;
+        while i < n_obs {
+            let current_time = time_sorted[i];
+            let mut censored_count = 0usize;
+            let start_i = i;
+            while i < n_obs && same_time(time_sorted[i], current_time) {
+                if status_sorted[i] == 0 {
+                    censored_count += 1;
+                }
+                i += 1;
+            }
+            if censored_count > 0 && at_risk > 0 {
+                cum_surv *= 1.0 - censored_count as f64 / at_risk as f64;
+            }
+            for &idx in &sorted_indices[start_i..i] {
+                weights[idx] *= cum_surv;
+            }
+            at_risk -= i - start_i;
         }
     }
 
-    let trim_threshold = config.trim.unwrap_or(0.01);
-    for prob in &mut censoring_probs {
-        *prob = prob.max(trim_threshold);
-    }
+    let sum_w: f64 = weights.iter().sum();
+    let sum_w2: f64 = weights.iter().map(|&w| w * w).sum();
+    let n_effective = (sum_w * sum_w) / sum_w2;
 
-    let mut weights: Vec<f64> = censoring_probs.iter().map(|&p| 1.0 / p).collect();
-
-    if config.stabilized {
-        let km_survival = compute_km_censoring(time, status, n_obs);
-        for i in 0..n_obs {
-            weights[i] *= km_survival[i];
-        }
-    }
-
-    let n_effective = weights.iter().map(|&w| w.powi(2)).sum::<f64>().recip()
-        * weights.iter().sum::<f64>().powi(2);
-
-    Ok(IPCWResult {
+    IPCWResult {
         weights,
         censoring_probs,
         treatment_effect: 0.0,
@@ -250,7 +324,20 @@ fn compute_ipcw_weights_typed(input: &IPCWInput, config: &IPCWConfig) -> PyResul
         ci_lower: 0.0,
         ci_upper: 0.0,
         n_effective,
-    })
+    }
+}
+
+fn compute_ipcw_weights_typed(input: &IPCWInput, config: &IPCWConfig) -> PyResult<IPCWResult> {
+    input.validate()?;
+    Ok(compute_ipcw_weights_core(
+        &input.time,
+        &input.status,
+        &input.x_censoring,
+        input.n_obs,
+        input.n_vars,
+        config.stabilized,
+        config.trim,
+    ))
 }
 
 #[pyfunction]
@@ -266,9 +353,20 @@ pub fn compute_ipcw_weights(
 ) -> PyResult<IPCWResult> {
     let input = IPCWInput::new(time, status, x_censoring, n_obs, n_vars)?;
     let config = IPCWConfig::new(stabilized, trim);
-    compute_ipcw_weights_typed(&input, &config)
+    Ok(crate::causal::detach_gil(move || {
+        compute_ipcw_weights_core(
+            &input.time,
+            &input.status,
+            &input.x_censoring,
+            input.n_obs,
+            input.n_vars,
+            config.stabilized,
+            config.trim,
+        )
+    }))
 }
 
+#[cfg(test)]
 fn compute_km_censoring(time: &[f64], status: &[i32], n: usize) -> Vec<f64> {
     let mut indices: Vec<usize> = (0..n).collect();
     indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
@@ -392,13 +490,19 @@ pub fn ipcw_treatment_effect(
     n_vars: usize,
     tau: Option<f64>,
 ) -> PyResult<IPCWResult> {
+    let ipcw = IPCWInput::new(time, status, x_confounders, n_obs, n_vars)?;
+    if treatment.len() != n_obs || outcome.len() != n_obs {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "treatment and outcome must have length n_obs",
+        ));
+    }
     let input = IPCWTreatmentInput {
-        ipcw: IPCWInput::new(time, status, x_confounders, n_obs, n_vars)?,
+        ipcw,
         treatment,
         outcome,
         tau,
     };
-    ipcw_treatment_effect_typed(input)
+    crate::causal::detach_gil(move || ipcw_treatment_effect_typed(input))
 }
 
 #[pyfunction]
@@ -411,46 +515,70 @@ pub fn ipcw_kaplan_meier(
     n_vars: usize,
     time_points: Vec<f64>,
 ) -> PyResult<(Vec<f64>, Vec<f64>, Vec<f64>)> {
-    let ipcw_input = IPCWInput::new(time.clone(), status.clone(), x_censoring, n_obs, n_vars)?;
-    let ipcw = compute_ipcw_weights_typed(&ipcw_input, &IPCWConfig::default())?;
+    let ipcw_input = IPCWInput::new(time, status, x_censoring, n_obs, n_vars)?;
 
-    let mut survival = Vec::with_capacity(time_points.len());
-    let mut variance = Vec::with_capacity(time_points.len());
+    Ok(crate::causal::detach_gil(move || {
+        let ipcw = compute_ipcw_weights_core(
+            &ipcw_input.time,
+            &ipcw_input.status,
+            &ipcw_input.x_censoring,
+            ipcw_input.n_obs,
+            ipcw_input.n_vars,
+            true,
+            Some(0.01),
+        );
 
-    for &t in &time_points {
-        let mut numer = 0.0;
-        let mut denom = 0.0;
-        let mut var_sum = 0.0;
+        let denom: f64 = ipcw.weights.iter().sum();
 
+        // Sort events by time ascending and build prefix sums for O(log n) queries per time point.
+        let mut events: Vec<(f64, f64, f64)> = Vec::new();
         for i in 0..n_obs {
-            let w = ipcw.weights[i];
-
-            denom += w;
-
-            if time[i] <= t && status[i] == 1 {
-                numer += w;
-                var_sum += w * w;
+            if ipcw_input.status[i] == 1 {
+                let w = ipcw.weights[i];
+                events.push((ipcw_input.time[i], w, w * w));
             }
         }
+        events.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
-        let surv = if denom > 0.0 {
-            1.0 - numer / denom
-        } else {
-            1.0
-        };
-        let var = if denom > 0.0 {
-            var_sum / (denom * denom)
-        } else {
-            0.0
-        };
+        let mut cum_w = 0.0;
+        let mut cum_w2 = 0.0;
+        for ev in &mut events {
+            cum_w += ev.1;
+            cum_w2 += ev.2;
+            ev.1 = cum_w;
+            ev.2 = cum_w2;
+        }
 
-        survival.push(surv);
-        variance.push(var);
-    }
+        let inv_denom = if denom > 0.0 { 1.0 / denom } else { 0.0 };
+        let inv_denom_sq = inv_denom * inv_denom;
+        let mut survival = Vec::with_capacity(time_points.len());
+        let mut ci_width = Vec::with_capacity(time_points.len());
 
-    let ci_width: Vec<f64> = variance.iter().map(|&v| Z_SCORE_95 * v.sqrt()).collect();
+        for &t in &time_points {
+            let pos = events.partition_point(|&(ti, _, _)| ti <= t);
+            let (numer, var_sum) = if pos > 0 {
+                (events[pos - 1].1, events[pos - 1].2)
+            } else {
+                (0.0, 0.0)
+            };
 
-    Ok((time_points, survival, ci_width))
+            let surv = if denom > 0.0 {
+                1.0 - numer * inv_denom
+            } else {
+                1.0
+            };
+            let var = if denom > 0.0 {
+                var_sum * inv_denom_sq
+            } else {
+                0.0
+            };
+
+            survival.push(surv);
+            ci_width.push(Z_SCORE_95 * var.sqrt());
+        }
+
+        (time_points, survival, ci_width)
+    }))
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 use crate::core::strata_order::validate_intervals;
 #[cfg(feature = "python")]
-use crate::internal::numpy_utils::FloatVec;
+use crate::internal::numpy_utils::{FloatMatrix, FloatVec, IntVec, try_plain_matrix_flat};
 use crate::internal::validation::{
     validate_equal_len, validate_finite, validate_length, validate_matrix_shape,
     validate_non_empty, validate_non_negative,
@@ -9,6 +9,50 @@ use crate::{SurvivalError, SurvivalResult};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::borrow::Cow;
+
+#[cfg(feature = "python")]
+fn extract_exact_f64_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
+    use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
+    if obj.is_exact_instance_of::<PyUntypedArray>()
+        && let Ok(array) = obj.cast::<PyUntypedArray>()
+        && array.ndim() == 1
+        && matches!(array.dtype().kind(), b'f' | b'i' | b'u' | b'b')
+    {
+        return obj.extract::<FloatVec>().map(FloatVec::into_inner);
+    }
+    obj.extract()
+}
+
+#[cfg(feature = "python")]
+fn extract_exact_opt_f64_vec(obj: &Bound<'_, PyAny>) -> PyResult<Option<Vec<f64>>> {
+    if obj.is_none() {
+        Ok(None)
+    } else {
+        extract_exact_f64_vec(obj).map(Some)
+    }
+}
+
+#[cfg(feature = "python")]
+fn extract_exact_i32_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<i32>> {
+    use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
+    if obj.is_exact_instance_of::<PyUntypedArray>()
+        && let Ok(array) = obj.cast::<PyUntypedArray>()
+        && array.ndim() == 1
+        && matches!(array.dtype().kind(), b'i' | b'u' | b'b')
+    {
+        return obj.extract::<IntVec>().map(IntVec::into_inner);
+    }
+    obj.extract()
+}
+
+#[cfg(feature = "python")]
+fn extract_exact_opt_i32_vec(obj: &Bound<'_, PyAny>) -> PyResult<Option<Vec<i32>>> {
+    if obj.is_none() {
+        Ok(None)
+    } else {
+        extract_exact_i32_vec(obj).map(Some)
+    }
+}
 
 fn validate_status_values(status: &[i32], field: &'static str) -> SurvivalResult<()> {
     for (index, value) in status.iter().enumerate() {
@@ -46,7 +90,10 @@ pub struct SurvivalData {
 impl SurvivalData {
     #[new]
     #[pyo3(signature = (time, status))]
-    pub fn new(time: Vec<f64>, status: Vec<i32>) -> PyResult<Self> {
+    pub fn new(
+        #[pyo3(from_py_with = extract_exact_f64_vec)] time: Vec<f64>,
+        #[pyo3(from_py_with = extract_exact_i32_vec)] status: Vec<i32>,
+    ) -> PyResult<Self> {
         Ok(Self::try_new(time, status)?)
     }
 
@@ -92,13 +139,21 @@ pub struct CovariateMatrix {
 
 #[cfg(feature = "python")]
 fn covariate_values(values: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
-    if values.is_exact_instance_of::<numpy::PyUntypedArray>()
-        && values.cast::<numpy::PyArray1<f64>>().is_ok()
+    use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
+    if values.is_exact_instance_of::<PyUntypedArray>()
+        && let Ok(array) = values.cast::<PyUntypedArray>()
+        && matches!(array.dtype().kind(), b'f' | b'i' | b'u' | b'b')
     {
-        values.extract::<FloatVec>().map(FloatVec::into_inner)
-    } else {
-        values.extract()
+        match array.ndim() {
+            1 => return values.extract::<FloatVec>().map(FloatVec::into_inner),
+            2 => return values.extract::<FloatMatrix>().map(FloatMatrix::into_flat),
+            _ => {}
+        }
     }
+    if let Some((flat, _, _)) = try_plain_matrix_flat(values) {
+        return Ok(flat);
+    }
+    values.extract()
 }
 
 #[pymethods]
@@ -162,7 +217,7 @@ pub struct Weights {
 impl Weights {
     #[new]
     #[pyo3(signature = (values))]
-    pub fn new(values: Vec<f64>) -> PyResult<Self> {
+    pub fn new(#[pyo3(from_py_with = extract_exact_f64_vec)] values: Vec<f64>) -> PyResult<Self> {
         Ok(Self::try_new(values)?)
     }
 
@@ -215,7 +270,11 @@ pub struct CountingProcessData {
 impl CountingProcessData {
     #[new]
     #[pyo3(signature = (start, stop, event))]
-    pub fn new(start: Vec<f64>, stop: Vec<f64>, event: Vec<i32>) -> PyResult<Self> {
+    pub fn new(
+        #[pyo3(from_py_with = extract_exact_f64_vec)] start: Vec<f64>,
+        #[pyo3(from_py_with = extract_exact_f64_vec)] stop: Vec<f64>,
+        #[pyo3(from_py_with = extract_exact_i32_vec)] event: Vec<i32>,
+    ) -> PyResult<Self> {
         Ok(Self::try_new(start, stop, event)?)
     }
 
@@ -266,7 +325,7 @@ impl CoxRegressionInput {
         covariates: &CovariateMatrix,
         survival: &SurvivalData,
         weights: Option<&Weights>,
-        offset: Option<Vec<f64>>,
+        #[pyo3(from_py_with = extract_exact_opt_f64_vec)] offset: Option<Vec<f64>>,
     ) -> SurvivalResult<Self> {
         Self::try_new(
             covariates.clone(),
@@ -380,9 +439,9 @@ impl CoxMartInput {
     #[pyo3(signature = (survival, score, weights=None, strata=None))]
     pub fn new(
         survival: &SurvivalData,
-        score: Vec<f64>,
+        #[pyo3(from_py_with = extract_exact_f64_vec)] score: Vec<f64>,
         weights: Option<&Weights>,
-        strata: Option<Vec<i32>>,
+        #[pyo3(from_py_with = extract_exact_opt_i32_vec)] strata: Option<Vec<i32>>,
     ) -> SurvivalResult<Self> {
         Self::try_new(survival.clone(), score, weights.cloned(), strata)
     }
@@ -449,9 +508,9 @@ impl AndersenGillInput {
     #[pyo3(signature = (counting, score, weights=None, strata=None))]
     pub fn new(
         counting: &CountingProcessData,
-        score: Vec<f64>,
+        #[pyo3(from_py_with = extract_exact_f64_vec)] score: Vec<f64>,
         weights: Option<&Weights>,
-        strata: Option<Vec<i32>>,
+        #[pyo3(from_py_with = extract_exact_opt_i32_vec)] strata: Option<Vec<i32>>,
     ) -> SurvivalResult<Self> {
         Self::try_new(counting.clone(), score, weights.cloned(), strata)
     }

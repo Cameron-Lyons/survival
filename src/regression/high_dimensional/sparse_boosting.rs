@@ -1,4 +1,3 @@
-
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct SparseBoostingConfig {
@@ -103,6 +102,20 @@ pub fn sparse_boosting_cox(
         ));
     }
 
+    let config_cloned = config.clone();
+    detach_high_dim(move || {
+        sparse_boosting_cox_core(&time, &event, &covariates, &config_cloned, n, p)
+    })
+}
+
+fn sparse_boosting_cox_core(
+    time: &[f64],
+    event: &[i32],
+    covariates: &[f64],
+    config: &SparseBoostingConfig,
+    n: usize,
+    p: usize,
+) -> PyResult<SparseBoostingResult> {
     let mut rng = crate::internal::rng::Rng::new();
     if let Some(seed) = config.seed {
         rng.seed(seed);
@@ -110,58 +123,97 @@ pub fn sparse_boosting_cox(
 
     let mut beta = vec![0.0; p];
     let mut feature_selection_count = vec![0usize; p];
-    let mut iteration_scores = Vec::new();
+    let mut iteration_scores = Vec::with_capacity(config.n_iterations);
     let mut best_score = f64::NEG_INFINITY;
     let mut best_iteration = 0;
     let mut no_improvement_count = 0;
 
     let mut sorted_indices: Vec<usize> = (0..n).collect();
-    sorted_indices.sort_by(|&a, &b| {
-        time[b].total_cmp(&time[a])
-    });
+    sorted_indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
+
+    let sample_size = ((n as f64 * config.subsample_ratio) as usize).min(n);
+    let mut sample_pool: Vec<usize> = Vec::with_capacity(n);
+    let mut in_sample = vec![false; n];
+    let mut sampled_sorted: Vec<usize> = Vec::with_capacity(sample_size);
+    let mut risk_sums: Vec<f64> = Vec::with_capacity(sample_size);
+    let mut row_coeffs = vec![0.0; n];
+    let mut gradients = vec![0.0; p];
+
+    let mut raw_eta = vec![0.0; n];
+    let mut exp_eta = vec![1.0; n];
+    let mut current_score =
+        compute_partial_likelihood_sorted(&sorted_indices, event, &raw_eta, &exp_eta);
+
+    const PARALLEL_GEMV_THRESHOLD: usize = 262_144;
 
     for iter in 0..config.n_iterations {
-        let sample_size = (n as f64 * config.subsample_ratio) as usize;
-        let mut sample_indices: Vec<usize> = (0..n).collect();
-        for i in 0..sample_size.min(n) {
+        sample_pool.clear();
+        sample_pool.extend(0..n);
+        for i in 0..sample_size {
             let j = i + rng.usize(0..(n - i));
-            sample_indices.swap(i, j);
+            sample_pool.swap(i, j);
         }
-        sample_indices.truncate(sample_size);
 
-        let eta: Vec<f64> = (0..n)
-            .map(|i| {
-                let mut e = 0.0;
-                for j in 0..p {
-                    e += covariates[i * p + j] * beta[j];
+        in_sample.fill(false);
+        for &idx in &sample_pool[..sample_size] {
+            in_sample[idx] = true;
+        }
+
+        sampled_sorted.clear();
+        risk_sums.clear();
+        let mut running_risk = 0.0;
+        for &i in &sorted_indices {
+            if !in_sample[i] {
+                continue;
+            }
+            running_risk += exp_eta[i];
+            sampled_sorted.push(i);
+            risk_sums.push(running_risk);
+        }
+
+        row_coeffs.fill(0.0);
+        let mut cum_inv_risk = 0.0;
+        for pos in (0..sampled_sorted.len()).rev() {
+            let idx = sampled_sorted[pos];
+            let r = risk_sums[pos];
+            let is_ev = event[idx] == 1 && r > 0.0;
+            if is_ev {
+                cum_inv_risk += 1.0 / r;
+            }
+            row_coeffs[idx] = f64::from(u8::from(is_ev)) - exp_eta[idx] * cum_inv_risk;
+        }
+
+        let accumulate_gemv = |x_chunk: &[f64], c_chunk: &[f64], out: &mut [f64]| {
+            for (row, &coeff) in x_chunk.chunks_exact(p).zip(c_chunk.iter()) {
+                if coeff == 0.0 {
+                    continue;
                 }
-                e.clamp(-700.0, 700.0)
-            })
-            .collect();
-
-        let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
-
-        let gradients: Vec<f64> = (0..p)
-            .map(|j| {
-                let mut gradient = 0.0;
-                let mut risk_sum = 0.0;
-                let mut weighted_x = 0.0;
-
-                for &i in &sorted_indices {
-                    if !sample_indices.contains(&i) {
-                        continue;
-                    }
-                    risk_sum += exp_eta[i];
-                    weighted_x += exp_eta[i] * covariates[i * p + j];
-
-                    if event[i] == 1 && risk_sum > 0.0 {
-                        let x_bar = weighted_x / risk_sum;
-                        gradient += covariates[i * p + j] - x_bar;
-                    }
+                for (g, &xval) in out.iter_mut().zip(row.iter()) {
+                    *g += coeff * xval;
                 }
-                gradient
-            })
-            .collect();
+            }
+        };
+
+        gradients.fill(0.0);
+        if n * p >= PARALLEL_GEMV_THRESHOLD {
+            let chunk_rows = n.div_ceil(rayon::current_num_threads().max(1)).max(64);
+            let partials: Vec<Vec<f64>> = covariates
+                .par_chunks(chunk_rows * p)
+                .zip(row_coeffs.par_chunks(chunk_rows))
+                .map(|(x_chunk, c_chunk)| {
+                    let mut local = vec![0.0; p];
+                    accumulate_gemv(x_chunk, c_chunk, &mut local);
+                    local
+                })
+                .collect();
+            for local in partials {
+                for (g, v) in gradients.iter_mut().zip(local) {
+                    *g += v;
+                }
+            }
+        } else {
+            accumulate_gemv(covariates, &row_coeffs, &mut gradients);
+        }
 
         let Some((best_j, best_grad)) = gradients
             .iter()
@@ -178,17 +230,25 @@ pub fn sparse_boosting_cox(
             * best_grad.signum()
             * (best_grad.abs() - config.l1_penalty).max(0.0);
 
+        let old_beta = beta[best_j];
         if update.abs() > crate::constants::DIVISION_FLOOR {
-            beta[best_j] += update;
-            beta[best_j] = beta[best_j].clamp(-10.0, 10.0);
+            beta[best_j] = (beta[best_j] + update).clamp(-10.0, 10.0);
             feature_selection_count[best_j] += 1;
         }
+        let delta = beta[best_j] - old_beta;
+        if delta != 0.0 {
+            for i in 0..n {
+                raw_eta[i] += covariates[i * p + best_j] * delta;
+                exp_eta[i] = raw_eta[i].clamp(-700.0, 700.0).exp();
+            }
+            current_score =
+                compute_partial_likelihood_sorted(&sorted_indices, event, &raw_eta, &exp_eta);
+        }
 
-        let score = compute_partial_likelihood(&time, &event, &covariates, &beta, n, p);
-        iteration_scores.push(score);
+        iteration_scores.push(current_score);
 
-        if score > best_score {
-            best_score = score;
+        if current_score > best_score {
+            best_score = current_score;
             best_iteration = iter;
             no_improvement_count = 0;
         } else {
@@ -220,36 +280,19 @@ pub fn sparse_boosting_cox(
     })
 }
 
-fn compute_partial_likelihood(
-    time: &[f64],
+fn compute_partial_likelihood_sorted(
+    sorted_indices: &[usize],
     event: &[i32],
-    covariates: &[f64],
-    beta: &[f64],
-    n: usize,
-    p: usize,
+    raw_eta: &[f64],
+    exp_eta: &[f64],
 ) -> f64 {
-    let mut sorted_indices: Vec<usize> = (0..n).collect();
-    sorted_indices.sort_by(|&a, &b| {
-        time[b].total_cmp(&time[a])
-    });
-
-    let eta: Vec<f64> = (0..n)
-        .map(|i| {
-            let mut e = 0.0;
-            for j in 0..p {
-                e += covariates[i * p + j] * beta[j];
-            }
-            e.clamp(-700.0, 700.0)
-        })
-        .collect();
-
     let mut log_lik = 0.0;
     let mut risk_sum = 0.0;
 
-    for &i in &sorted_indices {
-        risk_sum += eta[i].exp();
+    for &i in sorted_indices {
+        risk_sum += exp_eta[i];
         if event[i] == 1 && risk_sum > 0.0 {
-            log_lik += eta[i] - risk_sum.ln();
+            log_lik += raw_eta[i].clamp(-700.0, 700.0) - risk_sum.ln();
         }
     }
 

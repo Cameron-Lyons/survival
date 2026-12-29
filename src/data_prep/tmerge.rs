@@ -1,12 +1,12 @@
 #[cfg(feature = "python")]
 use super::id_value::IdValue;
-use super::id_value::{SubjectId, first_appearance_codes};
-use super::neardate::{NeardateBest, neardate};
+use super::id_value::{SubjectId, SubjectLookup};
 use crate::error::{SurvivalError, SurvivalResult};
 #[cfg(feature = "python")]
 use crate::internal::numpy_utils::{BoolVec, FloatVec};
 use crate::internal::validation::{validate_finite, validate_length};
 use pyo3::prelude::*;
+use rayon::prelude::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TmergeKind {
@@ -213,38 +213,139 @@ impl Placement {
     }
 }
 
-fn classify(
-    base_keys: &[usize],
+#[inline]
+fn place_event(
+    i1: Option<usize>,
+    i2: Option<usize>,
+    t: f64,
     start: &[f64],
     stop: &[f64],
-    event_keys: &[usize],
-    etime: &[f64],
-) -> SurvivalResult<Vec<Placement>> {
-    if etime.is_empty() {
-        return Ok(Vec::new());
+) -> Placement {
+    match (i1, i2) {
+        (None, _) => Placement::Early,
+        (_, None) => Placement::Late,
+        (Some(i1), Some(i2)) if i2 > i1 => Placement::Gap,
+        (Some(i1), Some(i2)) if t == start[i1] || t == stop[i2] => {
+            if i1 == i2 + 1 {
+                Placement::Boundary(i2)
+            } else if t == start[i1] {
+                Placement::Leading
+            } else {
+                Placement::Trailing(i2)
+            }
+        }
+        (Some(i1), Some(_)) => Placement::Within(i1),
     }
-    let indx1 = neardate(event_keys, etime, base_keys, start, NeardateBest::Prior)?;
-    let indx2 = neardate(event_keys, etime, base_keys, stop, NeardateBest::After)?;
-    Ok(indx1
-        .into_iter()
-        .zip(indx2)
-        .zip(etime)
-        .map(|((i1, i2), &t)| match (i1, i2) {
-            (None, _) => Placement::Early,
-            (_, None) => Placement::Late,
-            (Some(i1), Some(i2)) if i2 > i1 => Placement::Gap,
-            (Some(i1), Some(i2)) if t == start[i1] || t == stop[i2] => {
-                if i1 == i2 + 1 {
-                    Placement::Boundary(i2)
-                } else if t == start[i1] {
-                    Placement::Leading
-                } else {
-                    Placement::Trailing(i2)
+}
+
+/// Flat CSR subject offsets + single two-pointer sweep over already-sorted
+/// `(event_codes, etime)` — replaces double `neardate` calls and HashMap builds.
+fn classify(
+    n_subjects: usize,
+    base_codes: &[usize],
+    start: &[f64],
+    stop: &[f64],
+    event_codes: &[usize],
+    etime: &[f64],
+) -> Vec<Placement> {
+    let m = etime.len();
+    if m == 0 {
+        return Vec::new();
+    }
+    let n = base_codes.len();
+
+    // Build flat CSR of base rows per subject code in O(n).
+    let mut counts = vec![0usize; n_subjects];
+    for &c in base_codes {
+        counts[c] += 1;
+    }
+    let mut offsets = Vec::with_capacity(n_subjects + 1);
+    let mut total = 0usize;
+    for &c in &counts {
+        offsets.push(total);
+        total += c;
+    }
+    offsets.push(total);
+    let mut cursor = offsets[..n_subjects].to_vec();
+    let mut base_rows = vec![0usize; n];
+    for (row, &c) in base_codes.iter().enumerate() {
+        let pos = cursor[c];
+        cursor[c] = pos + 1;
+        base_rows[pos] = row;
+    }
+
+    let mut placements = Vec::with_capacity(m);
+    let mut by_start_buf: Vec<(f64, usize)> = Vec::new();
+    let mut by_stop_buf: Vec<(f64, usize)> = Vec::new();
+
+    let mut ev = 0usize;
+    while ev < m {
+        let subj = event_codes[ev];
+        let mut ev_end = ev + 1;
+        while ev_end < m && event_codes[ev_end] == subj {
+            ev_end += 1;
+        }
+        let rows = &base_rows[offsets[subj]..offsets[subj + 1]];
+        if rows.len() == 1 {
+            let r = rows[0];
+            let s0 = start[r];
+            let e0 = stop[r];
+            for &t in &etime[ev..ev_end] {
+                let i1 = (s0 <= t).then_some(r);
+                let i2 = (e0 >= t).then_some(r);
+                placements.push(place_event(i1, i2, t, start, stop));
+            }
+        } else {
+            let nr = rows.len();
+            let (mut p1, mut p2) = (0usize, 0usize);
+            if rows
+                .windows(2)
+                .all(|w| start[w[0]] <= start[w[1]] && stop[w[0]] <= stop[w[1]])
+            {
+                for &t in &etime[ev..ev_end] {
+                    while p1 < nr && start[rows[p1]] <= t {
+                        p1 += 1;
+                    }
+                    while p2 < nr && stop[rows[p2]] < t {
+                        p2 += 1;
+                    }
+                    placements.push(place_event(
+                        p1.checked_sub(1).map(|idx| rows[idx]),
+                        (p2 < nr).then(|| rows[p2]),
+                        t,
+                        start,
+                        stop,
+                    ));
+                }
+            } else {
+                by_start_buf.clear();
+                by_stop_buf.clear();
+                for &r in rows {
+                    by_start_buf.push((start[r], r));
+                    by_stop_buf.push((stop[r], r));
+                }
+                by_start_buf.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                by_stop_buf.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                for &t in &etime[ev..ev_end] {
+                    while p1 < nr && by_start_buf[p1].0 <= t {
+                        p1 += 1;
+                    }
+                    while p2 < nr && by_stop_buf[p2].0 < t {
+                        p2 += 1;
+                    }
+                    placements.push(place_event(
+                        p1.checked_sub(1).map(|idx| by_start_buf[idx].1),
+                        (p2 < nr).then(|| by_stop_buf[p2].1),
+                        t,
+                        start,
+                        stop,
+                    ));
                 }
             }
-            (Some(i1), Some(_)) => Placement::Within(i1),
-        })
-        .collect())
+        }
+        ev = ev_end;
+    }
+    placements
 }
 
 pub fn tmerge_step<I: SubjectId>(
@@ -286,17 +387,15 @@ pub fn tmerge_step<I: SubjectId>(
         ));
     }
 
-    let (base_codes, representatives) = first_appearance_codes(base.id);
-    let base_position: std::collections::HashMap<I::Key, usize> = representatives
-        .iter()
-        .enumerate()
-        .map(|(code, id)| (id.key(), code))
-        .collect();
+    let (base_codes, n_subjects, lookup) = SubjectLookup::build(base.id);
 
     let mut missid = 0;
-    let mut kept: Vec<(usize, usize)> = Vec::with_capacity(n2);
+    let mut kept: Vec<(usize, f64, usize)> = Vec::with_capacity(n2);
+    let mut already_sorted = true;
+    let mut prev_code = 0usize;
+    let mut prev_time = f64::NEG_INFINITY;
     for row in 0..n2 {
-        let Some(&code) = base_position.get(&update.id[row].key()) else {
+        let Some(code) = lookup.get(&update.id[row]) else {
             if options.check_ids {
                 missid += 1;
                 continue;
@@ -305,7 +404,8 @@ pub fn tmerge_step<I: SubjectId>(
                 "setting the range, and data2 has id values not in data1",
             ));
         };
-        if update.time[row].is_nan() {
+        let t = update.time[row];
+        if t.is_nan() {
             continue;
         }
         let value_missing =
@@ -313,20 +413,39 @@ pub fn tmerge_step<I: SubjectId>(
         if options.na_rm && value_missing {
             continue;
         }
-        kept.push((code, row));
+        if !kept.is_empty() && (code < prev_code || (code == prev_code && t < prev_time)) {
+            already_sorted = false;
+        }
+        prev_code = code;
+        prev_time = t;
+        kept.push((code, t, row));
     }
-    // Missing times were removed. Stable numeric order keeps tied updates in
-    // input order, including +0.0 and -0.0, so the last update wins.
-    kept.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| update.time[a.1].partial_cmp(&update.time[b.1]).unwrap())
-    });
-    let event_codes: Vec<usize> = kept.iter().map(|(code, _)| *code).collect();
-    let event_rows: Vec<usize> = kept.iter().map(|(_, row)| *row).collect();
-    let mut etime: Vec<f64> = event_rows.iter().map(|&row| update.time[row]).collect();
+    if !already_sorted {
+        // Missing times were removed. Numeric order with row index tie-break
+        // keeps tied updates in input order, including +0.0 and -0.0.
+        let cmp = |a: &(usize, f64, usize), b: &(usize, f64, usize)| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.partial_cmp(&b.1).unwrap())
+                .then_with(|| a.2.cmp(&b.2))
+        };
+        if kept.len() >= 16_384 {
+            kept.par_sort_unstable_by(cmp);
+        } else {
+            kept.sort_unstable_by(cmp);
+        }
+    }
+    let m = kept.len();
+    let mut event_codes = Vec::with_capacity(m);
+    let mut etime = Vec::with_capacity(m);
+    let mut event_rows = Vec::with_capacity(m);
+    for (code, t, row) in kept {
+        event_codes.push(code);
+        etime.push(t);
+        event_rows.push(row);
+    }
 
     if options.delay > 0.0 && matches!(kind, TmergeKind::Tdc | TmergeKind::Cumtdc) {
-        let mut min_start = vec![f64::INFINITY; representatives.len()];
+        let mut min_start = vec![f64::INFINITY; n_subjects];
         for (i, &code) in base_codes.iter().enumerate() {
             min_start[code] = min_start[code].min(base.start[i]);
         }
@@ -337,7 +456,14 @@ pub fn tmerge_step<I: SubjectId>(
         }
     }
 
-    let placement = classify(&base_codes, base.start, base.stop, &event_codes, &etime)?;
+    let placement = classify(
+        n_subjects,
+        &base_codes,
+        base.start,
+        base.stop,
+        &event_codes,
+        &etime,
+    );
 
     let mut tcount = vec![0; 9];
     for p in &placement {
@@ -359,22 +485,27 @@ pub fn tmerge_step<I: SubjectId>(
             _ => None,
         })
         .collect();
-    cuts.sort_by_key(|&(row, _)| row);
+    if !cuts.windows(2).all(|w| w[0].0 <= w[1].0) {
+        cuts.sort_by_key(|&(row, _)| row);
+    }
     cuts.dedup();
     let n_out = n + cuts.len();
     let mut row = Vec::with_capacity(n_out);
     let mut start = Vec::with_capacity(n_out);
     let mut stop = Vec::with_capacity(n_out);
     let mut censor_rows = Vec::with_capacity(cuts.len());
-    let mut next_cut = cuts.iter().copied().peekable();
+    let mut cut_idx = 0usize;
+    let n_cuts = cuts.len();
     for i in 0..n {
         let mut left = base.start[i];
-        while let Some((_, t)) = next_cut.next_if(|&(base_row, _)| base_row == i) {
+        while cut_idx < n_cuts && cuts[cut_idx].0 == i {
+            let t = cuts[cut_idx].1;
             censor_rows.push(row.len());
             row.push(i);
             start.push(left);
             stop.push(t);
             left = t;
+            cut_idx += 1;
         }
         row.push(i);
         start.push(left);
@@ -392,11 +523,27 @@ pub fn tmerge_step<I: SubjectId>(
         event_source: Vec::new(),
         event_value: Vec::new(),
     };
-    let out_codes = || step.row.iter().map(|&i| base_codes[i]).collect::<Vec<_>>();
     match kind {
         TmergeKind::Tdc => {
-            let index = tmerge_lookup(&out_codes(), &step.start, &event_codes, &etime)?;
-            step.source = index.iter().map(|k| k.map(|k| event_rows[k])).collect();
+            let mut source = vec![None; n_out];
+            let mut k = 0usize;
+            for i in 0..n_out {
+                let code = base_codes[step.row[i]];
+                let t = step.start[i];
+                while k < m && event_codes[k] < code {
+                    k += 1;
+                }
+                let mut last = None;
+                while k < m && event_codes[k] == code && etime[k] <= t {
+                    last = Some(k);
+                    k += 1;
+                }
+                if let Some(found) = last {
+                    source[i] = Some(event_rows[found]);
+                    k = found;
+                }
+            }
+            step.source = source;
         }
         TmergeKind::Cumtdc => {
             let keep: Vec<usize> = (0..etime.len())
@@ -413,18 +560,12 @@ pub fn tmerge_step<I: SubjectId>(
                 None if update.value.is_none() => vec![0.0; n_out],
                 None => vec![default; n_out],
             };
-            step.cumulative = tmerge_cumulative(
-                &out_codes(),
-                &step.start,
-                &newvar,
-                &nid,
-                &ntime,
-                &increments,
-            )?;
+            let out_codes: Vec<usize> = step.row.iter().map(|&i| base_codes[i]).collect();
+            step.cumulative =
+                tmerge_cumulative(&out_codes, &step.start, &newvar, &nid, &ntime, &increments)?;
         }
         TmergeKind::Event | TmergeKind::Cumevent => {
-            let mut running =
-                (kind == TmergeKind::Cumevent).then(|| vec![0.0; representatives.len()]);
+            let mut running = (kind == TmergeKind::Cumevent).then(|| vec![0.0; n_subjects]);
             for (k, &source) in event_rows.iter().enumerate() {
                 let mut value = update.value.map_or(1.0, |v| v[source]);
                 if let Some(totals) = &mut running {

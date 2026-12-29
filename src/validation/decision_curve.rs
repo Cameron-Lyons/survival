@@ -81,29 +81,59 @@ fn binary_outcomes(time: &[f64], event: &[i32], time_horizon: f64) -> Vec<i32> {
 
 fn compute_net_benefit(predicted_risk: &[f64], outcomes: &[i32], thresholds: &[f64]) -> Vec<f64> {
     let n = predicted_risk.len();
-    thresholds
-        .par_iter()
-        .map(|&pt| {
-            let mut tp = 0;
-            let mut fp = 0;
-
-            for i in 0..n {
-                if predicted_risk[i] >= pt {
-                    if outcomes[i] == 1 {
-                        tp += 1;
-                    } else {
-                        fp += 1;
+    let inv_n = 1.0 / n as f64;
+    if thresholds.len() <= 2 {
+        return thresholds
+            .iter()
+            .map(|&pt| {
+                let mut tp = 0usize;
+                let mut fp = 0usize;
+                for i in 0..n {
+                    if predicted_risk[i] >= pt {
+                        if outcomes[i] == 1 {
+                            tp += 1;
+                        } else {
+                            fp += 1;
+                        }
                     }
                 }
-            }
+                let tpr = tp as f64 * inv_n;
+                let fpr = fp as f64 * inv_n;
+                tpr - fpr * (pt / (1.0 - pt))
+            })
+            .collect();
+    }
 
-            let tpr = tp as f64 / n as f64;
-            let fpr = fp as f64 / n as f64;
-            let odds = pt / (1.0 - pt);
+    let mut pairs: Vec<(f64, i32)> = predicted_risk
+        .iter()
+        .copied()
+        .zip(outcomes.iter().copied())
+        .collect();
+    if n >= 8192 {
+        pairs.par_sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    } else {
+        pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    }
 
-            tpr - fpr * odds
-        })
-        .collect()
+    let mut suff_tp = vec![0usize; n + 1];
+    let mut suff_fp = vec![0usize; n + 1];
+    for i in (0..n).rev() {
+        suff_tp[i] = suff_tp[i + 1] + usize::from(pairs[i].1 == 1);
+        suff_fp[i] = suff_fp[i + 1] + usize::from(pairs[i].1 != 1);
+    }
+
+    let eval_pt = |pt: f64| -> f64 {
+        let idx = pairs.partition_point(|&(r, _)| r < pt);
+        let tpr = suff_tp[idx] as f64 * inv_n;
+        let fpr = suff_fp[idx] as f64 * inv_n;
+        tpr - fpr * (pt / (1.0 - pt))
+    };
+
+    if thresholds.len() >= 1024 {
+        thresholds.par_iter().map(|&pt| eval_pt(pt)).collect()
+    } else {
+        thresholds.iter().map(|&pt| eval_pt(pt)).collect()
+    }
 }
 
 #[derive(Debug, Clone)]

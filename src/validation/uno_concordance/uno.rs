@@ -1,4 +1,3 @@
-
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", str, get_all, from_py_object)]
 
@@ -76,28 +75,7 @@ impl UnoCIndexAccumulator {
     }
 }
 
-#[inline]
-fn uno_rank_counts(tree: &FenwickTree, rank: usize) -> (f64, f64, f64) {
-    let below = if rank == 0 {
-        0.0
-    } else {
-        tree.prefix_sum(rank - 1)
-    };
-    let inclusive = tree.prefix_sum(rank);
-    (below, inclusive - below, tree.total() - inclusive)
-}
-
-fn uno_risk_ranks(risk_score: &[f64]) -> (usize, Vec<usize>) {
-    let mut levels = risk_score.to_vec();
-    levels.sort_by(f64::total_cmp);
-    levels.dedup_by(|left, right| *left == *right);
-    let ranks = risk_score
-        .iter()
-        .map(|&score| levels.partition_point(|&level| level < score))
-        .collect();
-    (levels.len(), ranks)
-}
-
+#[cfg(test)]
 fn uno_event_weights(
     time: &[f64],
     status: &[i32],
@@ -118,80 +96,113 @@ fn uno_event_weights(
         .collect()
 }
 
+fn uno_c_index_ranked_accumulator_precomputed(
+    subjects_asc: &[(f64, usize)],
+    event_weights: &[f64],
+    n_ranks: usize,
+    risk_ranks: &[usize],
+) -> UnoCIndexAccumulator {
+    let n = subjects_asc.len();
+
+    // Pack contiguous (time, rank, orig_idx, weight) in ascending time order for cache-friendly sweeps.
+    let mut subjects_packed: Vec<(f64, u32, u32)> = Vec::with_capacity(n);
+    let mut events_packed: Vec<(f64, u32, u32, f64)> = Vec::new();
+    for &(t, idx) in subjects_asc {
+        let r = risk_ranks[idx] as u32;
+        subjects_packed.push((t, r, idx as u32));
+        let w = event_weights[idx];
+        if w > 0.0 {
+            events_packed.push((t, r, idx as u32, w));
+        }
+    }
+
+    let forward_pass = || {
+        let mut later_risk_counts = FenwickU32::new(n_ranks);
+        let mut at_rank = vec![0u32; n_ranks];
+        let mut subj_rev = n;
+        let mut concordant = 0.0;
+        let mut discordant = 0.0;
+        let mut tied = 0.0;
+        let mut total_weight = 0.0;
+        let mut inf_ev = vec![0.0; n];
+        for &(ev_t, ev_r_u32, ev_idx, weight) in events_packed.iter().rev() {
+            while subj_rev > 0 && after_event_time(subjects_packed[subj_rev - 1].0, ev_t) {
+                subj_rev -= 1;
+                let sr = subjects_packed[subj_rev].1 as usize;
+                later_risk_counts.update(sr, 1);
+                at_rank[sr] += 1;
+            }
+            let ev_r = ev_r_u32 as usize;
+            let lower_u = if ev_r > 0 {
+                later_risk_counts.prefix_sum(ev_r - 1)
+            } else {
+                0
+            };
+            let t_u = at_rank[ev_r];
+            let higher_u = later_risk_counts.total() - lower_u - t_u;
+            let lower = f64::from(lower_u);
+            let t_cnt = f64::from(t_u);
+            let higher = f64::from(higher_u);
+            concordant += weight * lower;
+            discordant += weight * higher;
+            tied += weight * t_cnt;
+            total_weight += weight * f64::from(later_risk_counts.total());
+            inf_ev[ev_idx as usize] = weight * (lower - higher);
+        }
+        (concordant, discordant, tied, total_weight, inf_ev)
+    };
+
+    let backward_pass = || {
+        let mut earlier_event_weights = FenwickTree::new(n_ranks);
+        let mut at_rank = vec![0.0; n_ranks];
+        let mut ev_cursor = 0usize;
+        let n_ev = events_packed.len();
+        let mut inf_subj = vec![0.0; n];
+        for &(s_t, s_r, s_idx) in &subjects_packed {
+            while ev_cursor < n_ev && after_event_time(s_t, events_packed[ev_cursor].0) {
+                let (_, er, _, ew) = events_packed[ev_cursor];
+                earlier_event_weights.update(er as usize, ew);
+                at_rank[er as usize] += ew;
+                ev_cursor += 1;
+            }
+            let (lower, _tied, higher) =
+                uno_rank_counts_fast(&earlier_event_weights, &at_rank, s_r as usize);
+            inf_subj[s_idx as usize] = lower - higher;
+        }
+        inf_subj
+    };
+
+    let ((concordant, discordant, tied, total_weight, mut influence_sums), inf_subj) = if n >= 4096
+    {
+        rayon::join(forward_pass, backward_pass)
+    } else {
+        (forward_pass(), backward_pass())
+    };
+
+    for (dst, src) in influence_sums.iter_mut().zip(inf_subj) {
+        *dst += src;
+    }
+
+    UnoCIndexAccumulator {
+        concordant,
+        discordant,
+        tied,
+        total_weight,
+        influence_sums,
+    }
+}
+
+#[cfg(test)]
 fn uno_c_index_ranked_accumulator(
     time: &[f64],
     risk_score: &[f64],
     event_weights: &[f64],
 ) -> UnoCIndexAccumulator {
-    let n = time.len();
-    let (n_ranks, risk_ranks) = uno_risk_ranks(risk_score);
-    let mut subjects_desc: Vec<usize> = (0..n).collect();
-    subjects_desc.sort_by(|&left, &right| {
-        time[right]
-            .total_cmp(&time[left])
-            .then_with(|| left.cmp(&right))
-    });
-    let mut events_desc: Vec<usize> = (0..n)
-        .filter(|&idx| event_weights[idx] > 0.0)
-        .collect();
-    events_desc.sort_by(|&left, &right| {
-        time[right]
-            .total_cmp(&time[left])
-            .then_with(|| left.cmp(&right))
-    });
-
-    let mut accumulator = {
-        let mut later_risk_counts = FenwickTree::new(n_ranks);
-        let mut subject_cursor = 0;
-        let mut pair_counts = vec![(0.0, 0.0, 0.0); n];
-        for &event_idx in &events_desc {
-            while subject_cursor < n
-                && after_event_time(
-                    time[subjects_desc[subject_cursor]],
-                    time[event_idx],
-                )
-            {
-                let subject_idx = subjects_desc[subject_cursor];
-                later_risk_counts.update(risk_ranks[subject_idx], 1.0);
-                subject_cursor += 1;
-            }
-            pair_counts[event_idx] = uno_rank_counts(&later_risk_counts, risk_ranks[event_idx]);
-        }
-
-        let mut accumulator = UnoCIndexAccumulator::new(n);
-        for idx in 0..n {
-            let weight = event_weights[idx];
-            if weight == 0.0 {
-                continue;
-            }
-            let (lower, tied, higher) = pair_counts[idx];
-            accumulator.concordant += weight * lower;
-            accumulator.discordant += weight * higher;
-            accumulator.tied += weight * tied;
-            accumulator.total_weight += weight * (lower + tied + higher);
-            accumulator.influence_sums[idx] += weight * (lower - higher);
-        }
-        accumulator
-    };
-
-    subjects_desc.reverse();
-    events_desc.reverse();
-    let mut earlier_event_weights = FenwickTree::new(n_ranks);
-    let mut event_cursor = 0;
-    for &subject_idx in &subjects_desc {
-        while event_cursor < events_desc.len()
-            && after_event_time(time[subject_idx], time[events_desc[event_cursor]])
-        {
-            let event_idx = events_desc[event_cursor];
-            earlier_event_weights.update(risk_ranks[event_idx], event_weights[event_idx]);
-            event_cursor += 1;
-        }
-        let (lower, _tied, higher) =
-            uno_rank_counts(&earlier_event_weights, risk_ranks[subject_idx]);
-        accumulator.influence_sums[subject_idx] += lower - higher;
-    }
-
-    accumulator
+    let mut subjects_asc: Vec<(f64, usize)> =
+        time.iter().enumerate().map(|(idx, &t)| (t, idx)).collect();
+    subjects_asc.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let (n_ranks, risk_ranks) = uno_dense_risk_ranks(risk_score);
+    uno_c_index_ranked_accumulator_precomputed(&subjects_asc, event_weights, n_ranks, &risk_ranks)
 }
 
 #[cfg(test)]
@@ -227,11 +238,7 @@ fn uno_c_index_quadratic_accumulator(
     accumulator
 }
 
-fn uno_c_index_result(
-    accumulator: UnoCIndexAccumulator,
-    n: usize,
-    tau: f64,
-) -> UnoCIndexResult {
+fn uno_c_index_result(accumulator: UnoCIndexAccumulator, n: usize, tau: f64) -> UnoCIndexResult {
     let c_index = if accumulator.total_weight > 0.0 {
         (accumulator.concordant + 0.5 * accumulator.tied) / accumulator.total_weight
     } else {
@@ -240,10 +247,11 @@ fn uno_c_index_result(
 
     let variance = if accumulator.total_weight > 0.0 {
         let n_f = n as f64;
+        let inv_total = 1.0 / accumulator.total_weight;
         let mut var_sum = 0.0;
 
         for &inf in &accumulator.influence_sums {
-            let normalized_inf = inf / accumulator.total_weight;
+            let normalized_inf = inf * inv_total;
             var_sum += normalized_inf * normalized_inf;
         }
 
@@ -281,10 +289,24 @@ pub(crate) fn uno_c_index_core(
     }
 
     let tau_val = tau.unwrap_or_else(|| time.iter().copied().fold(f64::NEG_INFINITY, f64::max));
-    let (km_times, km_values) = compute_censoring_km(time, status);
-    let event_weights = uno_event_weights(time, status, &km_times, &km_values, tau_val);
+    let ((subjects_asc, event_weights), (n_ranks, risk_ranks)) = if n >= 4096 {
+        rayon::join(
+            || uno_sorted_subjects_and_weights(time, status, tau_val),
+            || uno_dense_risk_ranks(risk_score),
+        )
+    } else {
+        (
+            uno_sorted_subjects_and_weights(time, status, tau_val),
+            uno_dense_risk_ranks(risk_score),
+        )
+    };
     uno_c_index_result(
-        uno_c_index_ranked_accumulator(time, risk_score, &event_weights),
+        uno_c_index_ranked_accumulator_precomputed(
+            &subjects_asc,
+            &event_weights,
+            n_ranks,
+            &risk_ranks,
+        ),
         n,
         tau_val,
     )
