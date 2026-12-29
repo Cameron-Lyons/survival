@@ -530,4 +530,40 @@ mod tests {
             survfit_confint(&[0.5], &[0.1, 0.2], true, ConfType::Log, 0.95, None, true).is_err()
         );
     }
+
+    #[test]
+    fn log_bands_are_bit_invariant_to_concatenation_and_chunking() {
+        let p_curve = [0.95, 0.82, 0.64, 0.41, 0.19];
+        let se_curve = [0.03, 0.07, 0.11, 0.17, 0.29];
+        let alone = bands(&p_curve, &se_curve, ConfType::Log);
+
+        for prefix_len in [1usize, 2, 3, 4, 7, PARALLEL_CONFINT_THRESHOLD] {
+            let mut p = vec![0.5; prefix_len];
+            let mut se = vec![0.05; prefix_len];
+            p[0] = 0.0;
+            se[0] = 0.2;
+            p.extend_from_slice(&p_curve);
+            se.extend_from_slice(&se_curve);
+            p.extend_from_slice(&[0.7, 0.3]);
+            se.extend_from_slice(&[0.08, 0.12]);
+            let combined = bands(&p, &se, ConfType::Log);
+            let slice = prefix_len..prefix_len + p_curve.len();
+            assert_eq!(
+                combined.lower[slice.clone()]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                alone.lower.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "lower mismatch for prefix_len={prefix_len}"
+            );
+            assert_eq!(
+                combined.upper[slice]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                alone.upper.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "upper mismatch for prefix_len={prefix_len}"
+            );
+        }
+    }
 }

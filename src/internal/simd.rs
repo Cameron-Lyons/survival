@@ -227,12 +227,29 @@ mod neon {
         }
     }
 
+    /// Evaluates `exp(x)` for a single element using the exact same SIMD polynomial
+    /// as `exp_f64x2` when `|x| <= EXP_FAST_LIMIT`, guaranteeing bit-for-bit
+    /// invariance across slice lengths, offsets, and neighboring lanes.
+    ///
+    /// # Safety
+    /// NEON is baseline on `aarch64`.
+    #[inline(always)]
+    unsafe fn exp_one(x: f64) -> f64 {
+        if x.abs() <= super::EXP_FAST_LIMIT {
+            // SAFETY: NEON is baseline on aarch64 and `|x| <= EXP_FAST_LIMIT`.
+            unsafe { vgetq_lane_f64::<0>(exp_f64x2(vdupq_n_f64(x))) }
+        } else {
+            x.exp()
+        }
+    }
+
     /// Vectorized `exp` from `sp` to `dp` (`sp` and `dp` may be identical for in-place).
     ///
     /// # Safety
     /// `sp` must be readable and `dp` writable for `rem` elements, and they must either
     /// be non-overlapping or equal.
     unsafe fn exp_ptrs(mut sp: *const f64, mut dp: *mut f64, mut rem: usize) {
+        // SAFETY: Caller guarantees `sp` and `dp` are valid for `rem` elements and non-overlapping or equal.
         unsafe {
             let limit = vdupq_n_f64(super::EXP_FAST_LIMIT);
             while rem >= 8 {
@@ -252,7 +269,7 @@ mod neon {
                     vst1q_f64(dp.add(6), exp_f64x2(x3));
                 } else {
                     for k in 0..8 {
-                        *dp.add(k) = (*sp.add(k)).exp();
+                        *dp.add(k) = exp_one(*sp.add(k));
                     }
                 }
                 sp = sp.add(8);
@@ -265,15 +282,15 @@ mod neon {
                 if (vgetq_lane_u64::<0>(m) & vgetq_lane_u64::<1>(m)) == u64::MAX {
                     vst1q_f64(dp, exp_f64x2(x0));
                 } else {
-                    *dp = (*sp).exp();
-                    *dp.add(1) = (*sp.add(1)).exp();
+                    *dp = exp_one(*sp);
+                    *dp.add(1) = exp_one(*sp.add(1));
                 }
                 sp = sp.add(2);
                 dp = dp.add(2);
                 rem -= 2;
             }
             if rem == 1 {
-                *dp = (*sp).exp();
+                *dp = exp_one(*sp);
             }
         }
     }
@@ -522,6 +539,22 @@ mod avx2 {
         _mm256_fmadd_pd(scale, rem, scale)
     }
 
+    /// Evaluates `exp(x)` for a single element using the exact same SIMD polynomial
+    /// as `exp_f64x4` when `|x| <= EXP_FAST_LIMIT`, guaranteeing bit-for-bit
+    /// invariance across slice lengths, offsets, and neighboring lanes.
+    ///
+    /// # Safety
+    /// Caller must ensure the CPU supports `avx2` and `fma`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    #[inline]
+    unsafe fn exp_one(x: f64) -> f64 {
+        if x.abs() <= super::EXP_FAST_LIMIT {
+            _mm_cvtsd_f64(_mm256_castpd256_pd128(exp_f64x4(_mm256_set1_pd(x))))
+        } else {
+            x.exp()
+        }
+    }
+
     /// Vectorized `exp` from `sp` to `dp` (`sp` and `dp` may be identical for in-place).
     ///
     /// # Safety
@@ -541,7 +574,7 @@ mod avx2 {
                 _mm256_storeu_pd(dp.add(4), exp_f64x4(x1));
             } else {
                 for k in 0..8 {
-                    *dp.add(k) = (*sp.add(k)).exp();
+                    *dp.add(k) = exp_one(*sp.add(k));
                 }
             }
             sp = sp.add(8);
@@ -555,15 +588,31 @@ mod avx2 {
                 _mm256_storeu_pd(dp, exp_f64x4(x0));
             } else {
                 for k in 0..4 {
-                    *dp.add(k) = (*sp.add(k)).exp();
+                    *dp.add(k) = exp_one(*sp.add(k));
                 }
             }
             sp = sp.add(4);
             dp = dp.add(4);
             rem -= 4;
         }
-        for k in 0..rem {
-            *dp.add(k) = (*sp.add(k)).exp();
+        if rem > 0 {
+            let mut in_buf = [0.0f64; 4];
+            for (k, slot) in in_buf.iter_mut().take(rem).enumerate() {
+                *slot = *sp.add(k);
+            }
+            let x0 = _mm256_loadu_pd(in_buf.as_ptr());
+            let m0 = _mm256_cmp_pd::<_CMP_LE_OQ>(_mm256_and_pd(x0, abs_mask), limit);
+            if _mm256_movemask_pd(m0) == 0xf {
+                let mut out_buf = [0.0f64; 4];
+                _mm256_storeu_pd(out_buf.as_mut_ptr(), exp_f64x4(x0));
+                for (k, &val) in out_buf.iter().take(rem).enumerate() {
+                    *dp.add(k) = val;
+                }
+            } else {
+                for k in 0..rem {
+                    *dp.add(k) = exp_one(*sp.add(k));
+                }
+            }
         }
     }
 
@@ -901,6 +950,81 @@ mod tests {
                     ulp_a <= 1 && ulp_b <= 1,
                     "idx={idx} x={x}: a={a:.17e} b={b:.17e} expected={expected:.17e} ulp=({ulp_a},{ulp_b})"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn test_exp_slice_shift_length_and_neighbor_invariance() {
+        let probes = [
+            -700.0,
+            -12.3456789,
+            -0.34657359027997264,
+            -1e-16,
+            0.0,
+            0.1959963984540054,
+            0.3919927969080108,
+            1.7320508075688772,
+            12.3456789,
+            700.0,
+            750.0,
+            -750.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for &x in &probes {
+            let mut single = [x];
+            exp_slice(&mut single);
+            let expected_bits = single[0].to_bits();
+
+            let mut shifted = [0.0, 0.1, 0.2, x, 0.3];
+            exp_slice(&mut shifted);
+            assert_eq!(
+                shifted[3].to_bits(),
+                expected_bits,
+                "shifted mismatch for x={x}"
+            );
+
+            for len in 1..=19 {
+                for pos in 0..len {
+                    let mut buf = vec![0.125; len];
+                    buf[pos] = x;
+                    let mut dst = vec![0.0; len];
+                    exp_slice_into(&buf, &mut dst);
+                    exp_slice(&mut buf);
+                    assert_eq!(
+                        buf[pos].to_bits(),
+                        expected_bits,
+                        "in-place mismatch for x={x} len={len} pos={pos}"
+                    );
+                    assert_eq!(
+                        dst[pos].to_bits(),
+                        expected_bits,
+                        "out-of-place mismatch for x={x} len={len} pos={pos}"
+                    );
+                }
+            }
+
+            // Neighboring out-of-range or NaN lanes must not alter `x`'s bits.
+            for neighbor in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 750.0, -750.0] {
+                for len in [2usize, 3, 4, 8, 9, 11] {
+                    let mut buf = vec![0.25; len];
+                    buf[0] = neighbor;
+                    buf[len - 1] = x;
+                    let mut dst = vec![0.0; len];
+                    exp_slice_into(&buf, &mut dst);
+                    exp_slice(&mut buf);
+                    assert_eq!(
+                        buf[len - 1].to_bits(),
+                        expected_bits,
+                        "neighbor={neighbor} altered in-place bits for x={x} len={len}"
+                    );
+                    assert_eq!(
+                        dst[len - 1].to_bits(),
+                        expected_bits,
+                        "neighbor={neighbor} altered out-of-place bits for x={x} len={len}"
+                    );
+                }
             }
         }
     }
