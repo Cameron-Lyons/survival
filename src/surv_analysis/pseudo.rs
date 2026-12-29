@@ -1,7 +1,5 @@
-use super::survfit_aj_summary::{summary_survfit_aj, time_in_state};
-use super::survfit_summary::{
-    RmeanOption, summary_survfit_times, survfit0_aj, survfit0_with, survmean,
-};
+use super::survfit_aj_summary::summary_survfit_aj;
+use super::survfit_summary::survfit0_aj;
 use super::survfitaj::{
     AJPrepared, SurvfitAJData, SurvfitAJOptions, SurvfitAJResult, aj_prepare, survfitaj,
 };
@@ -18,6 +16,7 @@ use crate::internal::step::find_interval;
 use crate::internal::validation::{validate_finite, validate_non_empty};
 use ndarray::{Array2, Array3, s};
 use pyo3::prelude::*;
+use rayon::prelude::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PseudoResidualType {
@@ -57,21 +56,29 @@ pub struct SurvfitResid {
     pub values: Vec<Vec<f64>>,
 }
 
-fn approx_linear(x: &[f64], y: &[f64], xout: f64, rule2: bool) -> f64 {
-    let n = x.len();
-    if xout < x[0] {
-        return 0.0;
+/// Linear O(m + ntime) evaluation of step intervals on sorted `times` against
+/// sorted `dtime`: identical to `times.iter().map(|&t| find_interval(&dtime, t, false))`.
+fn sorted_intervals(dtime: &[f64], times: &[f64]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(times.len());
+    let mut pos = 0usize;
+    let m = dtime.len();
+    for &t in times {
+        while pos < m && dtime[pos] <= t {
+            pos += 1;
+        }
+        out.push(pos);
     }
-    if xout >= x[n - 1] {
-        return if xout == x[n - 1] || rule2 {
-            y[n - 1]
-        } else {
-            f64::NAN
-        };
-    }
-    let k = x.partition_point(|&v| v <= xout);
-    let (x0, x1, y0, y1) = (x[k - 1], x[k], y[k - 1], y[k]);
-    y0 + (y1 - y0) * (xout - x0) / (x1 - x0)
+    out
+}
+
+/// Optional fused affine transform `out[j] = yhat[j] + scale * resid[j]`
+/// applied directly during `rsurvpart1` so `pseudo()` makes a single memory
+/// pass over the `n x ntime` output matrix.
+#[derive(Clone, Copy)]
+struct PseudoAffine<'a> {
+    yhat: &'a [f64],
+    nn: f64,
+    weights: Option<&'a [f64]>,
 }
 
 fn rsurvpart1(
@@ -84,6 +91,7 @@ fn rsurvpart1(
     stype: SurvType,
     fit: &SurvfitKMResult,
     curve: std::ops::Range<usize>,
+    affine: Option<PseudoAffine<'_>>,
 ) -> Vec<Vec<f64>> {
     let ntime = times.len();
     let events: Vec<usize> = curve.filter(|&i| fit.n_event[i] > 0.0).collect();
@@ -99,12 +107,13 @@ fn rsurvpart1(
     let nevent = events.len();
     let n = rows.len();
     if nevent == 0 {
-        return vec![vec![0.0; ntime]; n];
+        return match affine {
+            Some(aff) => vec![aff.yhat.to_vec(); n],
+            None => vec![vec![0.0; ntime]; n],
+        };
     }
-    let tindex: Vec<usize> = times
-        .iter()
-        .map(|&t| find_interval(&dtime, t, false))
-        .collect();
+    // `times` is sorted ascending, so `tindex` is non-decreasing.
+    let tindex = sorted_intervals(&dtime, times);
     let yindex: Vec<usize> = rows
         .iter()
         .map(|&r| find_interval(&dtime, stop[r], false))
@@ -114,93 +123,162 @@ fn rsurvpart1(
             .map(|&r| find_interval(&dtime, start[r], false))
             .collect()
     });
-    let dmin = |row: usize, j: usize| -> usize {
-        if status[rows[row]] == 0 {
-            0
-        } else {
-            let a = yindex[row];
-            if a == 0 || a > tindex[j] { 0 } else { a }
-        }
-    };
-    let ymin = |row: usize, j: usize| yindex[row].min(tindex[j]);
-    let smin = |row: usize, j: usize| sindex.as_ref().map(|s| s[row].min(tindex[j]));
-    let cumsum0 = |v: &[f64]| -> Vec<f64> {
-        let mut out = Vec::with_capacity(v.len() + 1);
-        out.push(0.0);
-        let mut acc = 0.0;
-        for value in v {
-            acc += value;
-            out.push(acc);
-        }
-        out
-    };
-    let with0 = |v: &[f64]| -> Vec<f64> {
-        let mut out = Vec::with_capacity(v.len() + 1);
-        out.push(0.0);
-        out.extend_from_slice(v);
-        out
-    };
-    let mut resid = vec![vec![0.0; ntime]; n];
-    match kind {
-        PseudoResidualType::Cumhaz | PseudoResidualType::Pstate
-            if kind == PseudoResidualType::Cumhaz || stype == SurvType::ExpCumhaz =>
-        {
-            let hsum = cumsum0(
-                &hazard
-                    .iter()
-                    .zip(&nrisk)
-                    .map(|(h, n)| h / n)
-                    .collect::<Vec<_>>(),
-            );
-            let term1_table = with0(&nrisk.iter().map(|n| 1.0 / n).collect::<Vec<_>>());
-            let surv_table = with0(&surv);
-            for row in 0..n {
-                for j in 0..ntime {
-                    let term1 = term1_table[dmin(row, j)];
-                    let term2 = hsum[ymin(row, j)];
-                    let mut value = match smin(row, j) {
-                        Some(s) => term1 + hsum[s] - term2,
-                        None => term1 - term2,
-                    };
-                    if kind == PseudoResidualType::Pstate {
-                        value = -value * surv_table[tindex[j]];
+
+    let use_parallel = n * ntime >= 65_536;
+    let map_rows = |build_row: &(dyn Fn(usize) -> Vec<f64> + Sync)| -> Vec<Vec<f64>> {
+        if use_parallel {
+            let chunk_size = n
+                .div_ceil(rayon::current_num_threads().clamp(2, 16))
+                .max(32);
+            let chunks: Vec<Vec<Vec<f64>>> = (0..n)
+                .into_par_iter()
+                .step_by(chunk_size)
+                .map(|start_r| {
+                    let end_r = (start_r + chunk_size).min(n);
+                    let mut local = Vec::with_capacity(end_r - start_r);
+                    for row in start_r..end_r {
+                        local.push(build_row(row));
                     }
-                    resid[row][j] = value;
-                }
-            }
-        }
-        PseudoResidualType::Pstate => {
-            let temp: Vec<f64> = hazard
-                .iter()
-                .map(|&h| if h == 1.0 { 1.0 } else { 1.0 - h })
+                    local
+                })
                 .collect();
-            let hsum = cumsum0(
-                &hazard
-                    .iter()
-                    .zip(&nrisk)
-                    .zip(&temp)
-                    .map(|((h, n), t)| h / (n * t))
-                    .collect::<Vec<_>>(),
-            );
-            let term1_table = with0(
-                &temp
-                    .iter()
-                    .zip(&nrisk)
-                    .map(|(t, n)| 1.0 / (t * n))
-                    .collect::<Vec<_>>(),
-            );
-            let surv_table = with0(&surv);
-            for row in 0..n {
-                for j in 0..ntime {
-                    let term1 = term1_table[dmin(row, j)];
-                    let term2 = hsum[ymin(row, j)];
-                    let stemp = surv_table[tindex[j]];
-                    resid[row][j] = match smin(row, j) {
-                        Some(s) => stemp * (term2 - (hsum[s] + term1)),
-                        None => stemp * (term2 - term1),
-                    };
-                }
+            let mut out = Vec::with_capacity(n);
+            for chunk in chunks {
+                out.extend(chunk);
             }
+            out
+        } else {
+            (0..n).map(build_row).collect()
+        }
+    };
+
+    let make_unweighted_pre = |pre: &[f64]| -> Vec<f64> {
+        match affine {
+            Some(aff) if aff.weights.is_none() => pre
+                .iter()
+                .zip(aff.yhat)
+                .map(|(&p, &y)| y + aff.nn * p)
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+
+    match kind {
+        PseudoResidualType::Cumhaz | PseudoResidualType::Pstate => {
+            let is_pstate = kind == PseudoResidualType::Pstate;
+            let is_km_pstate = is_pstate && stype == SurvType::KaplanMeier;
+            let mut hsum = Vec::with_capacity(nevent + 1);
+            let mut term1_table = Vec::with_capacity(nevent + 1);
+            hsum.push(0.0);
+            term1_table.push(0.0);
+            let mut acc = 0.0;
+            for (&h, &nr) in hazard.iter().zip(&nrisk) {
+                let denom = if is_km_pstate {
+                    nr * if h == 1.0 { 1.0 } else { 1.0 - h }
+                } else {
+                    nr
+                };
+                acc += h / denom;
+                hsum.push(acc);
+                term1_table.push(1.0 / denom);
+            }
+            let surv_t: Vec<f64> = if is_pstate {
+                tindex
+                    .iter()
+                    .map(|&ti| if ti == 0 { 0.0 } else { surv[ti - 1] })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let hsum_t: Vec<f64> = tindex.iter().map(|&ti| hsum[ti]).collect();
+            let pre: Vec<f64> = if is_pstate {
+                surv_t.iter().zip(&hsum_t).map(|(&s, &h)| s * h).collect()
+            } else {
+                hsum_t.iter().map(|&h| -h).collect()
+            };
+            let pre_unweighted_pseudo = make_unweighted_pre(&pre);
+
+            let build_row = |row: usize| -> Vec<f64> {
+                let mut out = vec![0.0; ntime];
+                let yi = yindex[row];
+                let r_orig = rows[row];
+                let y_split = tindex.partition_point(|&ti| ti < yi);
+                let term1 = if status[r_orig] != 0 {
+                    term1_table[yi]
+                } else {
+                    0.0
+                };
+                let (yh, mult) = match affine {
+                    Some(aff) => (
+                        Some(aff.yhat),
+                        aff.nn * aff.weights.map_or(1.0, |w| w[r_orig]),
+                    ),
+                    None => (None, 1.0),
+                };
+                let (s_split, hs) = match &sindex {
+                    Some(sidx) => {
+                        let si = sidx[row];
+                        (tindex.partition_point(|&ti| ti < si), hsum[si])
+                    }
+                    None => (0, 0.0),
+                };
+                let mid_end = y_split.max(s_split);
+                if sindex.is_none() {
+                    if let Some(yh) = yh {
+                        if !pre_unweighted_pseudo.is_empty() {
+                            out[..y_split].copy_from_slice(&pre_unweighted_pseudo[..y_split]);
+                        } else {
+                            for j in 0..y_split {
+                                out[j] = yh[j] + mult * pre[j];
+                            }
+                        }
+                    } else {
+                        out[..y_split].copy_from_slice(&pre[..y_split]);
+                    }
+                } else {
+                    if let Some(yh) = yh {
+                        out[..s_split].copy_from_slice(&yh[..s_split]);
+                    }
+                    for j in s_split..mid_end {
+                        let r = if is_pstate {
+                            surv_t[j] * (hsum_t[j] - hs)
+                        } else {
+                            hs - hsum_t[j]
+                        };
+                        out[j] = yh.map_or(r, |y| y[j] + mult * r);
+                    }
+                }
+                let val = if is_pstate {
+                    mult * (hsum[yi] - (hs + term1))
+                } else {
+                    mult * (term1 + hs - hsum[yi])
+                };
+                match (yh, is_pstate) {
+                    (Some(yh), true) => {
+                        for ((dst, &y), &s) in out[mid_end..]
+                            .iter_mut()
+                            .zip(&yh[mid_end..])
+                            .zip(&surv_t[mid_end..])
+                        {
+                            *dst = y + val * s;
+                        }
+                    }
+                    (Some(yh), false) => {
+                        for (dst, &y) in out[mid_end..].iter_mut().zip(&yh[mid_end..]) {
+                            *dst = y + val;
+                        }
+                    }
+                    (None, true) => {
+                        for (dst, &s) in out[mid_end..].iter_mut().zip(&surv_t[mid_end..]) {
+                            *dst = val * s;
+                        }
+                    }
+                    (None, false) => out[mid_end..].fill(val),
+                }
+                out
+            };
+
+            map_rows(&build_row)
         }
         PseudoResidualType::Auc => {
             let t0 = if dtime[0] > 0.0 {
@@ -229,45 +307,129 @@ fn rsurvpart1(
                 xs.push(tmax);
                 ys.push(aucd[nevent - 1] + surv[nevent - 1] * (tmax - dmax));
             }
-            let auctau: Vec<f64> = times
-                .iter()
-                .map(|&t| approx_linear(&xs, &ys, t, extend))
-                .collect();
-            let dd: Vec<f64> = nrisk
-                .iter()
-                .zip(&hazard)
-                .map(|(n, h)| {
-                    let value = match stype {
-                        SurvType::ExpCumhaz => 1.0 / n,
-                        SurvType::KaplanMeier => 1.0 / (n * (1.0 - h)),
-                    };
-                    if value.is_finite() { value } else { 0.0 }
-                })
-                .collect();
-            for j in 0..ntime {
-                let wt: Vec<f64> = aucd.iter().map(|a| auctau[j] - a).collect();
-                let hsum = cumsum0(
-                    &wt.iter()
-                        .zip(&hazard)
-                        .zip(&dd)
-                        .map(|((w, h), d)| w * h * d)
-                        .collect::<Vec<_>>(),
-                );
-                let term1_table =
-                    with0(&wt.iter().zip(&dd).map(|(w, d)| w * d).collect::<Vec<_>>());
-                for row in 0..n {
-                    let term1 = term1_table[dmin(row, j)];
-                    let term2 = hsum[ymin(row, j)];
-                    resid[row][j] = match smin(row, j) {
-                        Some(s) => term2 - (term1 + hsum[s]),
-                        None => term2 - term1,
-                    };
+            let mut auctau = Vec::with_capacity(ntime);
+            let mut seg = 1usize;
+            let xlen = xs.len();
+            for &t in times {
+                if t < xs[0] {
+                    auctau.push(0.0);
+                } else if t >= xs[xlen - 1] {
+                    auctau.push(if t == xs[xlen - 1] || extend {
+                        ys[xlen - 1]
+                    } else {
+                        f64::NAN
+                    });
+                } else {
+                    while seg < xlen && xs[seg] <= t {
+                        seg += 1;
+                    }
+                    let (x0, x1, y0, y1) = (xs[seg - 1], xs[seg], ys[seg - 1], ys[seg]);
+                    auctau.push(y0 + (y1 - y0) * (t - x0) / (x1 - x0));
                 }
             }
+            let mut h1 = Vec::with_capacity(nevent + 1);
+            let mut h2 = Vec::with_capacity(nevent + 1);
+            let mut d1 = Vec::with_capacity(nevent + 1);
+            let mut d2 = Vec::with_capacity(nevent + 1);
+            h1.push(0.0);
+            h2.push(0.0);
+            d1.push(0.0);
+            d2.push(0.0);
+            let mut acc1 = 0.0;
+            let mut acc2 = 0.0;
+            for k in 0..nevent {
+                let raw_dd = match stype {
+                    SurvType::ExpCumhaz => 1.0 / nrisk[k],
+                    SurvType::KaplanMeier => {
+                        if surv[k] == 0.0 || fit.n_event[events[k]] >= nrisk[k] {
+                            0.0
+                        } else {
+                            1.0 / (nrisk[k] * (1.0 - hazard[k]))
+                        }
+                    }
+                };
+                let dd = if raw_dd.is_finite() { raw_dd } else { 0.0 };
+                let hd = hazard[k] * dd;
+                let a = aucd[k];
+                acc1 += hd;
+                acc2 += a * hd;
+                h1.push(acc1);
+                h2.push(acc2);
+                d1.push(dd);
+                d2.push(a * dd);
+            }
+            let h1_t: Vec<f64> = tindex.iter().map(|&ti| h1[ti]).collect();
+            let h2_t: Vec<f64> = tindex.iter().map(|&ti| h2[ti]).collect();
+            let pre: Vec<f64> = (0..ntime).map(|j| auctau[j] * h1_t[j] - h2_t[j]).collect();
+            let pre_unweighted_pseudo = make_unweighted_pre(&pre);
+
+            let build_row = |row: usize| -> Vec<f64> {
+                let mut out = vec![0.0; ntime];
+                let yi = yindex[row];
+                let r_orig = rows[row];
+                let y_split = tindex.partition_point(|&ti| ti < yi);
+                let (d1y, d2y) = if status[r_orig] != 0 {
+                    (d1[yi], d2[yi])
+                } else {
+                    (0.0, 0.0)
+                };
+                let (yh, mult) = match affine {
+                    Some(aff) => (
+                        Some(aff.yhat),
+                        aff.nn * aff.weights.map_or(1.0, |w| w[r_orig]),
+                    ),
+                    None => (None, 1.0),
+                };
+                let (s_split, h1s, h2s) = match &sindex {
+                    Some(sidx) => {
+                        let si = sidx[row];
+                        (tindex.partition_point(|&ti| ti < si), h1[si], h2[si])
+                    }
+                    None => (0, 0.0, 0.0),
+                };
+                let mid_end = y_split.max(s_split);
+                if sindex.is_none() {
+                    if let Some(yh) = yh {
+                        if !pre_unweighted_pseudo.is_empty() {
+                            out[..y_split].copy_from_slice(&pre_unweighted_pseudo[..y_split]);
+                        } else {
+                            for j in 0..y_split {
+                                out[j] = yh[j] + mult * pre[j];
+                            }
+                        }
+                    } else {
+                        out[..y_split].copy_from_slice(&pre[..y_split]);
+                    }
+                } else {
+                    if let Some(yh) = yh {
+                        out[..s_split].copy_from_slice(&yh[..s_split]);
+                    }
+                    for j in s_split..mid_end {
+                        let r = auctau[j] * (h1_t[j] - h1s) - (h2_t[j] - h2s);
+                        out[j] = yh.map_or(r, |y| y[j] + mult * r);
+                    }
+                }
+                let ca = mult * (h1[yi] - (d1y + h1s));
+                let cb = mult * (h2[yi] - (d2y + h2s));
+                if let Some(yh) = yh {
+                    for ((dst, &y), &at) in out[mid_end..]
+                        .iter_mut()
+                        .zip(&yh[mid_end..])
+                        .zip(&auctau[mid_end..])
+                    {
+                        *dst = (y - cb) + at * ca;
+                    }
+                } else {
+                    for (dst, &at) in out[mid_end..].iter_mut().zip(&auctau[mid_end..]) {
+                        *dst = at * ca - cb;
+                    }
+                }
+                out
+            };
+
+            map_rows(&build_row)
         }
-        PseudoResidualType::Cumhaz => unreachable!("handled by the first arm"),
     }
-    resid
 }
 
 fn prepare_times(times: &[f64], timefix: bool) -> SurvivalResult<Vec<f64>> {
@@ -292,7 +454,9 @@ pub fn survfitresid(
     collapse: bool,
     weighted: bool,
 ) -> SurvivalResult<SurvfitResid> {
-    let fit = survfitkm(data, options)?;
+    let mut km_options = options.clone();
+    km_options.se_fit = false;
+    let fit = survfitkm(data, &km_options)?;
     residuals_from_fit(
         data, options, &fit, times, kind, call_stype, collapse, weighted,
     )
@@ -307,6 +471,81 @@ fn residuals_from_fit(
     call_stype: SurvType,
     collapse: bool,
     weighted: bool,
+) -> SurvivalResult<SurvfitResid> {
+    residuals_or_pseudo_from_fit(
+        data, options, fit, times, kind, call_stype, collapse, weighted, false,
+    )
+}
+
+fn compute_yhat_by_curve(
+    fit: &SurvfitKMResult,
+    ranges: &[std::ops::Range<usize>],
+    times: &[f64],
+    kind: PseudoResidualType,
+) -> Vec<Vec<f64>> {
+    let ntime = times.len();
+    match kind {
+        PseudoResidualType::Pstate | PseudoResidualType::Cumhaz => {
+            let is_pstate = kind == PseudoResidualType::Pstate;
+            let init_val = if is_pstate { 1.0 } else { 0.0 };
+            let src = if is_pstate { &fit.surv } else { &fit.cumhaz };
+            ranges
+                .iter()
+                .map(|range| {
+                    let ct = &fit.time[range.clone()];
+                    let cv = &src[range.clone()];
+                    let mut out = Vec::with_capacity(ntime);
+                    let mut pos = 0usize;
+                    let mut cur = init_val;
+                    for &t in times {
+                        while pos < ct.len() && ct[pos] <= t {
+                            cur = cv[pos];
+                            pos += 1;
+                        }
+                        out.push(cur);
+                    }
+                    out
+                })
+                .collect()
+        }
+        PseudoResidualType::Auc => {
+            let start_time = fit.t0;
+            ranges
+                .iter()
+                .map(|range| {
+                    let ct = &fit.time[range.clone()];
+                    let cs = &fit.surv[range.clone()];
+                    let mut out = Vec::with_capacity(ntime);
+                    let mut pos = 0usize;
+                    let mut area = 0.0;
+                    let mut prev_t = start_time;
+                    let mut prev_h = 1.0;
+                    for &t in times {
+                        while pos < ct.len() && ct[pos] <= t {
+                            area += (ct[pos] - prev_t) * prev_h;
+                            prev_t = ct[pos];
+                            prev_h = cs[pos];
+                            pos += 1;
+                        }
+                        out.push(area + (t - prev_t) * prev_h);
+                    }
+                    out
+                })
+                .collect()
+        }
+    }
+}
+
+fn residuals_or_pseudo_from_fit(
+    data: &SurvfitKMData,
+    options: &SurvfitKMOptions,
+    fit: &SurvfitKMResult,
+    times: &[f64],
+    kind: PseudoResidualType,
+    call_stype: SurvType,
+    collapse: bool,
+    weighted: bool,
+    as_pseudo: bool,
 ) -> SurvivalResult<SurvfitResid> {
     let times = prepare_times(times, options.timefix)?;
     let n = data.time.len();
@@ -329,20 +568,49 @@ fn residuals_from_fit(
             "invalid combination of options: collapse=TRUE and weighted=FALSE",
         ));
     }
+    if as_pseudo && kind == PseudoResidualType::Auc {
+        let smallest = fit.time.iter().copied().fold(f64::INFINITY, f64::min);
+        if times.iter().any(|&t| t < smallest) {
+            return Err(SurvivalError::invalid_input(
+                "Truncation point for the mean time in state is < smallest survival",
+            ));
+        }
+    }
+    let nn: Vec<f64> = if as_pseudo {
+        fit.n_id
+            .as_ref()
+            .unwrap_or(&fit.n)
+            .iter()
+            .map(|&v| v as f64)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let yhat_by_curve: Vec<Vec<f64>> = if as_pseudo {
+        compute_yhat_by_curve(fit, &ranges, &times, kind)
+    } else {
+        Vec::new()
+    };
+    let fuse_pseudo = as_pseudo && !collapse;
+    let weights_for_fuse = if weighted {
+        data.weights.as_deref()
+    } else {
+        None
+    };
+
     let (start, stop) = if options.timefix {
         aeq_counting(data.start.as_deref(), &data.time)?
     } else {
         (data.start.clone(), data.time.clone())
     };
-    let mut resid = vec![vec![0.0; times.len()]; n];
-    for (range, rows) in ranges
-        .iter()
-        .zip(rows_by_curve(&curve_of, strata_levels.len()))
-    {
-        if rows.is_empty() {
-            continue;
-        }
-        let values = rsurvpart1(
+    let mut resid: Vec<Vec<f64>> = if strata_levels.len() == 1 {
+        let rows: Vec<usize> = (0..n).collect();
+        let affine = fuse_pseudo.then(|| PseudoAffine {
+            yhat: &yhat_by_curve[0],
+            nn: nn[0],
+            weights: weights_for_fuse,
+        });
+        rsurvpart1(
             &rows,
             start.as_deref(),
             &stop,
@@ -351,12 +619,42 @@ fn residuals_from_fit(
             kind,
             call_stype,
             fit,
-            range.clone(),
-        );
-        for (row, value) in rows.into_iter().zip(values) {
-            resid[row] = value;
+            ranges[0].clone(),
+            affine,
+        )
+    } else {
+        let mut out = vec![Vec::new(); n];
+        for (curve_idx, (range, rows)) in ranges
+            .iter()
+            .zip(rows_by_curve(&curve_of, strata_levels.len()))
+            .enumerate()
+        {
+            if rows.is_empty() {
+                continue;
+            }
+            let affine = fuse_pseudo.then(|| PseudoAffine {
+                yhat: &yhat_by_curve[curve_idx],
+                nn: nn[curve_idx],
+                weights: weights_for_fuse,
+            });
+            let values = rsurvpart1(
+                &rows,
+                start.as_deref(),
+                &stop,
+                &data.status,
+                &times,
+                kind,
+                call_stype,
+                fit,
+                range.clone(),
+                affine,
+            );
+            for (row, value) in rows.into_iter().zip(values) {
+                out[row] = value;
+            }
         }
-    }
+        out
+    };
     let casewt = |i: usize| data.weights.as_ref().map_or(1.0, |w| w[i]);
     if collapse {
         let id = data.id.as_ref().expect("collapse requires an id");
@@ -386,6 +684,15 @@ fn residuals_from_fit(
                 *target += weight * value;
             }
         }
+        if as_pseudo {
+            for (row, &c) in values.iter_mut().zip(&curve) {
+                let n_c = nn[c];
+                let yh = &yhat_by_curve[c];
+                for (value, &y) in row.iter_mut().zip(yh) {
+                    *value = y + n_c * *value;
+                }
+            }
+        }
         return Ok(SurvfitResid {
             id: order,
             curve,
@@ -393,9 +700,12 @@ fn residuals_from_fit(
             values,
         });
     }
-    if weighted {
+    if !fuse_pseudo
+        && weighted
+        && let Some(weights) = data.weights.as_deref()
+    {
         for (i, row) in resid.iter_mut().enumerate() {
-            let weight = casewt(i);
+            let weight = weights[i];
             for value in row {
                 *value *= weight;
             }
@@ -417,58 +727,12 @@ pub fn pseudo(
     call_stype: SurvType,
     collapse: bool,
 ) -> SurvivalResult<SurvfitResid> {
-    let fit = survfitkm(data, options)?;
-    let mut residuals = residuals_from_fit(
-        data, options, &fit, times, kind, call_stype, collapse, collapse,
-    )?;
-    let smallest = fit.time.iter().copied().fold(f64::INFINITY, f64::min);
-    if kind == PseudoResidualType::Auc && residuals.times.iter().any(|&t| t < smallest) {
-        return Err(SurvivalError::invalid_input(
-            "Truncation point for the mean time in state is < smallest survival",
-        ));
-    }
-    let nn: Vec<f64> = fit
-        .n_id
-        .as_ref()
-        .unwrap_or(&fit.n)
-        .iter()
-        .map(|&v| v as f64)
-        .collect();
-    let times = &residuals.times;
-    let n_curves = fit.n_curves();
-    let yhat: Vec<Vec<f64>> = match kind {
-        PseudoResidualType::Pstate | PseudoResidualType::Cumhaz => {
-            let summary = summary_survfit_times(&fit, times, true)?;
-            let ranges = summary.curve_ranges();
-            (0..times.len())
-                .map(|j| {
-                    ranges
-                        .iter()
-                        .map(|range| match kind {
-                            PseudoResidualType::Pstate => summary.surv[range.start + j],
-                            _ => summary.cumhaz[range.start + j],
-                        })
-                        .collect()
-                })
-                .collect()
-        }
-        PseudoResidualType::Auc => {
-            let fit0 = survfit0_with(&fit, false);
-            let mut yhat = Vec::with_capacity(times.len());
-            for &t in times {
-                let table = survmean(&fit0, 1.0, RmeanOption::At(t))?;
-                yhat.push(table.rmean.expect("rmean requested"));
-            }
-            yhat
-        }
-    };
-    debug_assert!(yhat.iter().all(|row| row.len() == n_curves));
-    for (row, &curve) in residuals.values.iter_mut().zip(&residuals.curve) {
-        for (j, value) in row.iter_mut().enumerate() {
-            *value = yhat[j][curve] + nn[curve] * *value;
-        }
-    }
-    Ok(residuals)
+    let mut km_options = options.clone();
+    km_options.se_fit = false;
+    let fit = survfitkm(data, &km_options)?;
+    residuals_or_pseudo_from_fit(
+        data, options, &fit, times, kind, call_stype, collapse, collapse, true,
+    )
 }
 
 #[doc = " Residuals (or pseudo values) of a multi-state curve:"]
@@ -515,7 +779,6 @@ fn survfitresid_kernel(d: &AJResidData<'_>) -> (Array3<f64>, Option<Array3<f64>>
     let mut cur_auc = d.doauc.then(|| vec![0.0; nstate * nobs]);
     let mut update = vec![0.0; nstate * nobs];
     let mut ws = vec![0.0; nstate];
-    let mut atrisk = vec![false; nobs];
     let mut pstate: Vec<f64> = d.p0.to_vec();
     let mut cmat = Array2::<f64>::zeros((nstate, nstate));
     let mut tempvec = vec![0.0; nstate];
@@ -557,10 +820,14 @@ fn survfitresid_kernel(d: &AJResidData<'_>) -> (Array3<f64>, Option<Array3<f64>>
             }
         }
     };
+    let mut active_by_state: Vec<Vec<usize>> = (0..nstate).map(|_| Vec::new()).collect();
+    let mut active_pos = vec![usize::MAX; nobs];
     if d.entry.is_none() {
-        for i in 0..nobs {
-            atrisk[i] = true;
-            ws[d.cstate[i]] += d.wt[i];
+        for (i, slot) in active_pos.iter_mut().enumerate().take(nobs) {
+            let s = d.cstate[i];
+            *slot = active_by_state[s].len();
+            active_by_state[s].push(i);
+            ws[s] += d.wt[i];
         }
     }
     let mut eptr = 0;
@@ -583,8 +850,10 @@ fn survfitresid_kernel(d: &AJResidData<'_>) -> (Array3<f64>, Option<Array3<f64>>
             while eptr < nobs {
                 let p1 = d.sort1[eptr];
                 if entry[p1] < ctime {
-                    atrisk[p1] = true;
-                    ws[d.cstate[p1]] += d.wt[p1];
+                    let s = d.cstate[p1];
+                    active_pos[p1] = active_by_state[s].len();
+                    active_by_state[s].push(p1);
+                    ws[s] += d.wt[p1];
                     eptr += 1;
                 } else {
                     break;
@@ -637,11 +906,12 @@ fn survfitresid_kernel(d: &AJResidData<'_>) -> (Array3<f64>, Option<Array3<f64>>
             let temp2 = pstate[oldstate] / ws[oldstate];
             cur[newstate * nobs + psave] += temp2;
             cur[oldstate * nobs + psave] -= temp2;
-            for &q in &d.sort2[i..] {
-                if atrisk[q] && d.cstate[q] == oldstate {
-                    cur[oldstate * nobs + q] += temp * temp2;
-                    cur[newstate * nobs + q] -= temp * temp2;
-                }
+            let delta = temp * temp2;
+            let old_base = oldstate * nobs;
+            let new_base = newstate * nobs;
+            for &q in &active_by_state[oldstate] {
+                cur[old_base + q] += delta;
+                cur[new_base + q] -= delta;
             }
         } else if nevent > 1 {
             update.fill(0.0);
@@ -649,20 +919,29 @@ fn survfitresid_kernel(d: &AJResidData<'_>) -> (Array3<f64>, Option<Array3<f64>>
                 let target = &mut update[k * nobs..(k + 1) * nobs];
                 for kk in 0..nstate {
                     let weight = cmat[[kk, k]];
-                    for (sum, &value) in target.iter_mut().zip(&cur[kk * nobs..(kk + 1) * nobs]) {
-                        *sum += value * weight;
+                    if weight != 0.0 {
+                        for (sum, &value) in target.iter_mut().zip(&cur[kk * nobs..(kk + 1) * nobs])
+                        {
+                            *sum += value * weight;
+                        }
                     }
                 }
             }
             for (value, delta) in cur.iter_mut().zip(&update) {
                 *value += delta;
             }
-            for &q in &d.sort2[i..] {
-                if atrisk[q] {
-                    let old = d.cstate[q];
-                    let temp2 = pstate[old] / ws[old];
-                    for k in 0..nstate {
-                        cur[k * nobs + q] -= cmat[[old, k]] * temp2;
+            for old in 0..nstate {
+                if active_by_state[old].is_empty() {
+                    continue;
+                }
+                let temp2 = pstate[old] / ws[old];
+                for k in 0..nstate {
+                    let delta = cmat[[old, k]] * temp2;
+                    if delta != 0.0 {
+                        let base = k * nobs;
+                        for &q in &active_by_state[old] {
+                            cur[base + q] -= delta;
+                        }
                     }
                 }
             }
@@ -690,8 +969,18 @@ fn survfitresid_kernel(d: &AJResidData<'_>) -> (Array3<f64>, Option<Array3<f64>>
             if d.etime[q] > ctime {
                 break;
             }
-            ws[d.cstate[q]] -= d.wt[q];
-            atrisk[q] = false;
+            let s = d.cstate[q];
+            ws[s] -= d.wt[q];
+            let pos = active_pos[q];
+            if pos != usize::MAX {
+                let list = &mut active_by_state[s];
+                let last = list.pop().expect("active element present");
+                if pos < list.len() {
+                    list[pos] = last;
+                    active_pos[last] = pos;
+                }
+                active_pos[q] = usize::MAX;
+            }
             i += 1;
         }
     }
@@ -795,7 +1084,10 @@ pub fn survfitresid_aj(
     collapse: bool,
     weighted: bool,
 ) -> SurvivalResult<SurvfitAJResid> {
-    let fit = survfitaj(data, options)?;
+    let mut aj_options = options.clone();
+    aj_options.se_fit = false;
+    aj_options.influence = false;
+    let fit = survfitaj(data, &aj_options)?;
     residuals_aj_from_fit(data, options, &fit, times, kind, collapse, weighted)
 }
 
@@ -991,7 +1283,10 @@ pub fn pseudo_aj(
     kind: PseudoResidualType,
     collapse: bool,
 ) -> SurvivalResult<SurvfitAJResid> {
-    let fit = survfitaj(data, options)?;
+    let mut aj_options = options.clone();
+    aj_options.se_fit = false;
+    aj_options.influence = false;
+    let fit = survfitaj(data, &aj_options)?;
     let mut residuals =
         residuals_aj_from_fit(data, options, &fit, times, kind, collapse, collapse)?;
     let smallest = options
@@ -1018,18 +1313,41 @@ pub fn pseudo_aj(
         PseudoResidualType::Auc => {
             let fit0 = survfit0_aj(&fit);
             let nstate = fit0.states.len();
+            let qtimes = &residuals.times;
+            // O((n + ntime) * nstate) prefix integral per curve instead of O(n * ntime * nstate).
             fit0.curve_ranges()
                 .into_iter()
                 .map(|range| {
-                    residuals
-                        .times
-                        .iter()
-                        .map(|&t| {
-                            (0..nstate)
-                                .map(|state| time_in_state(&fit0, range.clone(), t, state))
-                                .collect()
-                        })
-                        .collect()
+                    let ct = &fit0.time[range.clone()];
+                    let cp = &fit0.pstate[range];
+                    let m = ct.len();
+                    let mut out = Vec::with_capacity(qtimes.len());
+                    let mut area = vec![0.0; nstate];
+                    let mut k = 0usize;
+                    for &end in qtimes {
+                        if m == 0 {
+                            out.push(vec![0.0; nstate]);
+                            continue;
+                        }
+                        while k + 1 < m && ct[k + 1] <= end {
+                            let dt = ct[k + 1] - ct[k];
+                            for s_idx in 0..nstate {
+                                area[s_idx] += dt * cp[k][s_idx];
+                            }
+                            k += 1;
+                        }
+                        if ct[k] < end {
+                            let dt = end - ct[k];
+                            let mut row = Vec::with_capacity(nstate);
+                            for s_idx in 0..nstate {
+                                row.push(area[s_idx] + dt * cp[k][s_idx]);
+                            }
+                            out.push(row);
+                        } else {
+                            out.push(area.clone());
+                        }
+                    }
+                    out
                 })
                 .collect()
         }

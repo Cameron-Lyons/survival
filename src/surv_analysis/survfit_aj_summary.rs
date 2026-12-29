@@ -4,6 +4,7 @@ use super::survfit_summary::{RmeanOption, survfit0_aj};
 use super::survfitaj::{SurvfitAJInfluence, SurvfitAJResult};
 use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::validation::{validate_finite, validate_no_nan};
+use rayon::prelude::*;
 
 pub type AJMeanTable = (Vec<Vec<f64>>, Vec<f64>, Vec<String>);
 
@@ -254,15 +255,6 @@ fn integration_widths(times: &[f64], end: f64) -> impl Iterator<Item = f64> + '_
     })
 }
 
-pub(crate) fn time_in_state(
-    fit0: &SurvfitAJResult,
-    range: std::ops::Range<usize>,
-    end: f64,
-    state: usize,
-) -> f64 {
-    area_to(&fit0.time, range, end, |i| fit0.pstate[i][state])
-}
-
 fn area_to(
     time: &[f64],
     range: std::ops::Range<usize>,
@@ -310,14 +302,20 @@ fn summary_index(
     censored: bool,
     extend: bool,
 ) -> SummaryIndex {
-    let mut index = SummaryIndex {
-        selection: Vec::new(),
-        risk_selection: Vec::new(),
-        intervals: Vec::new(),
-        output_times: Vec::new(),
-        sizes: Vec::new(),
+    let ranges = source.curve_ranges();
+    let est_cap = match requested {
+        Some(times) => ranges.len().saturating_mul(times.len()),
+        None if censored => source.time.len(),
+        None => source.time.len() / 2,
     };
-    for (curve, range) in source.curve_ranges().into_iter().enumerate() {
+    let mut index = SummaryIndex {
+        selection: Vec::with_capacity(est_cap),
+        risk_selection: Vec::with_capacity(est_cap),
+        intervals: Vec::with_capacity(est_cap),
+        output_times: Vec::with_capacity(est_cap),
+        sizes: Vec::with_capacity(ranges.len()),
+    };
+    for (curve, range) in ranges.into_iter().enumerate() {
         let before = index.selection.len();
         let mut previous = range.start;
         if let Some(times) = requested {
@@ -344,9 +342,23 @@ fn summary_index(
                 previous = right;
                 index.output_times.push(time);
             }
+        } else if censored {
+            for i in range {
+                index.selection.push(SummaryRow::Observed(i));
+                index.risk_selection.push(Some(i));
+                index.intervals.push(previous..i + 1);
+                previous = i + 1;
+                index.output_times.push(source.time[i]);
+            }
         } else {
-            for i in range.clone() {
-                if censored || source.n_event[i].iter().any(|&value| value > 0.0) {
+            for i in range {
+                let ev = &source.n_event[i];
+                let has_event = match ev.as_slice() {
+                    [a, b] => *a > 0.0 || *b > 0.0,
+                    [a, b, c] => *a > 0.0 || *b > 0.0 || *c > 0.0,
+                    _ => ev.iter().any(|&value| value > 0.0),
+                };
+                if has_event {
                     index.selection.push(SummaryRow::Observed(i));
                     index.risk_selection.push(Some(i));
                     index.intervals.push(previous..i + 1);
@@ -358,6 +370,195 @@ fn summary_index(
         index.sizes.push(index.selection.len() - before);
     }
     index
+}
+
+fn gather_pick(selection: &[SummaryRow], values: &[Vec<f64>], width: usize) -> Vec<Vec<f64>> {
+    selection
+        .iter()
+        .map(|&row| match row {
+            SummaryRow::Observed(i) => values[i].clone(),
+            SummaryRow::Initial(_) => vec![0.0; width],
+        })
+        .collect()
+}
+
+fn gather_pick_obs_const<const W: usize>(indices: &[usize], values: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    indices
+        .iter()
+        .map(|&i| {
+            let r = &values[i];
+            let mut arr = [0.0; W];
+            arr.copy_from_slice(&r[..W]);
+            arr.to_vec()
+        })
+        .collect()
+}
+
+fn gather_pick_obs(indices: &[usize], values: &[Vec<f64>], width: usize) -> Vec<Vec<f64>> {
+    match width {
+        0 => vec![Vec::new(); indices.len()],
+        1 => gather_pick_obs_const::<1>(indices, values),
+        2 => gather_pick_obs_const::<2>(indices, values),
+        3 => gather_pick_obs_const::<3>(indices, values),
+        _ => indices.iter().map(|&i| values[i].clone()).collect(),
+    }
+}
+
+#[inline]
+fn sum_rows_const<const W: usize>(rows: &[Vec<f64>]) -> [f64; W] {
+    let mut s = [0.0; W];
+    for r in rows {
+        for (acc, &v) in s.iter_mut().zip(&r[..W]) {
+            *acc += v;
+        }
+    }
+    s
+}
+
+fn sum_rows_serial(rows: &[Vec<f64>], width: usize) -> Vec<f64> {
+    if rows.is_empty() {
+        return vec![0.0; width];
+    }
+    if rows.len() == 1 {
+        return rows[0].clone();
+    }
+    match width {
+        1 => sum_rows_const::<1>(rows).to_vec(),
+        2 => sum_rows_const::<2>(rows).to_vec(),
+        3 => sum_rows_const::<3>(rows).to_vec(),
+        _ => {
+            let mut totals = rows[0].clone();
+            for row in &rows[1..] {
+                for (total, &value) in totals.iter_mut().zip(row) {
+                    *total += value;
+                }
+            }
+            totals
+        }
+    }
+}
+
+fn sum_rows_par_const<const W: usize>(rows: &[Vec<f64>], chunk: usize) -> Vec<f64> {
+    rows.par_chunks(chunk)
+        .map(sum_rows_const::<W>)
+        .reduce(
+            || [0.0; W],
+            |mut a, b| {
+                for k in 0..W {
+                    a[k] += b[k];
+                }
+                a
+            },
+        )
+        .to_vec()
+}
+
+fn sum_rows_slice(rows: &[Vec<f64>], width: usize, allow_parallel: bool) -> Vec<f64> {
+    if allow_parallel && rows.len() >= 16_384 && width > 0 && rayon::current_num_threads() > 1 {
+        let chunk = (rows.len() / (rayon::current_num_threads() * 2)).max(4096);
+        return match width {
+            1 => sum_rows_par_const::<1>(rows, chunk),
+            2 => sum_rows_par_const::<2>(rows, chunk),
+            3 => sum_rows_par_const::<3>(rows, chunk),
+            _ => rows
+                .par_chunks(chunk)
+                .map(|ch| sum_rows_serial(ch, width))
+                .reduce(
+                    || vec![0.0; width],
+                    |mut a, b| {
+                        for (x, y) in a.iter_mut().zip(b) {
+                            *x += y;
+                        }
+                        a
+                    },
+                ),
+        };
+    }
+    sum_rows_serial(rows, width)
+}
+
+fn gather_sum(
+    intervals: &[std::ops::Range<usize>],
+    values: &[Vec<f64>],
+    width: usize,
+    allow_parallel: bool,
+) -> Vec<Vec<f64>> {
+    intervals
+        .iter()
+        .map(|range| sum_rows_slice(&values[range.clone()], width, allow_parallel))
+        .collect()
+}
+
+fn gather_sum_obs_by_curve(
+    indices: &[usize],
+    curve_ranges: &[std::ops::Range<usize>],
+    sizes: &[usize],
+    values: &[Vec<f64>],
+    width: usize,
+) -> Vec<Vec<f64>> {
+    let mut out = Vec::with_capacity(indices.len());
+    let mut pos = 0usize;
+    for (range, &count) in curve_ranges.iter().zip(sizes) {
+        let mut prev = range.start;
+        for &idx in &indices[pos..pos + count] {
+            out.push(sum_rows_serial(&values[prev..=idx], width));
+            prev = idx + 1;
+        }
+        pos += count;
+    }
+    out
+}
+
+fn build_summary_result(
+    fit: &SurvfitAJResult,
+    time: Vec<f64>,
+    n_risk: Vec<Vec<f64>>,
+    n_event: Vec<Vec<f64>>,
+    n_censor: Vec<Vec<f64>>,
+    n_enter: Option<Vec<Vec<f64>>>,
+    n_transition: Vec<Vec<f64>>,
+    pstate: Vec<Vec<f64>>,
+    cumhaz: Vec<Vec<f64>>,
+    std_err: Option<Vec<Vec<f64>>>,
+    std_chaz: Option<Vec<Vec<f64>>>,
+    std_auc: Option<Vec<Vec<f64>>>,
+    lower: Option<Vec<Vec<f64>>>,
+    upper: Option<Vec<Vec<f64>>>,
+    sizes: Vec<usize>,
+) -> SurvfitAJResult {
+    SurvfitAJResult {
+        n: fit.n.clone(),
+        time,
+        n_risk,
+        n_event,
+        n_censor,
+        n_enter,
+        n_transition,
+        counts: None,
+        pstate,
+        cumhaz,
+        std_err,
+        std_chaz,
+        std_auc,
+        se0: fit.se0.clone(),
+        lower,
+        upper,
+        p0: fit.p0.clone(),
+        strata: fit.strata.as_ref().map(|_| sizes),
+        strata_codes: fit.strata_codes.clone(),
+        n_id: fit.n_id.clone(),
+        states: fit.states.clone(),
+        transitions: fit.transitions.clone(),
+        hazard_from: fit.hazard_from.clone(),
+        hazard_to: fit.hazard_to.clone(),
+        logse: fit.logse,
+        conf_int: fit.conf_int,
+        conf_type: fit.conf_type.clone(),
+        type_: fit.type_.clone(),
+        t0: fit.t0,
+        start_time: fit.start_time,
+        influence_pstate: None,
+    }
 }
 
 #[cfg(feature = "python")]
@@ -395,6 +596,161 @@ pub fn summary_survfit_aj_with_counts(
     dosum: bool,
 ) -> SurvivalResult<SurvfitAJResult> {
     let requested = summary_times(times)?;
+    let ns = fit.states.len();
+    let nh = fit.hazard_from.len();
+
+    if requested.is_none() {
+        if censored {
+            let sizes: Vec<usize> = fit.curve_ranges().into_iter().map(|r| r.len()).collect();
+            return Ok(build_summary_result(
+                fit,
+                fit.time.clone(),
+                fit.n_risk.clone(),
+                fit.n_event.clone(),
+                fit.n_censor.clone(),
+                fit.n_enter.clone(),
+                fit.n_transition.clone(),
+                fit.pstate.clone(),
+                fit.cumhaz.clone(),
+                fit.std_err.clone(),
+                fit.std_chaz.clone(),
+                fit.std_auc.clone(),
+                fit.lower.clone(),
+                fit.upper.clone(),
+                sizes,
+            ));
+        }
+        let ranges = fit.curve_ranges();
+        let n_total = fit.time.len();
+        let has_ev = |ev: &[f64]| match ns {
+            2 => ev[0] > 0.0 || ev[1] > 0.0,
+            3 => ev[0] > 0.0 || ev[1] > 0.0 || ev[2] > 0.0,
+            _ => ev.iter().any(|&v| v > 0.0),
+        };
+        let (obs_indices, output_times, sizes) =
+            if n_total >= 32_768 && ranges.len() == 1 && rayon::current_num_threads() > 1 {
+                let range = &ranges[0];
+                let chunk = (range.len() / (rayon::current_num_threads() * 2)).max(4096);
+                let parts: Vec<(Vec<usize>, Vec<f64>)> = fit.n_event[range.clone()]
+                    .par_chunks(chunk)
+                    .enumerate()
+                    .map(|(c, ev_chunk)| {
+                        let base = range.start + c * chunk;
+                        let mut idxs = Vec::with_capacity(ev_chunk.len() / 2);
+                        let mut ts = Vec::with_capacity(ev_chunk.len() / 2);
+                        for (k, ev) in ev_chunk.iter().enumerate() {
+                            if has_ev(ev) {
+                                let i = base + k;
+                                idxs.push(i);
+                                ts.push(fit.time[i]);
+                            }
+                        }
+                        (idxs, ts)
+                    })
+                    .collect();
+                let count: usize = parts.iter().map(|(i, _)| i.len()).sum();
+                let mut obs_indices = Vec::with_capacity(count);
+                let mut output_times = Vec::with_capacity(count);
+                for (idxs, ts) in parts {
+                    obs_indices.extend_from_slice(&idxs);
+                    output_times.extend_from_slice(&ts);
+                }
+                (obs_indices, output_times, vec![count])
+            } else {
+                let mut obs_indices = Vec::with_capacity((n_total / 2).max(16));
+                let mut output_times = Vec::with_capacity((n_total / 2).max(16));
+                let mut sizes = Vec::with_capacity(ranges.len());
+                for range in &ranges {
+                    let before = obs_indices.len();
+                    for i in range.clone() {
+                        if has_ev(&fit.n_event[i]) {
+                            obs_indices.push(i);
+                            output_times.push(fit.time[i]);
+                        }
+                    }
+                    sizes.push(obs_indices.len() - before);
+                }
+                (obs_indices, output_times, sizes)
+            };
+
+        let pick = |v: &[Vec<f64>], w: usize| gather_pick_obs(&obs_indices, v, w);
+        let sum_c =
+            |v: &[Vec<f64>], w: usize| gather_sum_obs_by_curve(&obs_indices, &ranges, &sizes, v, w);
+
+        let mut n_risk = Vec::new();
+        let mut n_event = Vec::new();
+        let mut n_censor = Vec::new();
+        let mut n_enter = None;
+        let mut n_transition = Vec::new();
+        let mut pstate = Vec::new();
+        let mut cumhaz = Vec::new();
+        let mut std_err = None;
+        let mut std_chaz = None;
+        let mut std_auc = None;
+        let mut lower = None;
+        let mut upper = None;
+
+        if obs_indices.len() >= 4096 && rayon::current_num_threads() > 1 {
+            rayon::scope(|s| {
+                s.spawn(|_| n_risk = pick(&fit.n_risk, ns));
+                s.spawn(|_| n_event = pick(&fit.n_event, ns));
+                s.spawn(|_| n_censor = sum_c(&fit.n_censor, ns));
+                if let Some(v) = fit.n_enter.as_deref() {
+                    s.spawn(|_| n_enter = Some(sum_c(v, ns)));
+                }
+                s.spawn(|_| n_transition = sum_c(&fit.n_transition, nh));
+                s.spawn(|_| pstate = pick(&fit.pstate, ns));
+                s.spawn(|_| cumhaz = pick(&fit.cumhaz, nh));
+                if let Some(v) = fit.std_err.as_deref() {
+                    s.spawn(|_| std_err = Some(pick(v, ns)));
+                }
+                if let Some(v) = fit.std_chaz.as_deref() {
+                    s.spawn(|_| std_chaz = Some(pick(v, nh)));
+                }
+                if let Some(v) = fit.std_auc.as_deref() {
+                    s.spawn(|_| std_auc = Some(pick(v, ns)));
+                }
+                if let Some(v) = fit.lower.as_deref() {
+                    s.spawn(|_| lower = Some(pick(v, ns)));
+                }
+                if let Some(v) = fit.upper.as_deref() {
+                    s.spawn(|_| upper = Some(pick(v, ns)));
+                }
+            });
+        } else {
+            n_risk = pick(&fit.n_risk, ns);
+            n_event = pick(&fit.n_event, ns);
+            n_censor = sum_c(&fit.n_censor, ns);
+            n_enter = fit.n_enter.as_deref().map(|v| sum_c(v, ns));
+            n_transition = sum_c(&fit.n_transition, nh);
+            pstate = pick(&fit.pstate, ns);
+            cumhaz = pick(&fit.cumhaz, nh);
+            std_err = fit.std_err.as_deref().map(|v| pick(v, ns));
+            std_chaz = fit.std_chaz.as_deref().map(|v| pick(v, nh));
+            std_auc = fit.std_auc.as_deref().map(|v| pick(v, ns));
+            lower = fit.lower.as_deref().map(|v| pick(v, ns));
+            upper = fit.upper.as_deref().map(|v| pick(v, ns));
+        }
+
+        return Ok(build_summary_result(
+            fit,
+            output_times,
+            n_risk,
+            n_event,
+            n_censor,
+            n_enter,
+            n_transition,
+            pstate,
+            cumhaz,
+            std_err,
+            std_chaz,
+            std_auc,
+            lower,
+            upper,
+            sizes,
+        ));
+    }
+
     let SummaryIndex {
         selection,
         risk_selection,
@@ -402,87 +758,69 @@ pub fn summary_survfit_aj_with_counts(
         output_times,
         sizes,
     } = summary_index(fit, requested.as_deref(), censored, extend);
-    // The initial row has zero counts, hazards and standard errors. Select it
-    // virtually so a sparse summary never copies the full fitted time grid.
-    let pick = |values: &[Vec<f64>], width: usize| -> Vec<Vec<f64>> {
-        selection
-            .iter()
-            .map(|&row| match row {
-                SummaryRow::Observed(i) => values[i].clone(),
-                SummaryRow::Initial(_) => vec![0.0; width],
-            })
-            .collect()
-    };
-    let sum = |values: &[Vec<f64>], width: usize| -> Vec<Vec<f64>> {
-        intervals
-            .iter()
-            .map(|range| {
-                let mut totals = vec![0.0; width];
-                for i in range.clone() {
-                    for (total, value) in totals.iter_mut().zip(&values[i]) {
-                        *total += value;
-                    }
-                }
-                totals
-            })
-            .collect()
-    };
-    let counts = |values: &[Vec<f64>], width: usize| {
-        if requested.is_some() && !dosum {
-            pick(values, width)
+    let par_sum = dosum
+        && fit.time.len() >= 16_384
+        && selection.len() <= 256
+        && rayon::current_num_threads() > 1;
+    let do_counts = |values: &[Vec<f64>], width: usize, inner_par: bool| {
+        if dosum {
+            gather_sum(&intervals, values, width, inner_par)
         } else {
-            sum(values, width)
+            gather_pick(&selection, values, width)
         }
     };
-    let ns = fit.states.len();
-    let nh = fit.hazard_from.len();
-    let pick_states = |values: &[Vec<f64>]| pick(values, ns);
-    Ok(SurvfitAJResult {
-        n: fit.n.clone(),
-        time: output_times,
-        n_risk: risk_selection
-            .iter()
-            .map(|index| index.map_or_else(|| vec![0.0; ns], |i| fit.n_risk[i].clone()))
-            .collect(),
-        n_event: if requested.is_some() {
-            counts(&fit.n_event, ns)
-        } else {
-            pick(&fit.n_event, ns)
-        },
-        n_censor: counts(&fit.n_censor, ns),
-        n_enter: fit.n_enter.as_ref().map(|values| counts(values, ns)),
-        n_transition: counts(&fit.n_transition, nh),
-        counts: None,
-        pstate: selection
-            .iter()
-            .map(|&row| match row {
-                SummaryRow::Observed(i) => fit.pstate[i].clone(),
-                SummaryRow::Initial(curve) => fit.p0[curve].clone(),
-            })
-            .collect(),
-        cumhaz: pick(&fit.cumhaz, nh),
-        std_err: fit.std_err.as_deref().map(pick_states),
-        std_chaz: fit.std_chaz.as_deref().map(|values| pick(values, nh)),
-        std_auc: fit.std_auc.as_deref().map(pick_states),
-        se0: fit.se0.clone(),
-        lower: fit.lower.as_deref().map(pick_states),
-        upper: fit.upper.as_deref().map(pick_states),
-        p0: fit.p0.clone(),
-        strata: fit.strata.as_ref().map(|_| sizes),
-        strata_codes: fit.strata_codes.clone(),
-        n_id: fit.n_id.clone(),
-        states: fit.states.clone(),
-        transitions: fit.transitions.clone(),
-        hazard_from: fit.hazard_from.clone(),
-        hazard_to: fit.hazard_to.clone(),
-        logse: fit.logse,
-        conf_int: fit.conf_int,
-        conf_type: fit.conf_type.clone(),
-        type_: fit.type_.clone(),
-        t0: fit.t0,
-        start_time: fit.start_time,
-        influence_pstate: None,
-    })
+
+    let n_risk: Vec<Vec<f64>> = risk_selection
+        .iter()
+        .map(|&idx| idx.map_or_else(|| vec![0.0; ns], |i| fit.n_risk[i].clone()))
+        .collect();
+    let pstate: Vec<Vec<f64>> = selection
+        .iter()
+        .map(|&row| match row {
+            SummaryRow::Observed(i) => fit.pstate[i].clone(),
+            SummaryRow::Initial(curve) => fit.p0[curve].clone(),
+        })
+        .collect();
+    let (n_event, n_censor, n_enter, n_transition) = if par_sum {
+        let (mut ev, mut ce, mut en, mut tr) = (Vec::new(), Vec::new(), None, Vec::new());
+        rayon::scope(|s| {
+            s.spawn(|_| ev = do_counts(&fit.n_event, ns, true));
+            s.spawn(|_| ce = do_counts(&fit.n_censor, ns, true));
+            if let Some(values) = fit.n_enter.as_deref() {
+                s.spawn(|_| en = Some(do_counts(values, ns, true)));
+            }
+            s.spawn(|_| tr = do_counts(&fit.n_transition, nh, true));
+        });
+        (ev, ce, en, tr)
+    } else {
+        (
+            do_counts(&fit.n_event, ns, false),
+            do_counts(&fit.n_censor, ns, false),
+            fit.n_enter
+                .as_deref()
+                .map(|values| do_counts(values, ns, false)),
+            do_counts(&fit.n_transition, nh, false),
+        )
+    };
+    let pick_opt = |opt: Option<&[Vec<f64>]>, w: usize| opt.map(|v| gather_pick(&selection, v, w));
+
+    Ok(build_summary_result(
+        fit,
+        output_times,
+        n_risk,
+        n_event,
+        n_censor,
+        n_enter,
+        n_transition,
+        pstate,
+        gather_pick(&selection, &fit.cumhaz, nh),
+        pick_opt(fit.std_err.as_deref(), ns),
+        pick_opt(fit.std_chaz.as_deref(), nh),
+        pick_opt(fit.std_auc.as_deref(), ns),
+        pick_opt(fit.lower.as_deref(), ns),
+        pick_opt(fit.upper.as_deref(), ns),
+        sizes,
+    ))
 }
 
 #[cfg(test)]

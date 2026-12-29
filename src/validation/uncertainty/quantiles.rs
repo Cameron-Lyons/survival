@@ -16,7 +16,9 @@ fn validate_prediction_cube(
     field: &str,
 ) -> PyResult<(usize, usize, usize)> {
     if predictions.is_empty() {
-        return Err(uncertainty_value_error(format!("{field} must not be empty")));
+        return Err(uncertainty_value_error(format!(
+            "{field} must not be empty"
+        )));
     }
 
     let n_models = predictions.len();
@@ -123,63 +125,73 @@ pub fn ensemble_uncertainty(
     let (n_models, n_obs, n_times) =
         validate_prediction_cube(&model_predictions, "model_predictions")?;
 
-    let mean_prediction: Vec<Vec<f64>> = (0..n_obs)
-        .into_par_iter()
-        .map(|i| {
-            (0..n_times)
-                .map(|t| model_predictions.iter().map(|p| p[i][t]).sum::<f64>() / n_models as f64)
-                .collect()
-        })
-        .collect();
-
-    let std_prediction: Vec<Vec<f64>> = (0..n_obs)
-        .into_par_iter()
-        .map(|i| {
-            (0..n_times)
-                .map(|t| {
-                    let mean = mean_prediction[i][t];
-                    let var: f64 = model_predictions
-                        .iter()
-                        .map(|p| (p[i][t] - mean).powi(2))
-                        .sum::<f64>()
-                        / n_models as f64;
-                    var.sqrt()
-                })
-                .collect()
-        })
-        .collect();
-    let model_disagreement: Vec<f64> = (0..n_obs)
-        .into_par_iter()
-        .map(|i| {
-            let mut total_disagreement = 0.0;
-            for (t_idx, _) in model_predictions[0][i].iter().enumerate().take(n_times) {
-                for m1 in 0..n_models {
-                    for m2 in (m1 + 1)..n_models {
-                        total_disagreement += (model_predictions[m1][i][t_idx]
-                            - model_predictions[m2][i][t_idx])
-                            .abs();
-                    }
-                }
-            }
-            let n_pairs = (n_models * (n_models - 1) / 2) as f64;
-            if n_pairs > 0.0 {
-                total_disagreement / (n_pairs * n_times as f64)
-            } else {
-                0.0
-            }
-        })
-        .collect();
-
+    let inv_models = 1.0 / n_models as f64;
+    let n_pairs = (n_models * n_models.saturating_sub(1) / 2) as f64;
+    let inv_disagreement_denom = if n_pairs > 0.0 {
+        1.0 / (n_pairs * n_times as f64)
+    } else {
+        0.0
+    };
     let z = Z_SCORE_95 * (1.0 + (1.0 - confidence_level).ln().abs()).sqrt();
 
-    let prediction_intervals: Vec<Vec<(f64, f64)>> = mean_prediction
-        .iter()
-        .zip(std_prediction.iter())
-        .map(|(m, s)| {
-            let (lower, upper) = clamped_normal_ci_bounds(m, s, z, 0.0, 1.0);
-            lower.into_iter().zip(upper).collect()
-        })
+    type ObsEnsembleStats = (Vec<f64>, Vec<f64>, f64, Vec<(f64, f64)>);
+    let per_obs: Vec<ObsEnsembleStats> = (0..n_obs)
+        .into_par_iter()
+        .map_init(
+            || Vec::with_capacity(n_models),
+            |buf, i| {
+                let mut mean_row = Vec::with_capacity(n_times);
+                let mut std_row = Vec::with_capacity(n_times);
+                let mut total_disagreement = 0.0;
+                for t in 0..n_times {
+                    buf.clear();
+                    let mut sum = 0.0;
+                    for p in &model_predictions {
+                        let v = p[i][t];
+                        sum += v;
+                        buf.push(v);
+                    }
+                    let mean = sum * inv_models;
+                    let mut var_sum = 0.0;
+                    for &v in buf.iter() {
+                        let d = v - mean;
+                        var_sum += d * d;
+                    }
+                    mean_row.push(mean);
+                    std_row.push((var_sum * inv_models).sqrt());
+
+                    if n_models > 1 {
+                        buf.sort_unstable_by(f64::total_cmp);
+                        let m_minus_1 = (n_models - 1) as f64;
+                        let mut pairwise = 0.0;
+                        for (k, &v) in buf.iter().enumerate() {
+                            pairwise += (2.0 * k as f64 - m_minus_1) * v;
+                        }
+                        total_disagreement += pairwise;
+                    }
+                }
+                let (lower, upper) = clamped_normal_ci_bounds(&mean_row, &std_row, z, 0.0, 1.0);
+                let intervals: Vec<(f64, f64)> = lower.into_iter().zip(upper).collect();
+                (
+                    mean_row,
+                    std_row,
+                    total_disagreement * inv_disagreement_denom,
+                    intervals,
+                )
+            },
+        )
         .collect();
+
+    let mut mean_prediction = Vec::with_capacity(n_obs);
+    let mut std_prediction = Vec::with_capacity(n_obs);
+    let mut model_disagreement = Vec::with_capacity(n_obs);
+    let mut prediction_intervals = Vec::with_capacity(n_obs);
+    for (m, s, d, iv) in per_obs {
+        mean_prediction.push(m);
+        std_prediction.push(s);
+        model_disagreement.push(d);
+        prediction_intervals.push(iv);
+    }
 
     Ok(EnsembleUncertaintyResult {
         mean_prediction,
@@ -239,33 +251,39 @@ pub fn quantile_regression_intervals(
     let quantiles = quantiles.unwrap_or_else(|| vec![0.025, 0.5, 0.975]);
     validate_quantiles(&quantiles)?;
 
-    let (_, n_obs, n_times) =
+    let (n_boot, n_obs, n_times) =
         validate_prediction_cube(&bootstrap_predictions, "bootstrap_predictions")?;
 
     let lower_q = quantiles.first().copied().unwrap_or(0.025);
     let median_q = quantiles.get(1).copied().unwrap_or(0.5);
     let upper_q = quantiles.last().copied().unwrap_or(0.975);
+    let lower_idx = quantile_index(n_boot, lower_q);
+    let median_idx = quantile_index(n_boot, median_q);
+    let upper_idx = quantile_index(n_boot, upper_q);
 
     let quantile_bands: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = (0..n_obs)
         .into_par_iter()
-        .map(|i| {
-            let mut lower = vec![0.0; n_times];
-            let mut med = vec![0.0; n_times];
-            let mut upper = vec![0.0; n_times];
+        .map_init(
+            || Vec::with_capacity(n_boot),
+            |values, i| {
+                let mut lower = vec![0.0; n_times];
+                let mut med = vec![0.0; n_times];
+                let mut upper = vec![0.0; n_times];
 
-            for t in 0..n_times {
-                let mut values: Vec<f64> = bootstrap_predictions.iter().map(|p| p[i][t]).collect();
-                values.sort_by(f64::total_cmp);
-                let lower_idx = quantile_index(values.len(), lower_q);
-                let median_idx = quantile_index(values.len(), median_q);
-                let upper_idx = quantile_index(values.len(), upper_q);
-                lower[t] = values[lower_idx];
-                med[t] = values[median_idx];
-                upper[t] = values[upper_idx];
-            }
+                for t in 0..n_times {
+                    values.clear();
+                    for p in &bootstrap_predictions {
+                        values.push(p[i][t]);
+                    }
+                    values.sort_unstable_by(f64::total_cmp);
+                    lower[t] = values[lower_idx];
+                    med[t] = values[median_idx];
+                    upper[t] = values[upper_idx];
+                }
 
-            (lower, med, upper)
-        })
+                (lower, med, upper)
+            },
+        )
         .collect();
 
     let (lower_quantile, median, upper_quantile): QuantilePredictionBands =

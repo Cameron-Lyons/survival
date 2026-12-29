@@ -24,6 +24,7 @@ from ._coerce import (
     _missing_row_indices,
     _mstate_categories,
     _normalize_na_action,
+    _numeric_ndarray,
     _optional_float_vector,
     _rows_of,
     _strata_level_sort_key,
@@ -72,7 +73,7 @@ from ._formula import (
     _with_strata_cache,
 )
 from ._penalties import fit_penalty
-from ._surv import Surv, _complete_codes, _strata
+from ._surv import Surv, _complete_codes, _complete_codes_array, _strata
 from ._types import (
     NaAction,
     StrataFactor,
@@ -110,10 +111,10 @@ class _ModelFrame:
     terms: _FormulaTerms
     names: list[str]
     assign: dict[str, tuple[int, ...]]
-    strata: list[int] | None
+    strata: list[int] | np.ndarray | None
     strata_levels: tuple[str, ...]
     offset: list[float] | None
-    weights: list[float] | None
+    weights: list[float] | np.ndarray | None
     cluster: list[Any] | None
     id: list[Any] | None
     istate: Sequence[Any] | None
@@ -141,12 +142,13 @@ class _ModelFrame:
     def model_frame(self) -> dict[str, Any]:
         """R's ``fit$model``: the response and every variable the formula uses."""
 
+        weights = self.weights.tolist() if isinstance(self.weights, np.ndarray) else self.weights
         return _formula_model_frame(
             self.data,
             self.y,
             self.design,
             extra_columns=tuple(self.terms.clusters),
-            weights=self.weights,
+            weights=weights,
             offset=self.offset,
             strata=self.strata_labels(),
             cluster=self.cluster,
@@ -157,15 +159,18 @@ class _ModelFrame:
     def strata_labels(self) -> list[str | None] | None:
         if self.strata is None:
             return None
-        return [None if code < 0 else self.strata_levels[code] for code in self.strata]
+        codes = self.strata.tolist() if isinstance(self.strata, np.ndarray) else self.strata
+        return [None if code < 0 else self.strata_levels[code] for code in codes]
 
     def take(self, rows: Sequence[int]) -> _ModelFrame:
         """The frame at the 0-based *rows* (R's ``mf[rows, ]``), every row-aligned
         piece subset together."""
 
-        def pick(values: Sequence[Any] | None) -> Any:
+        def pick(values: Sequence[Any] | np.ndarray | None) -> Any:
             if values is None:
                 return None
+            if isinstance(values, np.ndarray):
+                return values[list(rows)]
             return _rows_of(values, [values[row] for row in rows])
 
         return replace(
@@ -551,7 +556,7 @@ def _model_frame(
     if n == 0:
         raise ValueError("No (non-missing) observations")
 
-    strata_codes: list[int] | None = None
+    strata_codes: list[int] | np.ndarray | None = None
     strata_levels: tuple[str, ...] = ()
     factor: StrataFactor | None = None
     if terms.strata:
@@ -561,10 +566,12 @@ def _model_frame(
     elif aligned["strata"] is not None:
         factor = _strata([("strata", aligned["strata"])])
     if factor is not None:
-        if len(factor.codes) != n:
+        if len(factor) != n:
             raise ValueError("strata columns must have the same length as the Surv response")
         if deferred_na:
             strata_codes = [-1 if code is None else code for code in factor.codes]
+        elif as_array:
+            strata_codes = _complete_codes_array(factor, "missing values in the strata")
         else:
             strata_codes = _complete_codes(factor, "missing values in the strata")
         strata_levels = tuple(factor.levels)
@@ -604,13 +611,26 @@ def _model_frame(
         if len(istate_values) != n:
             raise ValueError("istate must have the same length as the Surv response")
 
-    weight_values: list[float] | None
+    weight_values: list[float] | np.ndarray | None
     if deferred_na and aligned["weights"] is not None:
         weight_values = _floats_or_nan(_materialize_1d(aligned["weights"], "weights"))
         if len(weight_values) != n:
             raise ValueError(f"weights must have length {n}")
         if any(math.isinf(value) for value in weight_values):
             raise ValueError("weights must be finite")
+    elif as_array and aligned["weights"] is not None:
+        w_arr = _numeric_ndarray(aligned["weights"])
+        if w_arr is not None:
+            if len(w_arr) != n:
+                raise ValueError(f"weights must have length {n}")
+            weight_arr = np.asarray(w_arr, dtype=np.float64)
+            if not np.isfinite(weight_arr).all():
+                raise ValueError("weights must be finite")
+            weight_values = weight_arr
+        else:
+            weight_values = _optional_float_vector(aligned["weights"], "weights", n)
+            if weight_values is not None and not all(map(math.isfinite, weight_values)):
+                raise ValueError("weights must be finite")
     else:
         weight_values = _optional_float_vector(aligned["weights"], "weights", n)
         if weight_values is not None and not all(map(math.isfinite, weight_values)):

@@ -1,6 +1,7 @@
 use pyo3::prelude::*;
 
 use crate::constants::{exp_ci_bounds_95, exp_clamped};
+use crate::recurrent::detach_if_python;
 use crate::recurrent::validation::{
     unique_subject_count, validate_counting_process_design, validate_event_time_design,
     validate_solver_controls,
@@ -69,6 +70,32 @@ pub fn gap_time_model(
     )?;
     validate_solver_controls(max_iter, tol)?;
 
+    Ok(detach_if_python(move || {
+        gap_time_model_impl(
+            &subject_id,
+            &start_time,
+            &stop_time,
+            &event_status,
+            &x,
+            n_obs,
+            n_vars,
+            max_iter,
+            tol,
+        )
+    }))
+}
+
+fn gap_time_model_impl(
+    subject_id: &[usize],
+    start_time: &[f64],
+    stop_time: &[f64],
+    event_status: &[i32],
+    x: &[f64],
+    n_obs: usize,
+    n_vars: usize,
+    max_iter: usize,
+    tol: f64,
+) -> GapTimeResult {
     let gap_times: Vec<f64> = stop_time
         .iter()
         .zip(start_time.iter())
@@ -76,49 +103,70 @@ pub fn gap_time_model(
         .collect();
 
     let n_events = event_status.iter().filter(|&&s| s == 1).count();
-    let n_subjects = unique_subject_count(&subject_id);
+    let n_subjects = unique_subject_count(subject_id);
 
     let mut beta = vec![0.0; n_vars];
     let mut indices: Vec<usize> = (0..n_obs).collect();
     indices.sort_by(|&a, &b| gap_times[b].total_cmp(&gap_times[a]));
 
+    // Pack into descending gap_time order once so every Newton iteration and the post-fit
+    // SE/baseline passes scan contiguous memory with zero indirect gathers.
+    let mut gap_sorted = Vec::with_capacity(n_obs);
+    let mut status_sorted = Vec::with_capacity(n_obs);
+    let mut x_sorted = Vec::with_capacity(n_obs * n_vars);
+    for &orig in &indices {
+        gap_sorted.push(gap_times[orig]);
+        status_sorted.push(event_status[orig]);
+        x_sorted.extend_from_slice(&x[orig * n_vars..(orig + 1) * n_vars]);
+    }
+
+    let mut gradient = vec![0.0; n_vars];
+    let mut hessian_diag = vec![0.0; n_vars];
+    let mut weighted_x = vec![0.0; n_vars];
+    let mut weighted_x_sq = vec![0.0; n_vars];
+
     let mut prev_loglik = f64::NEG_INFINITY;
     for _iter in 0..max_iter {
-        let mut gradient = vec![0.0; n_vars];
-        let mut hessian_diag = vec![0.0; n_vars];
-
-        let eta: Vec<f64> = (0..n_obs)
-            .map(|i| {
-                let mut e = 0.0;
-                for j in 0..n_vars {
-                    e += x[i * n_vars + j] * beta[j];
-                }
-                e.clamp(-700.0, 700.0)
-            })
-            .collect();
-
-        let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
-
+        gradient.fill(0.0);
+        hessian_diag.fill(0.0);
+        weighted_x.fill(0.0);
+        weighted_x_sq.fill(0.0);
         let mut risk_sum = 0.0;
-        let mut weighted_x = vec![0.0; n_vars];
-        let mut weighted_x_sq = vec![0.0; n_vars];
         let mut loglik = 0.0;
 
-        for &i in &indices {
-            risk_sum += exp_eta[i];
+        for pos in 0..n_obs {
+            let row = &x_sorted[pos * n_vars..(pos + 1) * n_vars];
+            let mut e = 0.0;
             for j in 0..n_vars {
-                weighted_x[j] += exp_eta[i] * x[i * n_vars + j];
-                weighted_x_sq[j] += exp_eta[i] * x[i * n_vars + j] * x[i * n_vars + j];
+                e += row[j] * beta[j];
+            }
+            let eta_i = e.clamp(-700.0, 700.0);
+            let w = eta_i.exp();
+            risk_sum += w;
+            for j in 0..n_vars {
+                let xij = row[j];
+                let wx = w * xij;
+                weighted_x[j] += wx;
+                weighted_x_sq[j] += wx * xij;
             }
 
-            if event_status[i] == 1 && risk_sum > 0.0 {
-                loglik += eta[i] - risk_sum.ln();
-
-                for j in 0..n_vars {
-                    let x_bar = weighted_x[j] / risk_sum;
-                    let x_sq_bar = weighted_x_sq[j] / risk_sum;
-                    gradient[j] += x[i * n_vars + j] - x_bar;
-                    hessian_diag[j] += x_sq_bar - x_bar * x_bar;
+            if status_sorted[pos] == 1 && risk_sum > 0.0 {
+                loglik += eta_i - risk_sum.ln();
+                if risk_sum > 1e-300 && risk_sum < 1e300 {
+                    let inv_risk = 1.0 / risk_sum;
+                    for j in 0..n_vars {
+                        let x_bar = weighted_x[j] * inv_risk;
+                        let x_sq_bar = weighted_x_sq[j] * inv_risk;
+                        gradient[j] += row[j] - x_bar;
+                        hessian_diag[j] += x_sq_bar - x_bar * x_bar;
+                    }
+                } else {
+                    for j in 0..n_vars {
+                        let x_bar = weighted_x[j] / risk_sum;
+                        let x_sq_bar = weighted_x_sq[j] / risk_sum;
+                        gradient[j] += row[j] - x_bar;
+                        hessian_diag[j] += x_sq_bar - x_bar * x_bar;
+                    }
                 }
             }
         }
@@ -139,72 +187,89 @@ pub fn gap_time_model(
         prev_loglik = loglik;
     }
 
-    let std_errors: Vec<f64> = {
-        let mut se = vec![0.0; n_vars];
-        let eta: Vec<f64> = (0..n_obs)
-            .map(|i| {
-                let mut e = 0.0;
+    // Evaluate exp_eta ONCE in sorted order while simultaneously accumulating std_errors.
+    let mut exp_eta_sorted = Vec::with_capacity(n_obs);
+    weighted_x.fill(0.0);
+    weighted_x_sq.fill(0.0);
+    hessian_diag.fill(0.0);
+    let mut risk_sum = 0.0;
+
+    for pos in 0..n_obs {
+        let row = &x_sorted[pos * n_vars..(pos + 1) * n_vars];
+        let mut e = 0.0;
+        for j in 0..n_vars {
+            e += row[j] * beta[j];
+        }
+        let w = e.clamp(-700.0, 700.0).exp();
+        exp_eta_sorted.push(w);
+        risk_sum += w;
+        for j in 0..n_vars {
+            let xij = row[j];
+            let wx = w * xij;
+            weighted_x[j] += wx;
+            weighted_x_sq[j] += wx * xij;
+        }
+
+        if status_sorted[pos] == 1 && risk_sum > 0.0 {
+            if risk_sum > 1e-300 && risk_sum < 1e300 {
+                let inv_risk = 1.0 / risk_sum;
                 for j in 0..n_vars {
-                    e += x[i * n_vars + j] * beta[j];
+                    let x_bar = weighted_x[j] * inv_risk;
+                    let x_sq_bar = weighted_x_sq[j] * inv_risk;
+                    hessian_diag[j] += x_sq_bar - x_bar * x_bar;
                 }
-                e.clamp(-700.0, 700.0)
-            })
-            .collect();
-        let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
-
-        let mut risk_sum = 0.0;
-        let mut weighted_x = vec![0.0; n_vars];
-        let mut weighted_x_sq = vec![0.0; n_vars];
-        let mut info = vec![0.0; n_vars];
-
-        for &i in &indices {
-            risk_sum += exp_eta[i];
-            for j in 0..n_vars {
-                weighted_x[j] += exp_eta[i] * x[i * n_vars + j];
-                weighted_x_sq[j] += exp_eta[i] * x[i * n_vars + j] * x[i * n_vars + j];
-            }
-
-            if event_status[i] == 1 && risk_sum > 0.0 {
+            } else {
                 for j in 0..n_vars {
                     let x_bar = weighted_x[j] / risk_sum;
                     let x_sq_bar = weighted_x_sq[j] / risk_sum;
-                    info[j] += x_sq_bar - x_bar * x_bar;
+                    hessian_diag[j] += x_sq_bar - x_bar * x_bar;
                 }
             }
         }
+    }
 
-        for j in 0..n_vars {
-            se[j] = if info[j] > 1e-10 {
-                (1.0 / info[j]).sqrt()
+    let std_errors: Vec<f64> = hessian_diag
+        .iter()
+        .map(|&info| {
+            if info > 1e-10 {
+                (1.0 / info).sqrt()
             } else {
                 f64::INFINITY
-            };
-        }
-        se
-    };
+            }
+        })
+        .collect();
 
     let hazard_ratios: Vec<f64> = beta.iter().map(|&b| exp_clamped(b)).collect();
-
     let (hr_ci_lower, hr_ci_upper) = exp_ci_bounds_95(&beta, &std_errors);
 
-    let mut unique_times: Vec<f64> = gap_times.clone();
-    unique_times.sort_by(f64::total_cmp);
-    unique_times.dedup();
-
-    let baseline_hazard = compute_baseline_hazard(
-        &gap_times,
-        &event_status,
-        &beta,
-        &x,
-        n_obs,
-        n_vars,
-        &unique_times,
-    );
+    // Compute unique_times & baseline_hazard in one pass from sorted arrays by walking tied
+    // runs back-to-front (iterating each tied run forward to match stable ascending tie order).
+    let mut unique_times = Vec::new();
+    let mut baseline_hazard = Vec::new();
+    let mut cum_haz = 0.0;
+    let mut rem_risk = risk_sum;
+    let mut end = n_obs;
+    while end > 0 {
+        let ut = gap_sorted[end - 1];
+        let mut start = end - 1;
+        while start > 0 && gap_sorted[start - 1] == ut {
+            start -= 1;
+        }
+        for pos in start..end {
+            if status_sorted[pos] == 1 && rem_risk > 0.0 {
+                cum_haz += 1.0 / rem_risk;
+            }
+            rem_risk -= exp_eta_sorted[pos];
+        }
+        unique_times.push(ut);
+        baseline_hazard.push(cum_haz);
+        end = start;
+    }
 
     let aic = -2.0 * prev_loglik + 2.0 * n_vars as f64;
     let bic = -2.0 * prev_loglik + (n_vars as f64) * (n_obs as f64).ln();
 
-    Ok(GapTimeResult {
+    GapTimeResult {
         coefficients: beta,
         std_errors,
         hazard_ratios,
@@ -217,52 +282,7 @@ pub fn gap_time_model(
         n_subjects,
         baseline_hazard,
         baseline_times: unique_times,
-    })
-}
-
-fn compute_baseline_hazard(
-    time: &[f64],
-    status: &[i32],
-    beta: &[f64],
-    x: &[f64],
-    n: usize,
-    p: usize,
-    unique_times: &[f64],
-) -> Vec<f64> {
-    let eta: Vec<f64> = (0..n)
-        .map(|i| {
-            let mut e = 0.0;
-            for j in 0..p {
-                e += x[i * p + j] * beta[j];
-            }
-            e.clamp(-700.0, 700.0)
-        })
-        .collect();
-
-    let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
-
-    let mut indices: Vec<usize> = (0..n).collect();
-    indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
-
-    let mut risk_sum = exp_eta.iter().sum::<f64>();
-    let mut baseline_hazard = Vec::with_capacity(unique_times.len());
-    let mut cum_haz = 0.0;
-
-    let mut time_idx = 0;
-
-    for &ut in unique_times {
-        while time_idx < n && time[indices[time_idx]] <= ut {
-            let idx = indices[time_idx];
-            if status[idx] == 1 && risk_sum > 0.0 {
-                cum_haz += 1.0 / risk_sum;
-            }
-            risk_sum -= exp_eta[idx];
-            time_idx += 1;
-        }
-        baseline_hazard.push(cum_haz);
     }
-
-    baseline_hazard
 }
 
 #[pyfunction]
@@ -299,28 +319,47 @@ pub fn pwp_gap_time(
         })
     });
 
+    // sorted_indices is grouped by subject_id: track previous event time with two scalars
+    // instead of a HashMap lookup per observation.
     let mut gap_starts = vec![0.0; n_obs];
-    let mut prev_time: std::collections::HashMap<usize, f64> = std::collections::HashMap::new();
+    let mut current_subj: Option<usize> = None;
+    let mut prev_event_time = 0.0;
 
     for &i in &sorted_indices {
         let subj = subject_id[i];
-        gap_starts[i] = *prev_time.get(&subj).unwrap_or(&0.0);
+        if current_subj != Some(subj) {
+            current_subj = Some(subj);
+            prev_event_time = 0.0;
+        }
+        gap_starts[i] = prev_event_time;
         if event_status[i] == 1 {
-            prev_time.insert(subj, event_time[i]);
+            prev_event_time = event_time[i];
         }
     }
 
-    gap_time_model(
-        subject_id,
-        gap_starts,
-        event_time,
-        event_status,
-        x,
+    validate_counting_process_design(
+        &subject_id,
+        &gap_starts,
+        &event_time,
+        &event_status,
+        &x,
         n_obs,
         n_vars,
-        100,
-        1e-6,
-    )
+    )?;
+
+    Ok(detach_if_python(move || {
+        gap_time_model_impl(
+            &subject_id,
+            &gap_starts,
+            &event_time,
+            &event_status,
+            &x,
+            n_obs,
+            n_vars,
+            100,
+            1e-6,
+        )
+    }))
 }
 
 #[cfg(test)]

@@ -133,22 +133,42 @@ fn log_prior(beta: &[f64], prior_type: &PriorType, scale: f64) -> f64 {
     }
 }
 
-fn log_prior_gradient(beta: &[f64], prior_type: &PriorType, scale: f64) -> Vec<f64> {
+use crate::bayesian::{exp_survival_curve_summary, quantiles_two};
+
+#[inline]
+fn add_log_prior_gradient(beta: &[f64], prior_type: &PriorType, scale: f64, grad: &mut [f64]) {
+    let inv_scale = 1.0 / scale;
+    let scale_sq = scale * scale;
     match prior_type {
-        PriorType::Normal => beta.iter().map(|&b| -b / (scale * scale)).collect(),
-        PriorType::Laplace => beta.iter().map(|&b| -b.signum() / scale).collect(),
-        PriorType::Cauchy => beta
-            .iter()
-            .map(|&b| -2.0 * b / (scale * scale + b * b))
-            .collect(),
-        PriorType::Horseshoe => beta
-            .iter()
-            .map(|&b| -2.0 * b / (scale * scale + b * b))
-            .collect(),
-        PriorType::Flat => vec![0.0; beta.len()],
+        PriorType::Normal => {
+            let inv_scale_sq = 1.0 / scale_sq;
+            for j in 0..beta.len() {
+                grad[j] -= beta[j] * inv_scale_sq;
+            }
+        }
+        PriorType::Laplace => {
+            for j in 0..beta.len() {
+                grad[j] -= beta[j].signum() * inv_scale;
+            }
+        }
+        PriorType::Cauchy | PriorType::Horseshoe => {
+            for j in 0..beta.len() {
+                let b = beta[j];
+                grad[j] -= 2.0 * b / (scale_sq + b * b);
+            }
+        }
+        PriorType::Flat => {}
     }
 }
 
+#[cfg(test)]
+fn log_prior_gradient(beta: &[f64], prior_type: &PriorType, scale: f64) -> Vec<f64> {
+    let mut grad = vec![0.0; beta.len()];
+    add_log_prior_gradient(beta, prior_type, scale, &mut grad);
+    grad
+}
+
+#[cfg(test)]
 fn log_likelihood(
     x: &[f64],
     n: usize,
@@ -160,31 +180,26 @@ fn log_likelihood(
     let mut indices: Vec<usize> = (0..n).collect();
     indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
 
-    let eta: Vec<f64> = (0..n)
-        .map(|i| {
-            let mut e = 0.0;
-            for j in 0..p {
-                e += x[i * p + j] * beta[j];
-            }
-            e.clamp(-700.0, 700.0)
-        })
-        .collect();
-
-    let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
-
     let mut loglik = 0.0;
     let mut risk_sum = 0.0;
 
     for &i in &indices {
-        risk_sum += exp_eta[i];
+        let row = &x[i * p..(i + 1) * p];
+        let mut e = 0.0;
+        for j in 0..p {
+            e += row[j] * beta[j];
+        }
+        let eta_i = e.clamp(-700.0, 700.0);
+        risk_sum += eta_i.exp();
         if status[i] == 1 && risk_sum > 0.0 {
-            loglik += eta[i] - risk_sum.ln();
+            loglik += eta_i - risk_sum.ln();
         }
     }
 
     loglik
 }
 
+#[cfg(test)]
 fn log_likelihood_gradient(
     x: &[f64],
     n: usize,
@@ -193,123 +208,183 @@ fn log_likelihood_gradient(
     status: &[i32],
     beta: &[f64],
 ) -> Vec<f64> {
-    let mut gradient = vec![0.0; p];
-
     let mut indices: Vec<usize> = (0..n).collect();
     indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
 
-    let eta: Vec<f64> = (0..n)
-        .map(|i| {
-            let mut e = 0.0;
-            for j in 0..p {
-                e += x[i * p + j] * beta[j];
-            }
-            e.clamp(-700.0, 700.0)
-        })
-        .collect();
+    let mut x_sorted = Vec::with_capacity(n * p);
+    let mut status_sorted = Vec::with_capacity(n);
+    for &i in &indices {
+        x_sorted.extend_from_slice(&x[i * p..(i + 1) * p]);
+        status_sorted.push(status[i]);
+    }
 
-    let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
+    let mut event_x_sum = vec![0.0; p];
+    for pos in 0..n {
+        if status_sorted[pos] == 1 {
+            let row = &x_sorted[pos * p..(pos + 1) * p];
+            for j in 0..p {
+                event_x_sum[j] += row[j];
+            }
+        }
+    }
+
+    let mut weighted_x = vec![0.0; p];
+    let mut grad = vec![0.0; p];
+    log_post_and_grad_sorted(
+        &x_sorted,
+        &status_sorted,
+        n,
+        p,
+        &event_x_sum,
+        beta,
+        &PriorType::Flat,
+        1.0,
+        &mut weighted_x,
+        &mut grad,
+        false,
+    );
+    grad
+}
+
+/// Fixed-width register-resident specialization of `log_post_and_grad_sorted` for small `P`.
+#[inline]
+fn log_post_and_grad_fixed<const P: usize>(
+    x_sorted: &[f64],
+    status_sorted: &[i32],
+    n_active: usize,
+    event_x_sum: &[f64],
+    beta: &[f64],
+    prior_type: &PriorType,
+    prior_scale: f64,
+    grad_out: &mut [f64],
+    compute_log_post: bool,
+) -> f64 {
+    let mut b = [0.0_f64; P];
+    b.copy_from_slice(&beta[..P]);
+    let mut wx = [0.0_f64; P];
+    let mut g = [0.0_f64; P];
+    g.copy_from_slice(&event_x_sum[..P]);
+
+    let mut risk_sum = 0.0_f64;
+    let mut loglik = 0.0_f64;
+
+    for pos in 0..n_active {
+        let row = &x_sorted[pos * P..(pos + 1) * P];
+        let mut e = 0.0;
+        for j in 0..P {
+            e += row[j] * b[j];
+        }
+        let eta_i = e.clamp(-700.0, 700.0);
+        let exp_e = eta_i.exp();
+        risk_sum += exp_e;
+        for j in 0..P {
+            wx[j] += exp_e * row[j];
+        }
+        if status_sorted[pos] == 1 && risk_sum > 0.0 {
+            if compute_log_post {
+                loglik += eta_i - risk_sum.ln();
+            }
+            let inv_risk = 1.0 / risk_sum;
+            for j in 0..P {
+                g[j] -= wx[j] * inv_risk;
+            }
+        }
+    }
+
+    grad_out[..P].copy_from_slice(&g);
+    add_log_prior_gradient(beta, prior_type, prior_scale, grad_out);
+
+    if compute_log_post {
+        loglik + log_prior(beta, prior_type, prior_scale)
+    } else {
+        0.0
+    }
+}
+
+/// Fused Cox partial log-posterior and gradient on observations pre-sorted descending by time.
+/// Zero heap allocations; computes log-posterior only when `compute_log_post` is true.
+#[inline]
+fn log_post_and_grad_sorted(
+    x_sorted: &[f64],
+    status_sorted: &[i32],
+    n_active: usize,
+    p: usize,
+    event_x_sum: &[f64],
+    beta: &[f64],
+    prior_type: &PriorType,
+    prior_scale: f64,
+    weighted_x: &mut [f64],
+    grad_out: &mut [f64],
+    compute_log_post: bool,
+) -> f64 {
+    macro_rules! dispatch_p {
+        ($($k:literal),+) => {
+            match p {
+                $($k => {
+                    return log_post_and_grad_fixed::<$k>(
+                        x_sorted,
+                        status_sorted,
+                        n_active,
+                        event_x_sum,
+                        beta,
+                        prior_type,
+                        prior_scale,
+                        grad_out,
+                        compute_log_post,
+                    );
+                })+
+                _ => {}
+            }
+        };
+    }
+    dispatch_p!(1, 2, 3, 4, 5, 6, 7, 8);
+
+    weighted_x.fill(0.0);
+    grad_out.copy_from_slice(event_x_sum);
 
     let mut risk_sum = 0.0;
-    let mut weighted_x = vec![0.0; p];
+    let mut loglik = 0.0;
 
-    for &i in &indices {
-        risk_sum += exp_eta[i];
+    for pos in 0..n_active {
+        let row = &x_sorted[pos * p..(pos + 1) * p];
+        let mut e = 0.0;
         for j in 0..p {
-            weighted_x[j] += exp_eta[i] * x[i * p + j];
+            e += row[j] * beta[j];
+        }
+        let eta_i = e.clamp(-700.0, 700.0);
+        let exp_e = eta_i.exp();
+        risk_sum += exp_e;
+
+        for j in 0..p {
+            weighted_x[j] += exp_e * row[j];
         }
 
-        if status[i] == 1 && risk_sum > 0.0 {
+        if status_sorted[pos] == 1 && risk_sum > 0.0 {
+            if compute_log_post {
+                loglik += eta_i - risk_sum.ln();
+            }
+            let inv_risk = 1.0 / risk_sum;
             for j in 0..p {
-                gradient[j] += x[i * p + j] - weighted_x[j] / risk_sum;
+                grad_out[j] -= weighted_x[j] * inv_risk;
             }
         }
     }
 
-    gradient
-}
+    add_log_prior_gradient(beta, prior_type, prior_scale, grad_out);
 
-fn hmc_step(
-    x: &[f64],
-    n: usize,
-    p: usize,
-    time: &[f64],
-    status: &[i32],
-    beta: &[f64],
-    config: &BayesianCoxConfig,
-    step_size: f64,
-    n_leapfrog: usize,
-    rng: &mut crate::internal::rng::Rng,
-) -> (Vec<f64>, f64, bool) {
-    let mut q = beta.to_vec();
-    let mut momentum: Vec<f64> = (0..p).map(|_| sample_normal(rng)).collect();
-
-    let initial_h = -log_likelihood(x, n, p, time, status, &q)
-        - log_prior(&q, &config.prior_type, config.prior_scale)
-        + 0.5 * momentum.iter().map(|&m| m * m).sum::<f64>();
-
-    let ll_grad = log_likelihood_gradient(x, n, p, time, status, &q);
-    let prior_grad = log_prior_gradient(&q, &config.prior_type, config.prior_scale);
-    let mut grad: Vec<f64> = ll_grad
-        .iter()
-        .zip(prior_grad.iter())
-        .map(|(&l, &p)| l + p)
-        .collect();
-
-    for j in 0..p {
-        momentum[j] += 0.5 * step_size * grad[j];
-    }
-
-    for _ in 0..n_leapfrog {
-        for j in 0..p {
-            q[j] += step_size * momentum[j];
-        }
-
-        let ll_grad = log_likelihood_gradient(x, n, p, time, status, &q);
-        let prior_grad = log_prior_gradient(&q, &config.prior_type, config.prior_scale);
-        grad = ll_grad
-            .iter()
-            .zip(prior_grad.iter())
-            .map(|(&l, &p)| l + p)
-            .collect();
-
-        for j in 0..p {
-            momentum[j] += step_size * grad[j];
-        }
-    }
-
-    for j in 0..p {
-        momentum[j] -= 0.5 * step_size * grad[j];
-    }
-
-    let final_h = -log_likelihood(x, n, p, time, status, &q)
-        - log_prior(&q, &config.prior_type, config.prior_scale)
-        + 0.5 * momentum.iter().map(|&m| m * m).sum::<f64>();
-
-    let log_accept = initial_h - final_h;
-    let accepted = rng.f64().ln() < log_accept;
-
-    let log_post = log_likelihood(x, n, p, time, status, &q)
-        + log_prior(&q, &config.prior_type, config.prior_scale);
-
-    if accepted {
-        (q, log_post, true)
+    if compute_log_post {
+        loglik + log_prior(beta, prior_type, prior_scale)
     } else {
-        (
-            beta.to_vec(),
-            log_likelihood(x, n, p, time, status, beta)
-                + log_prior(beta, &config.prior_type, config.prior_scale),
-            false,
-        )
+        0.0
     }
 }
 
-fn run_chain(
-    x: &[f64],
-    n: usize,
+fn run_chain_sorted(
+    x_sorted: &[f64],
+    status_sorted: &[i32],
+    event_x_sum: &[f64],
+    n_active: usize,
     p: usize,
-    time: &[f64],
-    status: &[i32],
     config: &BayesianCoxConfig,
     chain_id: usize,
 ) -> (Vec<Vec<f64>>, Vec<f64>) {
@@ -318,21 +393,88 @@ fn run_chain(
     let mut rng = crate::internal::rng::Rng::with_seed(seed);
 
     let mut beta = vec![0.0; p];
+    let mut q = vec![0.0; p];
+    let mut momentum = vec![0.0; p];
+    let mut current_grad = vec![0.0; p];
+    let mut proposed_grad = vec![0.0; p];
+    let mut weighted_x = vec![0.0; p];
+
     let mut samples: Vec<Vec<f64>> = Vec::with_capacity(config.n_samples);
     let mut log_posteriors: Vec<f64> = Vec::with_capacity(config.n_samples);
 
     let mut step_size = 0.1;
-    let n_leapfrog = 10;
+    let n_leapfrog = 10usize;
+
+    let mut current_log_post = log_post_and_grad_sorted(
+        x_sorted,
+        status_sorted,
+        n_active,
+        p,
+        event_x_sum,
+        &beta,
+        &config.prior_type,
+        config.prior_scale,
+        &mut weighted_x,
+        &mut current_grad,
+        true,
+    );
 
     let mut n_accepted = 0;
     for i in 0..(config.n_warmup + config.n_samples) {
-        let (new_beta, log_post, accepted) = hmc_step(
-            x, n, p, time, status, &beta, config, step_size, n_leapfrog, &mut rng,
-        );
+        q.copy_from_slice(&beta);
+        let mut kin_init = 0.0;
+        for m_slot in momentum.iter_mut().take(p) {
+            let m = sample_normal(&mut rng);
+            *m_slot = m;
+            kin_init += m * m;
+        }
+        let initial_h = -current_log_post + 0.5 * kin_init;
 
-        beta = new_beta;
+        let half_step = 0.5 * step_size;
+        for j in 0..p {
+            momentum[j] += half_step * current_grad[j];
+        }
+
+        let mut proposed_log_post = 0.0;
+        for step in 0..n_leapfrog {
+            for j in 0..p {
+                q[j] += step_size * momentum[j];
+            }
+
+            let is_last = step + 1 == n_leapfrog;
+            proposed_log_post = log_post_and_grad_sorted(
+                x_sorted,
+                status_sorted,
+                n_active,
+                p,
+                event_x_sum,
+                &q,
+                &config.prior_type,
+                config.prior_scale,
+                &mut weighted_x,
+                &mut proposed_grad,
+                is_last,
+            );
+
+            for j in 0..p {
+                momentum[j] += step_size * proposed_grad[j];
+            }
+        }
+
+        let mut kin_final = 0.0;
+        for j in 0..p {
+            momentum[j] -= half_step * proposed_grad[j];
+            kin_final += momentum[j] * momentum[j];
+        }
+
+        let final_h = -proposed_log_post + 0.5 * kin_final;
+        let log_accept = initial_h - final_h;
+        let accepted = rng.f64().ln() < log_accept;
 
         if accepted {
+            std::mem::swap(&mut beta, &mut q);
+            std::mem::swap(&mut current_grad, &mut proposed_grad);
+            current_log_post = proposed_log_post;
             n_accepted += 1;
         }
 
@@ -348,92 +490,90 @@ fn run_chain(
 
         if i >= config.n_warmup {
             samples.push(beta.clone());
-            log_posteriors.push(log_post);
+            log_posteriors.push(current_log_post);
         }
     }
 
     (samples, log_posteriors)
 }
 
-fn compute_rhat(chains: &[Vec<Vec<f64>>], p: usize) -> Vec<f64> {
+fn compute_rhat_and_neff(chains: &[(Vec<Vec<f64>>, Vec<f64>)], p: usize) -> (Vec<f64>, Vec<f64>) {
     let n_chains = chains.len();
-    let n_samples = chains[0].len();
-
-    (0..p)
-        .into_par_iter()
-        .map(|j| {
-            let chain_means: Vec<f64> = chains
-                .iter()
-                .map(|chain| chain.iter().map(|s| s[j]).sum::<f64>() / n_samples as f64)
-                .collect();
-
-            let overall_mean = chain_means.iter().sum::<f64>() / n_chains as f64;
-
-            let b = n_samples as f64
-                * chain_means
-                    .iter()
-                    .map(|&m| (m - overall_mean).powi(2))
-                    .sum::<f64>()
-                / (n_chains - 1) as f64;
-
-            let w: f64 = chains
-                .iter()
-                .zip(chain_means.iter())
-                .map(|(chain, &mean)| {
-                    chain.iter().map(|s| (s[j] - mean).powi(2)).sum::<f64>()
-                        / (n_samples - 1) as f64
-                })
-                .sum::<f64>()
-                / n_chains as f64;
-
-            let var_plus = (n_samples as f64 - 1.0) / n_samples as f64 * w + b / n_samples as f64;
-
-            if w > 0.0 { (var_plus / w).sqrt() } else { 1.0 }
-        })
-        .collect()
-}
-
-fn compute_n_eff(chains: &[Vec<Vec<f64>>], p: usize) -> Vec<f64> {
-    let n_chains = chains.len();
-    let n_samples = chains[0].len();
+    let n_samples = chains[0].0.len();
     let total_samples = n_chains * n_samples;
+    let inv_n_samples = 1.0 / n_samples as f64;
+    let inv_n_chains = 1.0 / n_chains as f64;
 
-    (0..p)
-        .into_par_iter()
-        .map(|j| {
-            let all_samples: Vec<f64> = chains
-                .iter()
-                .flat_map(|chain| chain.iter().map(|s| s[j]))
-                .collect();
-
-            let mean = all_samples.iter().sum::<f64>() / total_samples as f64;
-            let var = all_samples.iter().map(|&s| (s - mean).powi(2)).sum::<f64>()
-                / (total_samples - 1) as f64;
-
-            if var < 1e-10 {
-                return total_samples as f64;
+    let compute_var = |j: usize| {
+        let mut chain_means = Vec::with_capacity(n_chains);
+        let mut all_samples = Vec::with_capacity(total_samples);
+        for (chain, _) in chains {
+            let mut sum = 0.0;
+            for s in chain {
+                let v = s[j];
+                sum += v;
+                all_samples.push(v);
             }
+            chain_means.push(sum * inv_n_samples);
+        }
 
+        let overall_mean = chain_means.iter().sum::<f64>() * inv_n_chains;
+
+        let b = n_samples as f64
+            * chain_means
+                .iter()
+                .map(|&m| (m - overall_mean).powi(2))
+                .sum::<f64>()
+            / (n_chains - 1) as f64;
+
+        let w: f64 = chains
+            .iter()
+            .zip(chain_means.iter())
+            .map(|((chain, _), &mean)| {
+                chain.iter().map(|s| (s[j] - mean).powi(2)).sum::<f64>() / (n_samples - 1) as f64
+            })
+            .sum::<f64>()
+            * inv_n_chains;
+
+        let var_plus = (n_samples as f64 - 1.0) * inv_n_samples * w + b * inv_n_samples;
+        let rhat = if w > 0.0 { (var_plus / w).sqrt() } else { 1.0 };
+
+        let var = all_samples
+            .iter()
+            .map(|&s| (s - overall_mean).powi(2))
+            .sum::<f64>()
+            / (total_samples - 1) as f64;
+
+        let n_eff = if var < 1e-10 {
+            total_samples as f64
+        } else {
             let max_lag = (total_samples / 2).min(100);
             let mut rho_sum = 0.0;
-
             for lag in 1..max_lag {
                 let mut autocorr = 0.0;
-                for i in 0..(total_samples - lag) {
-                    autocorr += (all_samples[i] - mean) * (all_samples[i + lag] - mean);
+                let len = total_samples - lag;
+                for i in 0..len {
+                    autocorr +=
+                        (all_samples[i] - overall_mean) * (all_samples[i + lag] - overall_mean);
                 }
-                autocorr /= (total_samples - lag) as f64 * var;
-
+                autocorr /= len as f64 * var;
                 if autocorr < 0.05 {
                     break;
                 }
                 rho_sum += autocorr;
             }
-
             let tau = 1.0 + 2.0 * rho_sum;
             (total_samples as f64 / tau).max(1.0)
-        })
-        .collect()
+        };
+
+        (rhat, n_eff)
+    };
+
+    if p > 1 && p * total_samples >= 4096 {
+        (0..p).into_par_iter().map(compute_var).unzip()
+    } else {
+        (0..p).map(compute_var).unzip()
+    }
 }
 
 #[pyfunction]
@@ -452,76 +592,125 @@ pub fn bayesian_cox(
         ));
     }
 
-    let chains: Vec<(Vec<Vec<f64>>, Vec<f64>)> = (0..config.n_chains)
-        .into_par_iter()
-        .map(|chain_id| run_chain(&x, n_obs, n_vars, &time, &status, config, chain_id))
-        .collect();
+    let config = config.clone();
 
-    let all_samples: Vec<Vec<f64>> = chains.iter().flat_map(|(s, _)| s.clone()).collect();
-    let all_log_post: Vec<f64> = chains.iter().flat_map(|(_, lp)| lp.clone()).collect();
+    Ok(crate::bayesian::detach_gil(move || {
+        // Pre-sort observations once descending by time and truncate trailing censored rows.
+        let mut indices: Vec<usize> = (0..n_obs).collect();
+        indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
 
-    let chain_samples: Vec<Vec<Vec<f64>>> = chains.iter().map(|(s, _)| s.clone()).collect();
+        let mut last_event = 0usize;
+        let mut any_event = false;
+        for (pos, &idx) in indices.iter().enumerate() {
+            if status[idx] == 1 {
+                last_event = pos;
+                any_event = true;
+            }
+        }
+        let n_active = if any_event { last_event + 1 } else { 0 };
 
-    let n_total = all_samples.len();
+        let mut x_sorted = Vec::with_capacity(n_active * n_vars);
+        let mut status_sorted = Vec::with_capacity(n_active);
+        let mut event_x_sum = vec![0.0; n_vars];
+        for &idx in &indices[..n_active] {
+            let row = &x[idx * n_vars..(idx + 1) * n_vars];
+            x_sorted.extend_from_slice(row);
+            let st = status[idx];
+            status_sorted.push(st);
+            if st == 1 {
+                for j in 0..n_vars {
+                    event_x_sum[j] += row[j];
+                }
+            }
+        }
 
-    let posterior_mean: Vec<f64> = (0..n_vars)
-        .map(|j| all_samples.iter().map(|s| s[j]).sum::<f64>() / n_total as f64)
-        .collect();
+        let run_one_chain = |chain_id: usize| {
+            run_chain_sorted(
+                &x_sorted,
+                &status_sorted,
+                &event_x_sum,
+                n_active,
+                n_vars,
+                &config,
+                chain_id,
+            )
+        };
+        let chains: Vec<(Vec<Vec<f64>>, Vec<f64>)> = if config.n_chains > 1 {
+            (0..config.n_chains)
+                .into_par_iter()
+                .map(run_one_chain)
+                .collect()
+        } else {
+            (0..config.n_chains).map(run_one_chain).collect()
+        };
 
-    let posterior_sd: Vec<f64> = (0..n_vars)
-        .map(|j| {
-            let mean = posterior_mean[j];
-            let var = all_samples
-                .iter()
-                .map(|s| (s[j] - mean).powi(2))
-                .sum::<f64>()
-                / (n_total - 1) as f64;
-            var.sqrt()
-        })
-        .collect();
+        let (rhat, n_eff) = compute_rhat_and_neff(&chains, n_vars);
 
-    let (credible_lower, credible_upper): (Vec<f64>, Vec<f64>) = (0..n_vars)
-        .into_par_iter()
-        .map(|j| {
+        let total_cap: usize = chains.iter().map(|(s, _)| s.len()).sum();
+        let mut all_samples = Vec::with_capacity(total_cap);
+        let mut all_log_post = Vec::with_capacity(total_cap);
+        for (s, lp) in chains {
+            all_samples.extend(s);
+            all_log_post.extend(lp);
+        }
+
+        let n_total = all_samples.len();
+        let lower_idx = (n_total as f64 * 0.025) as usize;
+        let upper_idx = (n_total as f64 * 0.975) as usize;
+
+        let compute_stat = |j: usize| {
             let mut vals: Vec<f64> = all_samples.iter().map(|s| s[j]).collect();
-            vals.sort_by(f64::total_cmp);
-            let lower_idx = (n_total as f64 * 0.025) as usize;
-            let upper_idx = (n_total as f64 * 0.975) as usize;
-            (vals[lower_idx], vals[upper_idx])
-        })
-        .unzip();
+            let mean = vals.iter().sum::<f64>() / n_total as f64;
+            let var = vals.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (n_total - 1) as f64;
+            let (lo, hi) = quantiles_two(&mut vals, lower_idx, upper_idx);
+            (mean, var.sqrt(), lo, hi)
+        };
+        let stats: Vec<(f64, f64, f64, f64)> = if n_vars > 1 && n_vars * n_total >= 4096 {
+            (0..n_vars).into_par_iter().map(compute_stat).collect()
+        } else {
+            (0..n_vars).map(compute_stat).collect()
+        };
 
-    let hazard_ratio_mean: Vec<f64> = posterior_mean.iter().map(|&b| b.exp()).collect();
-    let hazard_ratio_lower: Vec<f64> = credible_lower.iter().map(|&b| b.exp()).collect();
-    let hazard_ratio_upper: Vec<f64> = credible_upper.iter().map(|&b| b.exp()).collect();
+        let mut posterior_mean = Vec::with_capacity(n_vars);
+        let mut posterior_sd = Vec::with_capacity(n_vars);
+        let mut credible_lower = Vec::with_capacity(n_vars);
+        let mut credible_upper = Vec::with_capacity(n_vars);
+        for (mean, sd, lo, hi) in stats {
+            posterior_mean.push(mean);
+            posterior_sd.push(sd);
+            credible_lower.push(lo);
+            credible_upper.push(hi);
+        }
 
-    let rhat = compute_rhat(&chain_samples, n_vars);
-    let n_eff = compute_n_eff(&chain_samples, n_vars);
+        let hazard_ratio_mean: Vec<f64> = posterior_mean.iter().map(|&b| b.exp()).collect();
+        let hazard_ratio_lower: Vec<f64> = credible_lower.iter().map(|&b| b.exp()).collect();
+        let hazard_ratio_upper: Vec<f64> = credible_upper.iter().map(|&b| b.exp()).collect();
 
-    let mean_log_post = all_log_post.iter().sum::<f64>() / n_total as f64;
-    let var_log_post = all_log_post
-        .iter()
-        .map(|&lp| (lp - mean_log_post).powi(2))
-        .sum::<f64>()
-        / n_total as f64;
-    let waic = -2.0 * mean_log_post + 2.0 * var_log_post;
-    let loo = waic;
+        let mean_log_post = all_log_post.iter().sum::<f64>() / n_total as f64;
+        let var_log_post = all_log_post
+            .iter()
+            .map(|&lp| (lp - mean_log_post).powi(2))
+            .sum::<f64>()
+            / n_total as f64;
+        let waic = -2.0 * mean_log_post + 2.0 * var_log_post;
+        let loo = waic;
 
-    Ok(BayesianCoxResult {
-        posterior_mean,
-        posterior_sd,
-        credible_lower,
-        credible_upper,
-        hazard_ratio_mean,
-        hazard_ratio_lower,
-        hazard_ratio_upper,
-        samples: all_samples,
-        log_posterior: all_log_post,
-        waic,
-        loo,
-        rhat,
-        n_eff,
-    })
+        BayesianCoxResult {
+            posterior_mean,
+            posterior_sd,
+            credible_lower,
+            credible_upper,
+            hazard_ratio_mean,
+            hazard_ratio_lower,
+            hazard_ratio_upper,
+            samples: all_samples,
+            log_posterior: all_log_post,
+            waic,
+            loo,
+            rhat,
+            n_eff,
+        }
+    }))
 }
 
 #[pyfunction]
@@ -535,68 +724,58 @@ pub fn bayesian_cox_predict_survival(
 ) -> PyResult<SurvivalCurveSummary> {
     let n_times = time_points.len();
     let n_samples = result.samples.len().min(500);
+    let samples = &result.samples;
 
-    let sample_indices: Vec<usize> = {
-        let step = result.samples.len() / n_samples;
-        (0..n_samples).map(|i| i * step).collect()
-    };
+    Ok(crate::bayesian::detach_gil(|| {
+        let step = samples.len() / n_samples;
+        let lower_idx = (n_samples as f64 * 0.025) as usize;
+        let upper_idx = (n_samples as f64 * 0.975) as usize;
 
-    let all_survival: Vec<Vec<Vec<f64>>> = (0..n_new)
-        .into_par_iter()
-        .map(|i| {
-            let x_row: Vec<f64> = (0..n_vars).map(|j| x_new[i * n_vars + j]).collect();
+        // Flatten subsampled beta matrix for cache-friendly inner loop.
+        let p_eff = samples.first().map(|b| b.len().min(n_vars)).unwrap_or(0);
+        let mut beta_sub = Vec::with_capacity(n_samples * p_eff);
+        for s in 0..n_samples {
+            beta_sub.extend_from_slice(&samples[s * step][..p_eff]);
+        }
 
-            sample_indices
-                .iter()
-                .map(|&s_idx| {
-                    let beta = &result.samples[s_idx];
-                    let mut eta = 0.0;
-                    for (j, &b) in beta.iter().enumerate() {
-                        if j < n_vars {
-                            eta += x_row[j] * b;
-                        }
-                    }
-                    let risk = eta.exp();
+        // Since S(t) = exp(-H_0(t) * risk) is monotone decreasing in risk for H_0(t) >= 0
+        // (and monotone increasing for H_0(t) < 0), survival quantiles map directly to order
+        // statistics of `risk`.
+        let bh = &baseline_hazard[..n_times];
+        let any_neg_h = bh.iter().any(|&h| h < 0.0);
 
-                    baseline_hazard.iter().map(|&h| (-h * risk).exp()).collect()
-                })
-                .collect()
-        })
-        .collect();
+        let eval_subject = |i: usize| {
+            let x_row = &x_new[i * n_vars..(i + 1) * n_vars];
+            let mut risks = Vec::with_capacity(n_samples);
+            for s in 0..n_samples {
+                let b = &beta_sub[s * p_eff..(s + 1) * p_eff];
+                let mut eta = 0.0;
+                for j in 0..p_eff {
+                    eta += x_row[j] * b[j];
+                }
+                risks.push(eta.exp());
+            }
+            exp_survival_curve_summary(&mut risks, bh, lower_idx, upper_idx, any_neg_h)
+        };
 
-    let survival_mean: Vec<Vec<f64>> = (0..n_new)
-        .map(|i| {
-            (0..n_times)
-                .map(|t| all_survival[i].iter().map(|s| s[t]).sum::<f64>() / n_samples as f64)
-                .collect()
-        })
-        .collect();
+        let per_subject: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> =
+            if n_new > 1 && n_new * n_samples * n_times.max(1) >= 16384 {
+                (0..n_new).into_par_iter().map(eval_subject).collect()
+            } else {
+                (0..n_new).map(eval_subject).collect()
+            };
 
-    let survival_lower: Vec<Vec<f64>> = (0..n_new)
-        .map(|i| {
-            (0..n_times)
-                .map(|t| {
-                    let mut vals: Vec<f64> = all_survival[i].iter().map(|s| s[t]).collect();
-                    vals.sort_by(f64::total_cmp);
-                    vals[(n_samples as f64 * 0.025) as usize]
-                })
-                .collect()
-        })
-        .collect();
+        let mut survival_mean = Vec::with_capacity(n_new);
+        let mut survival_lower = Vec::with_capacity(n_new);
+        let mut survival_upper = Vec::with_capacity(n_new);
+        for (m, l, u) in per_subject {
+            survival_mean.push(m);
+            survival_lower.push(l);
+            survival_upper.push(u);
+        }
 
-    let survival_upper: Vec<Vec<f64>> = (0..n_new)
-        .map(|i| {
-            (0..n_times)
-                .map(|t| {
-                    let mut vals: Vec<f64> = all_survival[i].iter().map(|s| s[t]).collect();
-                    vals.sort_by(f64::total_cmp);
-                    vals[(n_samples as f64 * 0.975) as usize]
-                })
-                .collect()
-        })
-        .collect();
-
-    Ok((survival_mean, survival_lower, survival_upper))
+        (survival_mean, survival_lower, survival_upper)
+    }))
 }
 
 #[cfg(test)]
@@ -840,5 +1019,55 @@ mod tests {
         assert!(result.waic.is_finite());
         assert!(result.loo.is_finite());
         assert!((result.waic - result.loo).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_bayesian_cox_predict_negative_baseline_hazard_quantiles() {
+        let n = 40usize;
+        let samples: Vec<Vec<f64>> = (0..n)
+            .map(|s| vec![-0.8 + 0.045 * s as f64, 0.3 - 0.02 * s as f64])
+            .collect();
+        let dummy = BayesianCoxResult {
+            posterior_mean: vec![0.0; 2],
+            posterior_sd: vec![1.0; 2],
+            credible_lower: vec![-1.0; 2],
+            credible_upper: vec![1.0; 2],
+            hazard_ratio_mean: vec![1.0; 2],
+            hazard_ratio_lower: vec![0.5; 2],
+            hazard_ratio_upper: vec![2.0; 2],
+            samples: samples.clone(),
+            log_posterior: vec![0.0; n],
+            waic: 0.0,
+            loo: 0.0,
+            rhat: vec![1.0; 2],
+            n_eff: vec![40.0; 2],
+        };
+        let x_new = vec![0.7, -0.4, -1.1, 0.9];
+        let bh = vec![-0.25, -0.05, 0.0, 0.05, 0.25];
+        let (m, l, u) = bayesian_cox_predict_survival(
+            &dummy,
+            x_new.clone(),
+            2,
+            2,
+            bh.clone(),
+            vec![1.0, 2.0, 3.0, 4.0, 5.0],
+        )
+        .unwrap();
+        let (lo_i, hi_i) = ((n as f64 * 0.025) as usize, (n as f64 * 0.975) as usize);
+        for i in 0..2 {
+            for (t, &h) in bh.iter().enumerate() {
+                let mut vals: Vec<f64> = samples
+                    .iter()
+                    .map(|b| (-h * (x_new[i * 2] * b[0] + x_new[i * 2 + 1] * b[1]).exp()).exp())
+                    .collect();
+                let em = vals.iter().sum::<f64>() / n as f64;
+                vals.sort_by(f64::total_cmp);
+                assert!(
+                    (m[i][t] - em).abs() < 1e-12
+                        && (l[i][t] - vals[lo_i]).abs() < 1e-12
+                        && (u[i][t] - vals[hi_i.min(n - 1)]).abs() < 1e-12
+                );
+            }
+        }
     }
 }

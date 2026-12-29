@@ -7,10 +7,9 @@ use super::config_validation::{
 use super::input_validation::{
     validate_prediction_input, validate_training_shape, validate_training_values,
 };
+use super::utils::detach_gil;
 
-type SplitCandidate = (usize, f64, Vec<usize>, Vec<usize>);
 type TreeWithOob = (TreeNode, Vec<usize>);
-type OobPrediction = (usize, Vec<f64>);
 
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
@@ -215,83 +214,126 @@ struct TreeNode {
     left: Option<Box<TreeNode>>,
     right: Option<Box<TreeNode>>,
     chf: Vec<f64>,
+    leaf_risk: f64,
+}
+
+#[derive(Default)]
+struct TreeScratch {
+    candidate_vars: Vec<usize>,
+    pairs: Vec<(f64, i32)>,
+    unique_vals: Vec<f64>,
+    prefix_count: Vec<usize>,
+    prefix_deaths: Vec<i64>,
+    leaf_events: Vec<(i64, u8)>,
 }
 
 impl TreeNode {
-    fn new_leaf(times: &[f64], status: &[i32], all_times: &[f64]) -> Self {
-        let chf = compute_nelson_aalen(times, status, all_times);
+    fn new_leaf_from_indices(
+        data: &SurvivalForestData<'_>,
+        indices: &[usize],
+        all_time_keys: &[i64],
+        leaf_events: &mut Vec<(i64, u8)>,
+    ) -> Self {
+        let chf = compute_nelson_aalen_from_indices(
+            data.time,
+            data.status,
+            indices,
+            all_time_keys,
+            leaf_events,
+        );
+        let leaf_risk = chf.last().copied().unwrap_or(0.0);
         TreeNode {
             split_var: None,
             split_value: None,
             left: None,
             right: None,
             chf,
+            leaf_risk,
         }
     }
 }
 
-fn compute_nelson_aalen(times: &[f64], status: &[i32], all_times: &[f64]) -> Vec<f64> {
-    if times.is_empty() {
-        return vec![0.0; all_times.len()];
+fn compute_nelson_aalen_from_events(
+    leaf_events: &mut [(i64, u8)],
+    all_time_keys: &[i64],
+) -> Vec<f64> {
+    if leaf_events.is_empty() {
+        return vec![0.0; all_time_keys.len()];
     }
 
-    let mut events: std::collections::HashMap<i64, (f64, f64)> = std::collections::HashMap::new();
+    leaf_events.sort_unstable_by_key(|&(k, _)| k);
 
-    for (i, &t) in times.iter().enumerate() {
-        let key = (t * 1e6) as i64;
-        let entry = events.entry(key).or_insert((0.0, 0.0));
-        entry.1 += 1.0;
-        if status[i] == 1 {
-            entry.0 += 1.0;
-        }
-    }
-
-    let n = times.len() as f64;
-    let mut sorted_keys: Vec<i64> = events.keys().copied().collect();
-    sorted_keys.sort();
-
-    let mut chf = Vec::with_capacity(all_times.len());
+    let mut chf = Vec::with_capacity(all_time_keys.len());
     let mut cum_haz = 0.0;
-    let mut at_risk = n;
+    let mut at_risk = leaf_events.len() as f64;
+    let mut pos = 0usize;
+    let len = leaf_events.len();
 
-    let mut event_idx = 0;
-
-    for &t in all_times {
-        let t_key = (t * 1e6) as i64;
-
-        while event_idx < sorted_keys.len() && sorted_keys[event_idx] <= t_key {
-            let key = sorted_keys[event_idx];
-            if let Some(&(d, n_i)) = events.get(&key) {
-                if at_risk > 0.0 {
-                    cum_haz += d / at_risk;
-                }
-                at_risk -= n_i;
+    for &t_key in all_time_keys {
+        while pos < len && leaf_events[pos].0 <= t_key {
+            let key = leaf_events[pos].0;
+            let mut d = 0usize;
+            let mut n_i = 0usize;
+            while pos < len && leaf_events[pos].0 == key {
+                d += leaf_events[pos].1 as usize;
+                n_i += 1;
+                pos += 1;
             }
-            event_idx += 1;
+            if at_risk > 0.0 {
+                cum_haz += d as f64 / at_risk;
+            }
+            at_risk -= n_i as f64;
         }
-
         chf.push(cum_haz);
     }
 
     chf
 }
 
-fn log_rank_split_score(
-    times_left: &[f64],
-    status_left: &[i32],
-    times_right: &[f64],
-    status_right: &[i32],
-) -> f64 {
-    if times_left.is_empty() || times_right.is_empty() {
+fn compute_nelson_aalen_from_indices(
+    times: &[f64],
+    status: &[i32],
+    indices: &[usize],
+    all_time_keys: &[i64],
+    leaf_events: &mut Vec<(i64, u8)>,
+) -> Vec<f64> {
+    if indices.is_empty() {
+        return vec![0.0; all_time_keys.len()];
+    }
+    leaf_events.clear();
+    leaf_events.reserve(indices.len());
+    for &i in indices {
+        leaf_events.push(((times[i] * 1e6) as i64, u8::from(status[i] == 1)));
+    }
+    compute_nelson_aalen_from_events(leaf_events, all_time_keys)
+}
+
+#[cfg(test)]
+fn compute_nelson_aalen(times: &[f64], status: &[i32], all_times: &[f64]) -> Vec<f64> {
+    if times.is_empty() {
+        return vec![0.0; all_times.len()];
+    }
+    let all_time_keys: Vec<i64> = all_times.iter().map(|&t| (t * 1e6) as i64).collect();
+    let mut leaf_events: Vec<(i64, u8)> = times
+        .iter()
+        .zip(status.iter())
+        .map(|(&t, &s)| ((t * 1e6) as i64, u8::from(s == 1)))
+        .collect();
+    compute_nelson_aalen_from_events(&mut leaf_events, &all_time_keys)
+}
+
+#[inline]
+fn log_rank_split_score_counts(n_left: usize, d_left: i64, n_right: usize, d_right: i64) -> f64 {
+    if n_left == 0 || n_right == 0 {
         return f64::NEG_INFINITY;
     }
 
-    let n_left = times_left.len() as f64;
-    let n_right = times_right.len() as f64;
+    let n_left = n_left as f64;
+    let n_right = n_right as f64;
     let n_total = n_left + n_right;
 
-    let d_left: f64 = status_left.iter().map(|&s| s as f64).sum();
-    let d_right: f64 = status_right.iter().map(|&s| s as f64).sum();
+    let d_left = d_left as f64;
+    let d_right = d_right as f64;
     let d_total = d_left + d_right;
 
     if d_total == 0.0 {
@@ -310,6 +352,25 @@ fn log_rank_split_score(
     (d_left - expected_left).powi(2) / variance
 }
 
+#[inline]
+fn partition_indices_in_place(
+    indices: &mut [usize],
+    x: &[f64],
+    n_vars: usize,
+    var: usize,
+    split_val: f64,
+) -> usize {
+    let mut write = 0usize;
+    for read in 0..indices.len() {
+        let obs = indices[read];
+        if x[obs * n_vars + var] <= split_val {
+            indices.swap(write, read);
+            write += 1;
+        }
+    }
+    write
+}
+
 fn find_best_split(
     data: &SurvivalForestData<'_>,
     indices: &[usize],
@@ -317,78 +378,104 @@ fn find_best_split(
     min_node_size: usize,
     n_random_splits: usize,
     rng: &mut crate::internal::rng::Rng,
-    split_rule: &SplitRule,
-) -> Option<SplitCandidate> {
-    if indices.len() / 2 < min_node_size {
+    _split_rule: &SplitRule,
+    scratch: &mut TreeScratch,
+) -> Option<(usize, f64)> {
+    let n_total = indices.len();
+    if n_total / 2 < min_node_size || data.n_vars == 0 {
         return None;
     }
 
-    let mut candidate_vars: Vec<usize> = (0..data.n_vars).collect();
-    for i in (1..candidate_vars.len()).rev() {
+    scratch.candidate_vars.clear();
+    scratch.candidate_vars.extend(0..data.n_vars);
+    for i in (1..scratch.candidate_vars.len()).rev() {
         let j = rng.usize(0..=i);
-        candidate_vars.swap(i, j);
+        scratch.candidate_vars.swap(i, j);
     }
-    candidate_vars.truncate(mtry);
+    scratch.candidate_vars.truncate(mtry);
 
     let mut best_score = f64::NEG_INFINITY;
-    let mut best_split: Option<SplitCandidate> = None;
+    let mut best_split: Option<(usize, f64)> = None;
+    let n_candidates = scratch.candidate_vars.len();
 
-    for &var in &candidate_vars {
-        let mut values: Vec<f64> = indices
-            .iter()
-            .map(|&i| data.x[i * data.n_vars + var])
-            .collect();
-        values.sort_by(f64::total_cmp);
-        values.dedup();
+    for c_idx in 0..n_candidates {
+        let var = scratch.candidate_vars[c_idx];
 
-        if values.len() < 2 {
-            continue;
+        scratch.pairs.clear();
+        scratch.pairs.reserve(n_total);
+        for &i in indices {
+            scratch
+                .pairs
+                .push((data.x[i * data.n_vars + var], data.status[i]));
+        }
+        scratch.pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+        scratch.unique_vals.clear();
+        scratch.prefix_count.clear();
+        scratch.prefix_deaths.clear();
+
+        let mut running_count = 0usize;
+        let mut running_deaths = 0i64;
+        for &(val, st) in &scratch.pairs {
+            running_count += 1;
+            running_deaths += st as i64;
+            if let Some(&last_val) = scratch.unique_vals.last()
+                && last_val == val
+            {
+                *scratch.prefix_count.last_mut().unwrap() = running_count;
+                *scratch.prefix_deaths.last_mut().unwrap() = running_deaths;
+            } else {
+                scratch.unique_vals.push(val);
+                scratch.prefix_count.push(running_count);
+                scratch.prefix_deaths.push(running_deaths);
+            }
         }
 
-        let split_candidates: Vec<f64> = if values.len() <= n_random_splits {
-            (0..values.len() - 1)
-                .map(|i| (values[i] + values[i + 1]) / 2.0)
-                .collect()
-        } else {
-            (0..n_random_splits)
-                .map(|_| {
-                    let idx = rng.usize(0..values.len() - 1);
-                    (values[idx] + values[idx + 1]) / 2.0
-                })
-                .collect()
-        };
+        let n_unique = scratch.unique_vals.len();
+        if n_unique < 2 {
+            continue;
+        }
+        let d_total = running_deaths;
 
-        for &split_value in &split_candidates {
-            let left_idx: Vec<usize> = indices
-                .iter()
-                .filter(|&&i| data.x[i * data.n_vars + var] <= split_value)
-                .copied()
-                .collect();
-            let right_idx: Vec<usize> = indices
-                .iter()
-                .filter(|&&i| data.x[i * data.n_vars + var] > split_value)
-                .copied()
-                .collect();
+        let eval_candidate =
+            |idx: usize, best_score: &mut f64, best_split: &mut Option<(usize, f64)>| {
+                let v_lo = scratch.unique_vals[idx];
+                let v_hi = scratch.unique_vals[idx + 1];
+                let split_value = (v_lo + v_hi) / 2.0;
 
-            if left_idx.len() < min_node_size || right_idx.len() < min_node_size {
-                continue;
-            }
+                let (n_left, d_left) = if v_lo <= split_value && split_value < v_hi {
+                    (scratch.prefix_count[idx], scratch.prefix_deaths[idx])
+                } else {
+                    let k = scratch.unique_vals.partition_point(|&v| v <= split_value);
+                    if k == 0 {
+                        (0, 0)
+                    } else {
+                        (scratch.prefix_count[k - 1], scratch.prefix_deaths[k - 1])
+                    }
+                };
 
-            let times_left: Vec<f64> = left_idx.iter().map(|&i| data.time[i]).collect();
-            let status_left: Vec<i32> = left_idx.iter().map(|&i| data.status[i]).collect();
-            let times_right: Vec<f64> = right_idx.iter().map(|&i| data.time[i]).collect();
-            let status_right: Vec<i32> = right_idx.iter().map(|&i| data.status[i]).collect();
-
-            let score = match split_rule {
-                SplitRule::LogRank | SplitRule::LogRankScore => {
-                    log_rank_split_score(&times_left, &status_left, &times_right, &status_right)
+                let n_right = n_total - n_left;
+                if n_left < min_node_size || n_right < min_node_size {
+                    return;
                 }
-                _ => log_rank_split_score(&times_left, &status_left, &times_right, &status_right),
+
+                let d_right = d_total - d_left;
+                let score = log_rank_split_score_counts(n_left, d_left, n_right, d_right);
+
+                if score > *best_score {
+                    *best_score = score;
+                    *best_split = Some((var, split_value));
+                }
             };
 
-            if score > best_score {
-                best_score = score;
-                best_split = Some((var, split_value, left_idx, right_idx));
+        if n_unique <= n_random_splits {
+            for idx in 0..n_unique - 1 {
+                eval_candidate(idx, &mut best_score, &mut best_split);
+            }
+        } else {
+            for _ in 0..n_random_splits {
+                let idx = rng.usize(0..n_unique - 1);
+                eval_candidate(idx, &mut best_score, &mut best_split);
             }
         }
     }
@@ -398,23 +485,31 @@ fn find_best_split(
 
 fn build_tree(
     data: &SurvivalForestData<'_>,
-    indices: &[usize],
-    all_times: &[f64],
+    indices: &mut [usize],
+    all_time_keys: &[i64],
     config: &SurvivalForestConfig,
     depth: usize,
     rng: &mut crate::internal::rng::Rng,
+    scratch: &mut TreeScratch,
 ) -> TreeNode {
-    let node_times: Vec<f64> = indices.iter().map(|&i| data.time[i]).collect();
-    let node_status: Vec<i32> = indices.iter().map(|&i| data.status[i]).collect();
-
     if indices.len() / 2 < config.min_node_size {
-        return TreeNode::new_leaf(&node_times, &node_status, all_times);
+        return TreeNode::new_leaf_from_indices(
+            data,
+            indices,
+            all_time_keys,
+            &mut scratch.leaf_events,
+        );
     }
 
     if let Some(max_d) = config.max_depth
         && depth >= max_d
     {
-        return TreeNode::new_leaf(&node_times, &node_status, all_times);
+        return TreeNode::new_leaf_from_indices(
+            data,
+            indices,
+            all_time_keys,
+            &mut scratch.leaf_events,
+        );
     }
 
     let mtry = config
@@ -430,41 +525,101 @@ fn build_tree(
         config.n_random_splits,
         rng,
         &config.split_rule,
+        scratch,
     );
 
     match best_split {
-        Some((split_var, split_value, left_idx, right_idx)) => {
-            let left_child = build_tree(data, &left_idx, all_times, config, depth + 1, rng);
-            let right_child = build_tree(data, &right_idx, all_times, config, depth + 1, rng);
-
-            let chf = compute_nelson_aalen(&node_times, &node_status, all_times);
+        Some((split_var, split_value)) => {
+            let split_pos =
+                partition_indices_in_place(indices, data.x, data.n_vars, split_var, split_value);
+            let (left_idx, right_idx) = indices.split_at_mut(split_pos);
+            let left_child = build_tree(
+                data,
+                left_idx,
+                all_time_keys,
+                config,
+                depth + 1,
+                rng,
+                scratch,
+            );
+            let right_child = build_tree(
+                data,
+                right_idx,
+                all_time_keys,
+                config,
+                depth + 1,
+                rng,
+                scratch,
+            );
 
             TreeNode {
                 split_var: Some(split_var),
                 split_value: Some(split_value),
                 left: Some(Box::new(left_child)),
                 right: Some(Box::new(right_child)),
-                chf,
+                chf: Vec::new(),
+                leaf_risk: 0.0,
             }
         }
-        None => TreeNode::new_leaf(&node_times, &node_status, all_times),
+        None => {
+            TreeNode::new_leaf_from_indices(data, indices, all_time_keys, &mut scratch.leaf_events)
+        }
     }
 }
 
-fn predict_tree<'a>(node: &'a TreeNode, x_row: &[f64]) -> &'a [f64] {
-    match (&node.split_var, &node.split_value) {
-        (Some(var), Some(val)) => {
-            if x_row[*var] <= *val {
-                if let Some(ref left) = node.left {
-                    return predict_tree(left, x_row);
-                }
-            } else if let Some(ref right) = node.right {
-                return predict_tree(right, x_row);
+#[inline]
+fn predict_tree_leaf<'a>(mut node: &'a TreeNode, x_row: &[f64]) -> &'a TreeNode {
+    while let (Some(var), Some(val)) = (node.split_var, node.split_value) {
+        if x_row[var] <= val {
+            if let Some(ref left) = node.left {
+                node = left;
+                continue;
             }
-            &node.chf
+        } else if let Some(ref right) = node.right {
+            node = right;
+            continue;
         }
-        _ => &node.chf,
+        break;
     }
+    node
+}
+
+#[inline]
+fn predict_tree<'a>(node: &'a TreeNode, x_row: &[f64]) -> &'a [f64] {
+    &predict_tree_leaf(node, x_row).chf
+}
+
+#[inline]
+fn predict_tree_risk(node: &TreeNode, x_row: &[f64]) -> f64 {
+    predict_tree_leaf(node, x_row).leaf_risk
+}
+
+#[inline]
+fn predict_tree_risk_permuted(
+    mut node: &TreeNode,
+    x: &[f64],
+    row_offset: usize,
+    perm_row_offset: usize,
+    perm_var: usize,
+) -> f64 {
+    while let (Some(var), Some(val)) = (node.split_var, node.split_value) {
+        let feat_val = if var == perm_var {
+            x[perm_row_offset + var]
+        } else {
+            x[row_offset + var]
+        };
+        if feat_val <= val {
+            if let Some(ref left) = node.left {
+                node = left;
+                continue;
+            }
+        } else if let Some(ref right) = node.right {
+            node = right;
+            continue;
+        }
+        break;
+    }
+    node.leaf_risk
 }
 
 fn fit_survival_forest_inner(
@@ -474,6 +629,7 @@ fn fit_survival_forest_inner(
     let mut unique_times: Vec<f64> = data.time.to_vec();
     unique_times.sort_by(f64::total_cmp);
     unique_times.dedup();
+    let all_time_keys: Vec<i64> = unique_times.iter().map(|&t| (t * 1e6) as i64).collect();
 
     let sample_size = (data.n_obs as f64 * config.sample_fraction).ceil() as usize;
 
@@ -481,7 +637,7 @@ fn fit_survival_forest_inner(
 
     let results: Vec<TreeWithOob> = (0..config.n_trees)
         .into_par_iter()
-        .map(|tree_idx| {
+        .map_init(TreeScratch::default, |scratch, tree_idx| {
             let mut rng =
                 crate::internal::rng::Rng::with_seed(base_seed.wrapping_add(tree_idx as u64));
 
@@ -496,7 +652,15 @@ fn fit_survival_forest_inner(
 
             let oob: Vec<usize> = (0..data.n_obs).filter(|&i| !in_bag[i]).collect();
 
-            let tree = build_tree(data, &bootstrap_indices, &unique_times, config, 0, &mut rng);
+            let tree = build_tree(
+                data,
+                &mut bootstrap_indices,
+                &all_time_keys,
+                config,
+                0,
+                &mut rng,
+                scratch,
+            );
 
             (tree, oob)
         })
@@ -504,13 +668,14 @@ fn fit_survival_forest_inner(
 
     let (trees, oob_indices): (Vec<TreeNode>, Vec<Vec<usize>>) = results.into_iter().unzip();
 
-    let oob_error = if config.oob_error {
-        Some(compute_oob_error(&trees, &oob_indices, data))
-    } else {
-        None
-    };
+    let mut time_order_desc: Vec<usize> = (0..data.n_obs).collect();
+    time_order_desc.sort_unstable_by(|&a, &b| data.time[b].total_cmp(&data.time[a]));
 
-    let variable_importance = compute_variable_importance(&trees, &oob_indices, data);
+    let base_oob_error = compute_oob_error_with_order(&trees, &oob_indices, data, &time_order_desc);
+    let oob_error = config.oob_error.then_some(base_oob_error);
+
+    let variable_importance =
+        compute_variable_importance(&trees, &oob_indices, data, &time_order_desc, base_oob_error);
 
     SurvivalForest {
         trees,
@@ -543,6 +708,16 @@ impl SurvivalForest {
             let data = SurvivalForestData::from(&input);
             fit_survival_forest_inner(&data, &config)
         })
+    }
+
+    #[inline]
+    fn accumulate_tree_chf(&self, x_row: &[f64], dst: &mut [f64]) {
+        dst.fill(0.0);
+        for tree in &self.trees {
+            for (slot, &val) in dst.iter_mut().zip(predict_tree(tree, x_row).iter()) {
+                *slot += val;
+            }
+        }
     }
 }
 
@@ -583,59 +758,66 @@ impl SurvivalForest {
         n_new: usize,
     ) -> PyResult<Vec<Vec<f64>>> {
         validate_prediction_input(&x_new, n_new, self.n_vars)?;
-
         let n_times = self.unique_times.len();
-        let n_trees = self.trees.len() as f64;
-        let n_vars = self.n_vars;
-
-        let predictions: Vec<Vec<f64>> = (0..n_new)
-            .into_par_iter()
-            .map(|i| {
-                let x_row = &x_new[i * n_vars..(i + 1) * n_vars];
-
-                let mut avg_chf = vec![0.0; n_times];
-                for tree in &self.trees {
-                    let pred = predict_tree(tree, x_row);
-                    for (t, &val) in pred.iter().enumerate() {
-                        if t < n_times {
-                            avg_chf[t] += val;
-                        }
+        let inv_n_trees = 1.0 / self.trees.len() as f64;
+        Ok(detach_gil(|| {
+            (0..n_new)
+                .into_par_iter()
+                .map(|i| {
+                    let mut avg_chf = vec![0.0; n_times];
+                    self.accumulate_tree_chf(
+                        &x_new[i * self.n_vars..(i + 1) * self.n_vars],
+                        &mut avg_chf,
+                    );
+                    for val in &mut avg_chf {
+                        *val *= inv_n_trees;
                     }
-                }
-
-                for val in &mut avg_chf {
-                    *val /= n_trees;
-                }
-
-                avg_chf
-            })
-            .collect();
-
-        Ok(predictions)
+                    avg_chf
+                })
+                .collect()
+        }))
     }
 
     #[pyo3(signature = (x_new, n_new))]
     pub fn predict_survival(&self, x_new: Vec<f64>, n_new: usize) -> PyResult<Vec<Vec<f64>>> {
-        let chf = self.predict_cumulative_hazard(x_new, n_new)?;
-
-        let survival: Vec<Vec<f64>> = chf
-            .into_iter()
-            .map(|h| h.into_iter().map(|val| (-val).exp()).collect())
-            .collect();
-
-        Ok(survival)
+        validate_prediction_input(&x_new, n_new, self.n_vars)?;
+        let n_times = self.unique_times.len();
+        let inv_n_trees = 1.0 / self.trees.len() as f64;
+        Ok(detach_gil(|| {
+            (0..n_new)
+                .into_par_iter()
+                .map(|i| {
+                    let mut curve = vec![0.0; n_times];
+                    self.accumulate_tree_chf(
+                        &x_new[i * self.n_vars..(i + 1) * self.n_vars],
+                        &mut curve,
+                    );
+                    for val in &mut curve {
+                        *val = (-(*val * inv_n_trees)).exp();
+                    }
+                    curve
+                })
+                .collect()
+        }))
     }
 
     #[pyo3(signature = (x_new, n_new))]
     pub fn predict_risk(&self, x_new: Vec<f64>, n_new: usize) -> PyResult<Vec<f64>> {
-        let chf = self.predict_cumulative_hazard(x_new, n_new)?;
-
-        let risk: Vec<f64> = chf
-            .into_iter()
-            .map(|h| h.last().copied().unwrap_or(0.0))
-            .collect();
-
-        Ok(risk)
+        validate_prediction_input(&x_new, n_new, self.n_vars)?;
+        let inv_n_trees = 1.0 / self.trees.len() as f64;
+        Ok(detach_gil(|| {
+            (0..n_new)
+                .into_par_iter()
+                .map(|i| {
+                    let x_row = &x_new[i * self.n_vars..(i + 1) * self.n_vars];
+                    self.trees
+                        .iter()
+                        .map(|tree| predict_tree_risk(tree, x_row))
+                        .sum::<f64>()
+                        * inv_n_trees
+                })
+                .collect()
+        }))
     }
 
     #[getter]
@@ -660,22 +842,30 @@ impl SurvivalForest {
                 "percentile must be between 0 and 1",
             ));
         }
+        validate_prediction_input(&x_new, n_new, self.n_vars)?;
 
-        let survival = self.predict_survival(x_new, n_new)?;
+        let n_times = self.unique_times.len();
+        let inv_n_trees = 1.0 / self.trees.len() as f64;
 
-        let times: Vec<Option<f64>> = survival
-            .par_iter()
-            .map(|surv| {
-                for (i, &s) in surv.iter().enumerate() {
-                    if s <= percentile && i < self.unique_times.len() {
-                        return Some(self.unique_times[i]);
-                    }
-                }
-                None
-            })
-            .collect();
-
-        Ok(times)
+        Ok(detach_gil(|| {
+            (0..n_new)
+                .into_par_iter()
+                .map_init(
+                    || vec![0.0f64; n_times],
+                    |avg_chf, i| {
+                        self.accumulate_tree_chf(
+                            &x_new[i * self.n_vars..(i + 1) * self.n_vars],
+                            avg_chf,
+                        );
+                        avg_chf
+                            .iter()
+                            .enumerate()
+                            .find(|&(_, &h_sum)| (-(h_sum * inv_n_trees)).exp() <= percentile)
+                            .map(|(t_idx, _)| self.unique_times[t_idx])
+                    },
+                )
+                .collect()
+        }))
     }
 
     #[pyo3(signature = (x_new, n_new))]
@@ -688,81 +878,81 @@ impl SurvivalForest {
     }
 }
 
-fn compute_oob_error(
-    trees: &[TreeNode],
-    oob_indices: &[Vec<usize>],
-    data: &SurvivalForestData<'_>,
+#[inline]
+fn fenwick_add(bit: &mut [u32], mut idx: usize, delta: u32) {
+    let n = bit.len();
+    while idx < n {
+        bit[idx] += delta;
+        idx += idx & idx.wrapping_neg();
+    }
+}
+
+#[inline]
+fn fenwick_sum(bit: &[u32], mut idx: usize) -> u32 {
+    let mut sum = 0u32;
+    while idx > 0 {
+        sum += bit[idx];
+        idx &= idx - 1;
+    }
+    sum
+}
+
+fn concordance_error_fenwick(
+    time: &[f64],
+    status: &[i32],
+    risk_scores: &[f64],
+    oob_count: &[usize],
+    time_order_desc: &[usize],
 ) -> f64 {
-    let n_times = trees.first().map(|t| t.chf.len()).unwrap_or(0);
-
-    let oob_results: Vec<OobPrediction> = trees
-        .par_iter()
-        .zip(oob_indices.par_iter())
-        .flat_map(|(tree, oob)| {
-            oob.iter()
-                .map(|&i| {
-                    let x_row = &data.x[i * data.n_vars..(i + 1) * data.n_vars];
-                    let pred = predict_tree(tree, x_row);
-                    (i, pred.to_vec())
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-
-    let mut oob_chf: Vec<Vec<f64>> = vec![vec![0.0; n_times]; data.n_obs];
-    let mut oob_count = vec![0usize; data.n_obs];
-
-    for (i, pred) in oob_results {
-        if oob_count[i] == 0 {
-            oob_chf[i] = pred;
-        } else {
-            for (t, &val) in pred.iter().enumerate() {
-                if t < oob_chf[i].len() {
-                    oob_chf[i][t] += val;
-                }
-            }
-        }
-        oob_count[i] += 1;
-    }
-
-    for i in 0..data.n_obs {
-        if oob_count[i] > 0 {
-            let count = oob_count[i] as f64;
-            for val in &mut oob_chf[i] {
-                *val /= count;
-            }
-        }
-    }
-
-    let risk_scores: Vec<f64> = oob_chf
+    let mut unique_risks: Vec<f64> = risk_scores
         .iter()
-        .map(|chf| chf.last().copied().unwrap_or(0.0))
+        .zip(oob_count.iter())
+        .filter_map(|(&r, &c)| (c > 0).then_some(r))
         .collect();
+    if unique_risks.len() < 2 {
+        return 0.5;
+    }
+    unique_risks.sort_unstable_by(f64::total_cmp);
+    unique_risks.dedup();
 
-    let (concordant, comparable) = (0..data.n_obs)
-        .into_par_iter()
-        .filter(|&i| oob_count[i] > 0 && data.status[i] == 1)
-        .map(|i| {
-            let risk_i = risk_scores[i];
-            let mut conc = 0.0;
-            let mut comp = 0.0;
-            for j in 0..data.n_obs {
-                if i == j || oob_count[j] == 0 {
-                    continue;
-                }
-                if data.time[i] < data.time[j] {
-                    let risk_j = risk_scores[j];
-                    comp += 1.0;
-                    if risk_i > risk_j {
-                        conc += 1.0;
-                    } else if (risk_i - risk_j).abs() < 1e-10 {
-                        conc += 0.5;
-                    }
+    let mut bit = vec![0u32; unique_risks.len() + 1];
+    let mut total_later = 0u64;
+    let mut concordant = 0.0f64;
+    let mut comparable = 0.0f64;
+
+    let n = time_order_desc.len();
+    let mut pos = 0usize;
+    while pos < n {
+        let t = time[time_order_desc[pos]];
+        let group_start = pos;
+        while pos < n && time[time_order_desc[pos]] == t {
+            pos += 1;
+        }
+        let group = &time_order_desc[group_start..pos];
+
+        if total_later > 0 {
+            for &i in group {
+                if oob_count[i] > 0 && status[i] == 1 {
+                    let risk_i = risk_scores[i];
+                    comparable += total_later as f64;
+                    let rank_lt = unique_risks.partition_point(|&r| r < risk_i);
+                    let cnt_lt = fenwick_sum(&bit, rank_lt);
+                    let rank_tie_end =
+                        unique_risks.partition_point(|&r| r <= risk_i || (r - risk_i) < 1e-10);
+                    let cnt_tie = fenwick_sum(&bit, rank_tie_end) - cnt_lt;
+                    concordant += cnt_lt as f64 + 0.5 * cnt_tie as f64;
                 }
             }
-            (conc, comp)
-        })
-        .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+        }
+
+        for &i in group {
+            if oob_count[i] > 0 {
+                let rank = unique_risks.partition_point(|&r| r < risk_scores[i]);
+                fenwick_add(&mut bit, rank + 1, 1);
+                total_later += 1;
+            }
+        }
+    }
 
     if comparable > 0.0 {
         1.0 - concordant / comparable
@@ -771,37 +961,119 @@ fn compute_oob_error(
     }
 }
 
+fn compute_oob_error_with_order(
+    trees: &[TreeNode],
+    oob_indices: &[Vec<usize>],
+    data: &SurvivalForestData<'_>,
+    time_order_desc: &[usize],
+) -> f64 {
+    let n_obs = data.n_obs;
+    let n_vars = data.n_vars;
+
+    let (mut oob_risk, oob_count) = trees
+        .par_iter()
+        .zip(oob_indices.par_iter())
+        .fold(
+            || (vec![0.0f64; n_obs], vec![0usize; n_obs]),
+            |(mut risk_acc, mut count_acc), (tree, oob)| {
+                for &i in oob {
+                    let x_row = &data.x[i * n_vars..(i + 1) * n_vars];
+                    risk_acc[i] += predict_tree_risk(tree, x_row);
+                    count_acc[i] += 1;
+                }
+                (risk_acc, count_acc)
+            },
+        )
+        .reduce(
+            || (vec![0.0f64; n_obs], vec![0usize; n_obs]),
+            |(mut risk_a, mut count_a), (risk_b, count_b)| {
+                for i in 0..n_obs {
+                    risk_a[i] += risk_b[i];
+                    count_a[i] += count_b[i];
+                }
+                (risk_a, count_a)
+            },
+        );
+
+    for i in 0..n_obs {
+        if oob_count[i] > 0 {
+            oob_risk[i] /= oob_count[i] as f64;
+        }
+    }
+
+    concordance_error_fenwick(
+        data.time,
+        data.status,
+        &oob_risk,
+        &oob_count,
+        time_order_desc,
+    )
+}
+
 fn compute_variable_importance(
     trees: &[TreeNode],
     oob_indices: &[Vec<usize>],
     data: &SurvivalForestData<'_>,
+    time_order_desc: &[usize],
+    base_error: f64,
 ) -> Vec<f64> {
-    let base_error = compute_oob_error(trees, oob_indices, data);
+    let n_obs = data.n_obs;
+    let n_vars = data.n_vars;
 
-    let importance: Vec<f64> = (0..data.n_vars)
+    let importance: Vec<f64> = (0..n_vars)
         .into_par_iter()
-        .map(|var| {
-            let mut x_permuted = data.x.to_vec();
+        .map_init(
+            || {
+                (
+                    vec![0usize; n_obs],
+                    vec![0.0f64; n_obs],
+                    vec![0usize; n_obs],
+                )
+            },
+            |(perm, oob_risk, oob_count), var| {
+                for (i, slot) in perm.iter_mut().enumerate() {
+                    *slot = i;
+                }
+                let mut rng = crate::internal::rng::Rng::with_seed(var as u64);
+                for i in (1..n_obs).rev() {
+                    let j = rng.usize(0..=i);
+                    perm.swap(i, j);
+                }
 
-            let mut rng = crate::internal::rng::Rng::with_seed(var as u64);
-            let mut perm: Vec<usize> = (0..data.n_obs).collect();
-            for i in (1..data.n_obs).rev() {
-                let j = rng.usize(0..=i);
-                perm.swap(i, j);
-            }
+                oob_risk.fill(0.0);
+                oob_count.fill(0);
 
-            for i in 0..data.n_obs {
-                x_permuted[i * data.n_vars + var] = data.x[perm[i] * data.n_vars + var];
-            }
+                for (tree, oob) in trees.iter().zip(oob_indices.iter()) {
+                    for &i in oob {
+                        let pred = predict_tree_risk_permuted(
+                            tree,
+                            data.x,
+                            i * n_vars,
+                            perm[i] * n_vars,
+                            var,
+                        );
+                        oob_risk[i] += pred;
+                        oob_count[i] += 1;
+                    }
+                }
 
-            let permuted_data = SurvivalForestData {
-                x: &x_permuted,
-                ..*data
-            };
-            let permuted_error = compute_oob_error(trees, oob_indices, &permuted_data);
+                for i in 0..n_obs {
+                    if oob_count[i] > 0 {
+                        oob_risk[i] /= oob_count[i] as f64;
+                    }
+                }
 
-            permuted_error - base_error
-        })
+                let permuted_error = concordance_error_fenwick(
+                    data.time,
+                    data.status,
+                    oob_risk,
+                    oob_count,
+                    time_order_desc,
+                );
+
+                permuted_error - base_error
+            },
+        )
         .collect();
 
     importance
@@ -865,5 +1137,52 @@ mod tests {
         };
         let forest = fit_survival_forest_inner(&data, &config);
         assert_eq!(forest.get_n_trees(), 10);
+    }
+
+    #[test]
+    fn test_concordance_error_fenwick_matches_naive_including_ties_and_large_risks() {
+        let time: Vec<f64> = vec![1.0, 2.0, 2.0, 3.0, 4.0, 4.0, 5.0, 6.0, 1.0, 7.0];
+        let status = vec![1, 1, 0, 1, 1, 1, 0, 1, 1, 0];
+        let risk = vec![
+            1e10,
+            1e10,
+            5.0,
+            5.0 + 5e-11,
+            5.0 + 2e-10,
+            5.0 - 5e-11,
+            1.0,
+            0.5,
+            2.0,
+            0.0,
+        ];
+        let oob_count = vec![3, 2, 1, 4, 0, 2, 1, 5, 3, 2];
+
+        let mut time_order_desc: Vec<usize> = (0..time.len()).collect();
+        time_order_desc.sort_unstable_by(|&a, &b| time[b].total_cmp(&time[a]));
+
+        let fast = concordance_error_fenwick(&time, &status, &risk, &oob_count, &time_order_desc);
+
+        let mut conc = 0.0;
+        let mut comp = 0.0;
+        for i in 0..time.len() {
+            if oob_count[i] == 0 || status[i] != 1 {
+                continue;
+            }
+            for j in 0..time.len() {
+                if i == j || oob_count[j] == 0 {
+                    continue;
+                }
+                if time[i] < time[j] {
+                    comp += 1.0;
+                    if risk[i] > risk[j] {
+                        conc += 1.0;
+                    } else if (risk[i] - risk[j]).abs() < 1e-10 {
+                        conc += 0.5;
+                    }
+                }
+            }
+        }
+        let naive = if comp > 0.0 { 1.0 - conc / comp } else { 0.5 };
+        assert!((fast - naive).abs() < 1e-12, "fast={fast} vs naive={naive}");
     }
 }

@@ -5,6 +5,7 @@ use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::validation::{validate_finite, validate_length, validate_non_negative};
 use ndarray::{Array2, ArrayView1};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::ops::Range;
 
 /// Below this many subject-time steps the walk stays on the calling thread.
@@ -25,27 +26,21 @@ struct Pyears3bSubjects<'a> {
     y: &'a [f64],
 }
 
-/// One subject's terms of the expected-survival (`esurv`) and weight (`wvec`) sums,
-/// one per output time it reaches. At a zero output time they are the constants
-/// R's `pyears3b` assigns instead of adding.
-struct SubjectIncrements<'a> {
-    esurv: &'a mut [f64],
-    wvec: &'a mut [f64],
-}
-
 /// R's `pyears3b` walk of one subject, entering the rate table at `start` and
 /// followed for `y`, through the output `times`; `data2` and `limits` are scratch.
-/// Returns how many output times the subject reaches.
-fn walk_subject(
+/// Calls `emit(j, output_time, esurv_term, wvec_term)` for each reached output time
+/// and returns how many output times the subject reaches.
+#[inline(always)]
+fn walk_subject_with(
     conditional: bool,
     table: &PystepTable<'_>,
     rates: &[f64],
     start: ArrayView1<'_, f64>,
     y: f64,
     times: &[f64],
-    increments: SubjectIncrements<'_>,
     data2: &mut [f64],
     limits: &mut [f64],
+    mut emit: impl FnMut(usize, f64, f64, f64),
 ) -> usize {
     for (value, &position) in data2.iter_mut().zip(start) {
         *value = position;
@@ -82,18 +77,17 @@ fn walk_subject(
             }
             etime -= dt;
         }
-        if output_time == 0.0 {
-            increments.wvec[j] = 1.0;
-            increments.esurv[j] = if conditional { 0.0 } else { 1.0 };
+        let (esurv_term, wvec_term) = if output_time == 0.0 {
+            (if conditional { 0.0 } else { 1.0 }, 1.0)
         } else if conditional {
-            increments.esurv[j] = hazard * thiscell;
-            increments.wvec[j] = thiscell;
+            (hazard * thiscell, thiscell)
         } else {
             let next = (-(cumhaz + hazard)).exp();
-            increments.esurv[j] = next * thiscell;
-            increments.wvec[j] = survival * thiscell;
+            let pair = (next * thiscell, survival * thiscell);
             survival = next;
-        }
+            pair
+        };
+        emit(j, output_time, esurv_term, wvec_term);
         cumhaz += hazard;
         time += thiscell;
         timeleft -= thiscell;
@@ -181,64 +175,89 @@ fn pyears3b_in_blocks(
     let mut nsurv = Array2::<usize>::zeros((ntime, n_groups));
 
     if n > 0 && ntime > 0 && n_groups > 0 {
-        // A minimum length no iterator reaches keeps small inputs on this thread.
         let parallel = n.saturating_mul(ntime) >= PARALLEL_WORK_THRESHOLD;
-        let min_len = if parallel { 1 } else { usize::MAX };
-        let rows_per_task = if parallel {
-            ntime.div_ceil(4 * rayon::current_num_threads())
-        } else {
-            ntime
-        };
-        let cells_per_task = rows_per_task * n_groups;
-        let block = block.clamp(1, n);
-        let mut block_esurv = vec![0.0; block * ntime];
-        let mut block_wvec = vec![0.0; block * ntime];
-        let mut reached = vec![0; block];
         let esurv_cells = esurv.as_slice_mut().expect("zeros are in standard layout");
         let wvec_cells = wvec.as_slice_mut().expect("zeros are in standard layout");
         let nsurv_cells = nsurv.as_slice_mut().expect("zeros are in standard layout");
 
-        for first in (0..n).step_by(block) {
-            let size = block.min(n - first);
-            block_esurv[..size * ntime]
-                .par_chunks_mut(ntime)
-                .zip(block_wvec[..size * ntime].par_chunks_mut(ntime))
-                .zip(reached[..size].par_iter_mut())
-                .enumerate()
-                .with_min_len(min_len)
-                .for_each_init(
-                    || (vec![0.0; edim], vec![0.0; edim]),
-                    |(data2, limits), (k, ((esurv, wvec), reached))| {
-                        *reached = walk_subject(
-                            conditional,
-                            table,
-                            rates,
-                            positions.row(first + k),
-                            y[first + k],
-                            times,
-                            SubjectIncrements { esurv, wvec },
-                            data2,
-                            limits,
-                        );
+        if !parallel {
+            let mut data2 = vec![0.0; edim];
+            let mut limits = vec![0.0; edim];
+            for i in 0..n {
+                let g = group[i];
+                walk_subject_with(
+                    conditional,
+                    table,
+                    rates,
+                    positions.row(i),
+                    y[i],
+                    times,
+                    &mut data2,
+                    &mut limits,
+                    |j, output_time, esurv_term, wvec_term| {
+                        let cell = j * n_groups + g;
+                        if output_time == 0.0 {
+                            esurv_cells[cell] = esurv_term;
+                            wvec_cells[cell] = wvec_term;
+                        } else {
+                            esurv_cells[cell] += esurv_term;
+                            wvec_cells[cell] += wvec_term;
+                        }
+                        nsurv_cells[cell] += 1;
                     },
                 );
-            let walked = BlockIncrements {
-                group: &group[first..first + size],
-                esurv: &block_esurv,
-                wvec: &block_wvec,
-                reached: &reached[..size],
-            };
-            esurv_cells
-                .par_chunks_mut(cells_per_task)
-                .zip(wvec_cells.par_chunks_mut(cells_per_task))
-                .zip(nsurv_cells.par_chunks_mut(cells_per_task))
-                .enumerate()
-                .with_min_len(min_len)
-                .for_each(|(task, ((esurv, wvec), nsurv))| {
-                    let first_row = task * rows_per_task;
-                    let rows = first_row..(first_row + rows_per_task).min(ntime);
-                    add_block(&walked, times, rows, n_groups, esurv, wvec, nsurv);
-                });
+            }
+        } else {
+            let rows_per_task = ntime.div_ceil(4 * rayon::current_num_threads());
+            let cells_per_task = rows_per_task * n_groups;
+            let block = block.clamp(1, n);
+            let mut block_esurv = vec![0.0; block * ntime];
+            let mut block_wvec = vec![0.0; block * ntime];
+            let mut reached = vec![0; block];
+
+            for first in (0..n).step_by(block) {
+                let size = block.min(n - first);
+                block_esurv[..size * ntime]
+                    .par_chunks_mut(ntime)
+                    .zip(block_wvec[..size * ntime].par_chunks_mut(ntime))
+                    .zip(reached[..size].par_iter_mut())
+                    .enumerate()
+                    .for_each_init(
+                        || (vec![0.0; edim], vec![0.0; edim]),
+                        |(data2, limits), (k, ((esurv, wvec), reached))| {
+                            *reached = walk_subject_with(
+                                conditional,
+                                table,
+                                rates,
+                                positions.row(first + k),
+                                y[first + k],
+                                times,
+                                data2,
+                                limits,
+                                |j, _, esurv_term, wvec_term| {
+                                    esurv[j] = esurv_term;
+                                    wvec[j] = wvec_term;
+                                },
+                            );
+                        },
+                    );
+                let walked = BlockIncrements {
+                    group: &group[first..first + size],
+                    esurv: &block_esurv,
+                    wvec: &block_wvec,
+                    reached: &reached[..size],
+                };
+                esurv_cells
+                    .par_chunks_mut(cells_per_task)
+                    .zip(wvec_cells.par_chunks_mut(cells_per_task))
+                    .zip(nsurv_cells.par_chunks_mut(cells_per_task))
+                    .enumerate()
+                    .for_each(|(task, ((esurv, wvec), nsurv))| {
+                        let first_row = task * rows_per_task;
+                        let rows = first_row..(first_row + rows_per_task).min(ntime);
+                        add_block(&walked, times, rows, n_groups, esurv, wvec, nsurv);
+                    });
+            }
         }
     }
 
@@ -285,9 +304,14 @@ pub fn survexp_fit(
     };
     validate_finite(times, "times")?;
     validate_non_negative(times, "times")?;
-    let mut times = times.to_vec();
-    times.sort_by(|a, b| a.total_cmp(b));
-    times.dedup();
+    let times = if times.windows(2).all(|w| w[0] < w[1]) {
+        times.to_vec()
+    } else {
+        let mut sorted = times.to_vec();
+        sorted.sort_unstable_by(|a, b| a.total_cmp(b));
+        sorted.dedup();
+        sorted
+    };
     if times.is_empty() {
         return Err(SurvivalError::invalid_input("times must not be empty"));
     }
@@ -295,17 +319,26 @@ pub fn survexp_fit(
         .checked_mul(times.len())
         .filter(|&cells| cells <= isize::MAX as usize / size_of::<f64>())
         .ok_or_else(|| SurvivalError::invalid_input("group codes exceed addressable memory"))?;
-    let y = match y {
+    let y: Cow<'_, [f64]> = match y {
         Some(values) => {
             validate_length(n, values.len(), "y")?;
             validate_finite(values, "y")?;
-            values.to_vec()
+            Cow::Borrowed(values)
         }
-        None => vec![times[times.len() - 1]; n],
+        None => Cow::Owned(vec![times[times.len() - 1]; n]),
     };
 
-    let mut positions = positions.clone();
-    align_us_year_axis_validated(ratetable, &mut positions)?;
+    let aligned_positions;
+    let positions_ref = if ratetable.us_year_dimension().is_some() {
+        aligned_positions = {
+            let mut copy = positions.clone();
+            align_us_year_axis_validated(ratetable, &mut copy)?;
+            copy
+        };
+        &aligned_positions
+    } else {
+        positions
+    };
     let factors = ratetable.factor_flags();
     let cuts = ratetable.cut_slices();
     let table = PystepTable {
@@ -316,7 +349,7 @@ pub fn survexp_fit(
     };
     let subjects = Pyears3bSubjects {
         group,
-        positions: &positions,
+        positions: positions_ref,
         y: &y,
     };
     let Pyears3bOutput { mut surv, n } = pyears3b(
@@ -327,12 +360,22 @@ pub fn survexp_fit(
         &times,
         n_groups,
     );
-    if times.len() > 1 {
-        for mut column in surv.columns_mut() {
+    if times.len() > 1 && n_groups > 0 {
+        let flat = surv.as_slice_mut().expect("pyears3b output is row-major");
+        if n_groups == 1 {
             let mut running = 1.0;
-            for value in column.iter_mut() {
+            for value in flat.iter_mut() {
                 running *= *value;
                 *value = running;
+            }
+        } else {
+            let (first, rest) = flat.split_at_mut(n_groups);
+            let mut prev = first;
+            for row in rest.chunks_exact_mut(n_groups) {
+                for (dst, &p) in row.iter_mut().zip(prev.iter()) {
+                    *dst *= p;
+                }
+                prev = row;
             }
         }
     }

@@ -1,16 +1,19 @@
 use super::turnbull_em::TurnbullWeights;
 use crate::data_prep::aeq_surv;
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
+use crate::internal::numpy_utils::{FloatVec, IntVec};
 use crate::internal::sorting::sorted_indices_by;
 use crate::internal::validation::{validate_finite, validate_length, validate_non_negative};
 use crate::regression::survreg_kernels::{BuiltinKernel, with_builtin_kernel};
 use crate::regression::{SurvregControl, SurvregData, SurvregDistribution, survreg_fit};
-use crate::surv_analysis::survfitkm::{rows_by_curve, select_items, strata_index};
+use crate::surv_analysis::survfitkm::strata_index;
 use crate::surv_analysis::{
     ConfType, StackedCurves, SurvfitKMData, SurvfitKMOptions, SurvfitKMResult, survfitkm,
 };
 use ndarray::Array2;
 use pyo3::prelude::*;
+use rayon::prelude::*;
 use std::borrow::Cow;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -210,16 +213,20 @@ pub fn interval_censored_regression(
 ))]
 pub(crate) fn interval_censored_regression_py(
     py: Python<'_>,
-    left: Vec<f64>,
-    right: Vec<f64>,
-    censor_type: Vec<i32>,
-    x: Vec<f64>,
+    left: FloatVec,
+    right: FloatVec,
+    censor_type: IntVec,
+    x: FloatVec,
     n_obs: usize,
     n_vars: usize,
     distribution: IntervalDistribution,
     max_iter: usize,
     tol: f64,
 ) -> PyResult<IntervalCensoredResult> {
+    let left = left.into_inner();
+    let right = right.into_inner();
+    let censor_type = censor_type.into_inner();
+    let x = x.into_inner();
     py.detach(|| {
         interval_censored_regression(
             left,
@@ -327,7 +334,7 @@ fn turnbull_jump_points(
     }
     // R orders tied finite endpoints by bracket type, including -0 and +0.
     let by_time = |a: &f64, b: &f64| a.partial_cmp(b).expect("validated finite endpoints");
-    brackets.sort_by(|a, b| by_time(&a.0, &b.0).then_with(|| a.1.cmp(&b.1)));
+    brackets.sort_unstable_by(|a, b| by_time(&a.0, &b.0).then_with(|| a.1.cmp(&b.1)));
     let mut jtimes: Vec<f64> = brackets
         .iter()
         .filter(|(_, kind)| *kind == 0)
@@ -353,6 +360,7 @@ fn turnbull_jump_points(
 
 /// Weighted Kaplan-Meier step on the fixed Turnbull jump grid. Every event
 /// (observed or imputed) lies on a jump. Rows between jumps are right censors.
+#[cfg(test)]
 fn product_limit_at_jumps(
     order: &[usize],
     jump_starts: &[usize],
@@ -407,26 +415,83 @@ fn turnbull_curve(
     let censored: Vec<usize> = (0..n)
         .filter(|&i| matches!(status[i], IntervalStatus::Left | IntervalStatus::Interval))
         .collect();
-    let mut fit_time: Vec<f64> = real.iter().map(|&i| time1[i]).collect();
-    fit_time.extend_from_slice(&jtimes);
-    let mut fit_status: Vec<i32> = real
-        .iter()
-        .map(|&i| i32::from(status[i] == IntervalStatus::Exact))
-        .collect();
-    fit_status.extend(std::iter::repeat_n(1, njump));
-    let order = sorted_indices_by(&fit_time);
-    let mut pos = 0;
-    let jump_starts: Vec<usize> = jtimes
-        .iter()
-        .map(|&jump| {
-            while pos < order.len() && fit_time[order[pos]] < jump {
-                pos += 1;
+    let n_real = real.len();
+    let has_real = n_real > 0;
+    let mut fit_time: Vec<f64> = Vec::new();
+    let mut fit_status: Vec<i32> = Vec::new();
+    let mut fit_weights: Vec<f64>;
+    // Contiguous packed real-observation slices in exact `order[start..end].iter().rev()`
+    // order, avoiding indirect gathers while preserving 0-ULP bitwise FP addition order.
+    // Entries strictly after jump `k` are always right-censored (every exact event is a jump),
+    // so `after_weights` stores only weights with zero status branching.
+    let mut after_offsets: Vec<usize> = Vec::new();
+    let mut after_weights: Vec<f64> = Vec::new();
+    let mut tied_offsets: Vec<usize> = Vec::new();
+    let mut tied_entries: Vec<(f64, bool)> = Vec::new();
+
+    if has_real {
+        fit_time = Vec::with_capacity(n_real + njump);
+        for &i in &real {
+            fit_time.push(time1[i]);
+        }
+        fit_time.extend_from_slice(&jtimes);
+        fit_status = Vec::with_capacity(n_real + njump);
+        for &i in &real {
+            fit_status.push(i32::from(status[i] == IntervalStatus::Exact));
+        }
+        fit_status.extend(std::iter::repeat_n(1, njump));
+        let order = sorted_indices_by(&fit_time);
+        let mut pos = 0;
+        let jump_starts: Vec<usize> = jtimes
+            .iter()
+            .map(|&jump| {
+                while pos < order.len() && fit_time[order[pos]] < jump {
+                    pos += 1;
+                }
+                pos
+            })
+            .collect();
+        fit_weights = Vec::with_capacity(n_real + njump);
+        for &i in &real {
+            fit_weights.push(weights[i]);
+        }
+        // Validate immutable real-observation weights once before the EM loop.
+        validate_finite(&fit_weights, "weights")?;
+        validate_non_negative(&fit_weights, "weights")?;
+        fit_weights.resize(n_real + njump, 0.0);
+
+        after_offsets = vec![0; njump + 1];
+        tied_offsets = vec![0; njump + 1];
+        after_weights = Vec::with_capacity(n_real);
+        tied_entries = Vec::with_capacity(n_real);
+        let mut end = order.len();
+        for k in (0..njump).rev() {
+            let start = jump_starts[k];
+            let imputed_row = n_real + k;
+            let mut seen_imputed = false;
+            let a_start = after_weights.len();
+            let t_start = tied_entries.len();
+            for &row in order[start..end].iter().rev() {
+                if row == imputed_row {
+                    seen_imputed = true;
+                } else if !seen_imputed {
+                    debug_assert_ne!(fit_status[row], 1);
+                    after_weights.push(fit_weights[row]);
+                } else {
+                    tied_entries.push((fit_weights[row], fit_status[row] == 1));
+                }
             }
-            pos
-        })
-        .collect();
-    let mut fit_weights: Vec<f64> = real.iter().map(|&i| weights[i]).collect();
-    fit_weights.resize(fit_time.len(), 0.0);
+            // Store ranges indexed by reverse-pass step `(njump - 1 - k)` so iteration is contiguous.
+            let step = njump - 1 - k;
+            after_offsets[step] = a_start;
+            after_offsets[step + 1] = after_weights.len();
+            tied_offsets[step] = t_start;
+            tied_offsets[step + 1] = tied_entries.len();
+            end = start;
+        }
+    } else {
+        fit_weights = vec![0.0; njump];
+    }
 
     // Each row of R's binary membership matrix is a contiguous range of jumps.
     // Keep its bounds rather than allocating censored.len() * njump values.
@@ -477,7 +542,7 @@ fn turnbull_curve(
     let mut iter = 0usize;
     let mut eps = 1.0;
     let mut jump_history: [Vec<f64>; 3] = std::array::from_fn(|_| vec![0.0; njump]);
-    let mut accelerated = Vec::new();
+    let mut accelerated = Vec::with_capacity(njump);
     let mut imputation = TurnbullWeights::new(&supports, &lwt, njump);
     while eps > TURNBULL_EPS {
         iter += 1;
@@ -512,26 +577,100 @@ fn turnbull_curve(
             current
         };
 
-        imputation.redistribute(jumps, &mut fit_weights[real.len()..])?;
-        validate_finite(&fit_weights, "weights")?;
-        validate_non_negative(&fit_weights, "weights")?;
-        product_limit_at_jumps(
-            &order,
-            &jump_starts,
-            &fit_status,
-            &fit_weights,
-            &mut next_surv,
-        );
+        let imputed = &mut fit_weights[n_real..];
+        imputation.redistribute(jumps, imputed)?;
+        let mut risk = 0.0;
+        let mut invalid_weight = false;
+        if has_real {
+            for (step, k) in (0..njump).rev().enumerate() {
+                for &w in &after_weights[after_offsets[step]..after_offsets[step + 1]] {
+                    risk += w;
+                }
+                let imp = imputed[k];
+                if !imp.is_finite() || imp < 0.0 {
+                    invalid_weight = true;
+                }
+                risk += imp;
+                let mut deaths = imp;
+                for &(w, is_ev) in &tied_entries[tied_offsets[step]..tied_offsets[step + 1]] {
+                    risk += w;
+                    if is_ev {
+                        deaths += w;
+                    }
+                }
+                next_surv[k] = if deaths > 0.0 {
+                    (risk - deaths) / risk
+                } else {
+                    1.0
+                };
+            }
+        } else {
+            for k in (0..njump).rev() {
+                let imp = imputed[k];
+                if !imp.is_finite() || imp < 0.0 {
+                    invalid_weight = true;
+                }
+                risk += imp;
+                next_surv[k] = if imp > 0.0 { (risk - imp) / risk } else { 1.0 };
+            }
+        }
+        if invalid_weight {
+            validate_finite(imputed, "weights")?;
+            validate_non_negative(imputed, "weights")?;
+        }
+        let mut estimate = 1.0;
         eps = if iter % 5 < 2 {
+            for value in &mut next_surv {
+                estimate *= *value;
+                *value = estimate;
+            }
             1.0
         } else {
-            current_surv
-                .iter()
-                .zip(&next_surv)
-                .map(|(o, s)| (o - s).abs())
-                .fold(0.0, f64::max)
+            let mut max_diff = 0.0f64;
+            for (value, &old) in next_surv.iter_mut().zip(&current_surv) {
+                estimate *= *value;
+                *value = estimate;
+                max_diff = max_diff.max((old - estimate).abs());
+            }
+            max_diff
         };
         std::mem::swap(&mut current_surv, &mut next_surv);
+    }
+
+    // Fast path: when there are no exact/right-censored observations and no SE is
+    // requested, every observation lies on the strictly increasing jump grid with
+    // zero censoring, so we already have the exact KM quantities without calling survfitkm.
+    if !has_real && !final_fit.se_fit {
+        let mut n_risk = vec![0.0; njump];
+        let mut risk_acc = 0.0;
+        for k in (0..njump).rev() {
+            risk_acc += fit_weights[k];
+            n_risk[k] = risk_acc;
+        }
+        let mut n_event = fit_weights;
+        for (&t, ev) in jtimes.iter().zip(&mut n_event) {
+            if t < mintime && *ev > 0.0 {
+                *ev = 0.0;
+            }
+        }
+        return Ok(TurnbullCurve {
+            group,
+            n,
+            time: jtimes,
+            n_risk,
+            n_event,
+            n_censor: vec![0.0; njump],
+            surv: current_surv,
+            std_err: Vec::new(),
+            lower: Vec::new(),
+            upper: Vec::new(),
+            iterations: iter,
+        });
+    }
+
+    if !has_real {
+        fit_time = jtimes;
+        fit_status = vec![1; njump];
     }
     let data = SurvfitKMData::try_new(
         None,
@@ -653,21 +792,80 @@ pub fn turnbull(input: &TurnbullInput<'_>) -> SurvivalResult<TurnbullResult> {
     };
     let curves = if let Some(groups) = input.group {
         let (labels, codes) = strata_index(Some(groups), n);
-        let rows = rows_by_curve(&codes, labels.len());
-        labels
-            .into_iter()
-            .zip(rows)
-            .map(|(label, rows)| {
-                turnbull_curve(
-                    &select_items(&time1, &rows),
-                    &select_items(&time2, &rows),
-                    &mut select_items(&status, &rows),
-                    &select_items(&weights, &rows),
-                    label,
-                    &final_fit,
-                )
-            })
-            .collect::<SurvivalResult<_>>()?
+        let n_strata = labels.len();
+        let mut counts = vec![0usize; n_strata];
+        for &c in &codes {
+            counts[c] += 1;
+        }
+        let mut offsets = Vec::with_capacity(n_strata + 1);
+        let mut total = 0usize;
+        for &c in &counts {
+            offsets.push(total);
+            total += c;
+        }
+        offsets.push(total);
+        let mut cursor = offsets[..n_strata].to_vec();
+        let mut flat_rows = vec![0usize; total];
+        for (row, &c) in codes.iter().enumerate() {
+            let pos = cursor[c];
+            cursor[c] = pos + 1;
+            flat_rows[pos] = row;
+        }
+
+        let fit_stratum_with_bufs = |s_idx: usize,
+                                     label: i32,
+                                     t1: &mut Vec<f64>,
+                                     t2: &mut Vec<f64>,
+                                     st: &mut Vec<IntervalStatus>,
+                                     wt: &mut Vec<f64>| {
+            let rows = &flat_rows[offsets[s_idx]..offsets[s_idx + 1]];
+            t1.clear();
+            t2.clear();
+            st.clear();
+            wt.clear();
+            for &r in rows {
+                t1.push(time1[r]);
+                t2.push(time2[r]);
+                st.push(status[r]);
+                wt.push(weights[r]);
+            }
+            turnbull_curve(t1, t2, st, wt, label, &final_fit)
+        };
+        if n_strata >= 4 {
+            let chunk = (n_strata / (rayon::current_num_threads() * 4).max(1)).max(1);
+            let nested: Vec<Vec<TurnbullCurve>> = labels
+                .par_chunks(chunk)
+                .enumerate()
+                .map(|(ci, chunk_labels)| {
+                    let (mut t1, mut t2, mut st, mut wt) =
+                        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                    chunk_labels
+                        .iter()
+                        .enumerate()
+                        .map(|(k, &label)| {
+                            fit_stratum_with_bufs(
+                                ci * chunk + k,
+                                label,
+                                &mut t1,
+                                &mut t2,
+                                &mut st,
+                                &mut wt,
+                            )
+                        })
+                        .collect()
+                })
+                .collect::<SurvivalResult<Vec<_>>>()?;
+            nested.into_iter().flatten().collect()
+        } else {
+            let (mut t1, mut t2, mut st, mut wt) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            labels
+                .into_iter()
+                .enumerate()
+                .map(|(s_idx, label)| {
+                    fit_stratum_with_bufs(s_idx, label, &mut t1, &mut t2, &mut st, &mut wt)
+                })
+                .collect::<SurvivalResult<Vec<_>>>()?
+        }
     } else {
         vec![turnbull_curve(
             &time1,
@@ -693,11 +891,13 @@ fn stacked_fit(
     conf_type: ConfType,
     se_fit: bool,
 ) -> SurvivalResult<SurvfitKMResult> {
+    let total_len: usize = curves.iter().map(|c| c.time.len()).sum();
     let stack = |field: fn(&TurnbullCurve) -> &Vec<f64>| -> Vec<f64> {
-        curves
-            .iter()
-            .flat_map(|curve| field(curve).iter().copied())
-            .collect()
+        let mut out = Vec::with_capacity(total_len);
+        for curve in curves {
+            out.extend_from_slice(field(curve));
+        }
+        out
     };
     let time = stack(|curve| &curve.time);
     let std_err = se_fit.then(|| stack(|curve| &curve.std_err));
@@ -733,11 +933,11 @@ fn stacked_fit(
 #[pyo3(signature = (time1, time2, status, weights=None, group=None, conf_level=0.95, conf_type="log", timefix=true, se_fit=true, robust=None))]
 pub(crate) fn turnbull_py(
     py: Python<'_>,
-    time1: Vec<f64>,
-    time2: Vec<f64>,
-    status: Vec<i32>,
-    weights: Option<Vec<f64>>,
-    group: Option<Vec<i32>>,
+    time1: FloatVec,
+    time2: FloatVec,
+    status: IntVec,
+    weights: Option<FloatVec>,
+    group: Option<IntVec>,
     conf_level: f64,
     conf_type: &str,
     timefix: bool,
@@ -914,6 +1114,52 @@ mod tests {
         for (&jump, &estimate) in [1., 2., 3.].iter().zip(&estimates) {
             let row = km.time.iter().position(|time| *time == jump).unwrap();
             assert_eq!(estimate.to_bits(), km.surv[row].to_bits());
+        }
+    }
+
+    #[test]
+    fn no_real_se_false_matches_se_true_bitwise() {
+        let n = 128usize;
+        let time1: Vec<f64> = (0..n).map(|i| (2 * i) as f64).collect();
+        let time2: Vec<f64> = time1.iter().map(|&t| t + 5.0).collect();
+        let status = vec![3; n];
+        let weights: Vec<f64> = (0..n).map(|i| 0.5 + (i % 7) as f64 * 0.25).collect();
+        let without_se = turnbull(&TurnbullInput {
+            time1: &time1,
+            time2: &time2,
+            status: &status,
+            weights: Some(&weights),
+            group: None,
+            conf_level: 0.95,
+            conf_type: "log",
+            timefix: false,
+            se_fit: false,
+            robust: None,
+        })
+        .unwrap();
+        let with_se = turnbull(&TurnbullInput {
+            time1: &time1,
+            time2: &time2,
+            status: &status,
+            weights: Some(&weights),
+            group: None,
+            conf_level: 0.95,
+            conf_type: "log",
+            timefix: false,
+            se_fit: true,
+            robust: None,
+        })
+        .unwrap();
+        let c0 = &without_se.curves[0];
+        let c1 = &with_se.curves[0];
+        assert_eq!(c0.iterations, c1.iterations);
+        assert_eq!(c0.time.len(), c1.time.len());
+        for i in 0..c0.time.len() {
+            assert_eq!(c0.time[i].to_bits(), c1.time[i].to_bits());
+            assert_eq!(c0.n_risk[i].to_bits(), c1.n_risk[i].to_bits());
+            assert_eq!(c0.n_event[i].to_bits(), c1.n_event[i].to_bits());
+            assert_eq!(c0.n_censor[i].to_bits(), c1.n_censor[i].to_bits());
+            assert_eq!(c0.surv[i].to_bits(), c1.surv[i].to_bits());
         }
     }
 
@@ -1470,5 +1716,73 @@ mod tests {
             robust: None,
         });
         assert!(reversed.is_err());
+    }
+
+    #[test]
+    fn turnbull_aitken_convergence_matches_stock_r() {
+        let mut time1 = Vec::with_capacity(300);
+        let mut time2 = Vec::with_capacity(300);
+        let mut status = Vec::with_capacity(300);
+        let mut weights = Vec::with_capacity(300);
+        for r in 0..150usize {
+            let t = (r + 1) as f64;
+            time1.push(t);
+            time2.push(t);
+            status.push(1);
+            weights.push(0.01);
+        }
+        for r in 0..150usize {
+            let lo = ((5 * r) % 97) % 75;
+            let hi = if r % 4 == 0 {
+                lo + 1
+            } else {
+                150 - (((29 * r) % 97) % 75)
+            };
+            time1.push(lo as f64);
+            time2.push(hi as f64);
+            status.push(3);
+            weights.push(1.0);
+        }
+        let result = turnbull(&TurnbullInput {
+            time1: &time1,
+            time2: &time2,
+            status: &status,
+            weights: Some(&weights),
+            group: None,
+            conf_level: 0.95,
+            conf_type: "log",
+            timefix: false,
+            se_fit: false,
+            robust: None,
+        })
+        .unwrap();
+        let curve = &result.curves[0];
+        assert_eq!(curve.iterations, 167);
+        let positions = [31usize, 78, 96];
+        let expected_surv = [
+            0.8180503976609773,
+            0.023561787069174576,
+            0.008150261305521099,
+        ];
+        let expected_event = [
+            0.018260458876189933,
+            0.3568234023356351,
+            0.04682734930357703,
+        ];
+        for (&pos, (&es, &ee)) in positions
+            .iter()
+            .zip(expected_surv.iter().zip(&expected_event))
+        {
+            assert!(
+                (curve.surv[pos] - es).abs() <= 1e-8 * es.abs().max(1.0),
+                "surv[{pos}]: {} != {es}",
+                curve.surv[pos]
+            );
+            assert!(
+                (curve.n_event[pos] - ee).abs() <= 1e-8 * ee.abs().max(1.0),
+                "n_event[{pos}]: {} != {ee}",
+                curve.n_event[pos]
+            );
+        }
     }
 }

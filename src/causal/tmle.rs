@@ -1,4 +1,5 @@
 use pyo3::prelude::*;
+use rayon::prelude::*;
 
 use crate::constants::{DIVISION_FLOOR, normal_ci_95};
 use crate::internal::statistical::normal_sf;
@@ -50,45 +51,50 @@ impl TMLEConfig {
     }
 }
 
-fn logistic_regression_predict(x: &[Vec<f64>], coeffs: &[f64], intercept: f64) -> Vec<f64> {
-    x.iter()
-        .map(|xi| {
-            let logit: f64 = xi
-                .iter()
-                .zip(coeffs.iter())
-                .map(|(&xij, &c)| xij * c)
-                .sum::<f64>()
-                + intercept;
-            1.0 / (1.0 + (-logit).exp())
-        })
-        .collect()
+fn flatten_covariates(covariates: &[Vec<f64>]) -> (Vec<f64>, usize) {
+    let n = covariates.len();
+    let p = covariates[0].len();
+    let mut flat = Vec::with_capacity(n * p);
+    for row in covariates {
+        flat.extend_from_slice(&row[..p]);
+    }
+    (flat, p)
 }
 
-fn fit_logistic(x: &[Vec<f64>], y: &[f64], max_iter: usize, tol: f64) -> (Vec<f64>, f64) {
-    let n = x.len();
-    let n_features = x[0].len();
-
-    let mut coeffs = vec![0.0; n_features];
+fn fit_logistic_and_predict(
+    x_flat: &[f64],
+    n: usize,
+    p: usize,
+    treatment: &[i32],
+    max_iter: usize,
+    tol: f64,
+    trimming: f64,
+) -> Vec<f64> {
+    let mut coeffs = vec![0.0; p];
+    let mut grad = vec![0.0; p];
     let mut intercept = 0.0;
+    let learning_rate = 0.1 / n as f64;
 
     for _ in 0..max_iter {
-        let preds = logistic_regression_predict(x, &coeffs, intercept);
-
-        let mut grad = vec![0.0; n_features];
+        grad.fill(0.0);
         let mut grad_intercept = 0.0;
 
         for i in 0..n {
-            let error = y[i] - preds[i];
+            let row = &x_flat[i * p..(i + 1) * p];
+            let mut logit = intercept;
+            for j in 0..p {
+                logit += row[j] * coeffs[j];
+            }
+            let pred = 1.0 / (1.0 + (-logit).exp());
+            let error = treatment[i] as f64 - pred;
             grad_intercept += error;
-            for j in 0..n_features {
-                grad[j] += error * x[i][j];
+            for j in 0..p {
+                grad[j] += error * row[j];
             }
         }
 
-        let learning_rate = 0.1 / n as f64;
         let mut max_change: f64 = 0.0;
-
-        for j in 0..n_features {
+        for j in 0..p {
             let change = learning_rate * grad[j];
             coeffs[j] += change;
             max_change = max_change.max(change.abs());
@@ -102,64 +108,82 @@ fn fit_logistic(x: &[Vec<f64>], y: &[f64], max_iter: usize, tol: f64) -> (Vec<f6
         }
     }
 
-    (coeffs, intercept)
-}
-
-fn fit_linear(x: &[Vec<f64>], y: &[f64]) -> (Vec<f64>, f64) {
-    let n = x.len();
-    let n_features = x[0].len();
-
-    let mut x_mean = vec![0.0; n_features];
-    let mut y_mean = 0.0;
-
-    for i in 0..n {
-        for j in 0..n_features {
-            x_mean[j] += x[i][j];
-        }
-        y_mean += y[i];
-    }
-
-    for m in &mut x_mean {
-        *m /= n as f64;
-    }
-    y_mean /= n as f64;
-
-    let mut coeffs = vec![0.0; n_features];
-    for j in 0..n_features {
-        let mut num = 0.0;
-        let mut denom = 0.0;
-
-        for i in 0..n {
-            let xij_centered = x[i][j] - x_mean[j];
-            num += xij_centered * (y[i] - y_mean);
-            denom += xij_centered * xij_centered;
-        }
-
-        if denom.abs() > crate::constants::DIVISION_FLOOR {
-            coeffs[j] = num / denom;
-        }
-    }
-
-    let intercept = y_mean
-        - x_mean
-            .iter()
-            .zip(coeffs.iter())
-            .map(|(&m, &c)| m * c)
-            .sum::<f64>();
-
-    (coeffs, intercept)
-}
-
-fn linear_predict(x: &[Vec<f64>], coeffs: &[f64], intercept: f64) -> Vec<f64> {
-    x.iter()
-        .map(|xi| {
-            xi.iter()
-                .zip(coeffs.iter())
-                .map(|(&xij, &c)| xij * c)
-                .sum::<f64>()
-                + intercept
+    (0..n)
+        .map(|i| {
+            let row = &x_flat[i * p..(i + 1) * p];
+            let mut logit = intercept;
+            for j in 0..p {
+                logit += row[j] * coeffs[j];
+            }
+            let prob = 1.0 / (1.0 + (-logit).exp());
+            prob.clamp(trimming, 1.0 - trimming)
         })
         .collect()
+}
+
+fn precompute_x_stats(x_flat: &[f64], n: usize, p: usize) -> (Vec<f64>, Vec<f64>) {
+    let inv_n = 1.0 / n as f64;
+    let mut x_mean = vec![0.0; p];
+    for i in 0..n {
+        let row = &x_flat[i * p..(i + 1) * p];
+        for j in 0..p {
+            x_mean[j] += row[j];
+        }
+    }
+    for m in &mut x_mean {
+        *m *= inv_n;
+    }
+
+    let mut denom = vec![0.0; p];
+    for i in 0..n {
+        let row = &x_flat[i * p..(i + 1) * p];
+        for j in 0..p {
+            let xc = row[j] - x_mean[j];
+            denom[j] += xc * xc;
+        }
+    }
+
+    let inv_denom: Vec<f64> = denom
+        .iter()
+        .map(|&d| {
+            if d.abs() > crate::constants::DIVISION_FLOOR {
+                1.0 / d
+            } else {
+                0.0
+            }
+        })
+        .collect();
+
+    (x_mean, inv_denom)
+}
+
+fn fit_linear_with_stats(
+    x_flat: &[f64],
+    n: usize,
+    p: usize,
+    x_mean: &[f64],
+    inv_denom: &[f64],
+    y: &[f64],
+) -> (Vec<f64>, f64) {
+    let y_mean = y.iter().sum::<f64>() / n as f64;
+    let mut num = vec![0.0; p];
+    for i in 0..n {
+        let row = &x_flat[i * p..(i + 1) * p];
+        let yc = y[i] - y_mean;
+        for j in 0..p {
+            num[j] += (row[j] - x_mean[j]) * yc;
+        }
+    }
+
+    let mut coeffs = vec![0.0; p];
+    let mut mean_dot = 0.0;
+    for j in 0..p {
+        let c = num[j] * inv_denom[j];
+        coeffs[j] = c;
+        mean_dot += x_mean[j] * c;
+    }
+
+    (coeffs, y_mean - mean_dot)
 }
 
 #[derive(Debug, Clone)]
@@ -221,89 +245,88 @@ pub fn tmle_ate(
         ));
     }
 
-    let treatment_float: Vec<f64> = treatment.iter().map(|&t| t as f64).collect();
-    let (ps_coeffs, ps_intercept) =
-        fit_logistic(&covariates, &treatment_float, config.max_iter, config.tol);
-    let mut propensity = logistic_regression_predict(&covariates, &ps_coeffs, ps_intercept);
+    Ok(crate::causal::detach_gil(move || {
+        let (x_flat, p) = flatten_covariates(&covariates);
+        drop(covariates);
 
-    for p in &mut propensity {
-        *p = p.clamp(config.trimming, 1.0 - config.trimming);
-    }
+        let propensity = fit_logistic_and_predict(
+            &x_flat,
+            n,
+            p,
+            &treatment,
+            config.max_iter,
+            config.tol,
+            config.trimming,
+        );
+        let (x_mean, inv_denom) = precompute_x_stats(&x_flat, n, p);
+        let (q_coeffs, q_intercept) =
+            fit_linear_with_stats(&x_flat, n, p, &x_mean, &inv_denom, &outcome);
 
-    let (q_coeffs, q_intercept) = fit_linear(&covariates, &outcome);
-    let q_initial = linear_predict(&covariates, &q_coeffs, q_intercept);
+        let mut q_initial = Vec::with_capacity(n);
+        let mut num = 0.0;
+        let mut denom = 0.0;
+        for i in 0..n {
+            let row = &x_flat[i * p..(i + 1) * p];
+            let mut q = q_intercept;
+            for j in 0..p {
+                q += row[j] * q_coeffs[j];
+            }
+            q_initial.push(q);
+            let clever = if treatment[i] == 1 {
+                1.0 / propensity[i]
+            } else {
+                -1.0 / (1.0 - propensity[i])
+            };
+            num += clever * (outcome[i] - q);
+            denom += clever * clever;
+        }
 
-    let mut q1 = q_initial.clone();
-    let mut q0 = q_initial.clone();
-
-    let h1: Vec<f64> = propensity.iter().map(|&p| 1.0 / p).collect();
-    let h0: Vec<f64> = propensity.iter().map(|&p| -1.0 / (1.0 - p)).collect();
-
-    let clever_covariate: Vec<f64> = treatment
-        .iter()
-        .zip(h1.iter().zip(h0.iter()))
-        .map(|(&t, (&h1i, &h0i))| if t == 1 { h1i } else { h0i })
-        .collect();
-
-    let residuals: Vec<f64> = outcome
-        .iter()
-        .zip(q_initial.iter())
-        .map(|(&y, &q)| y - q)
-        .collect();
-
-    let epsilon: f64 = {
-        let num: f64 = clever_covariate
-            .iter()
-            .zip(residuals.iter())
-            .map(|(&c, &r)| c * r)
-            .sum();
-        let denom: f64 = clever_covariate.iter().map(|&c| c * c).sum();
-        if denom.abs() > crate::constants::DIVISION_FLOOR {
+        let epsilon = if denom.abs() > crate::constants::DIVISION_FLOOR {
             num / denom
         } else {
             0.0
+        };
+
+        let mut diff_sum = 0.0;
+        for &p_i in propensity.iter().take(n) {
+            let h1 = 1.0 / p_i;
+            let h0 = -1.0 / (1.0 - p_i);
+            diff_sum += epsilon * (h1 - h0);
         }
-    };
+        let ate = diff_sum / n as f64;
 
-    for i in 0..n {
-        q1[i] = q_initial[i] + epsilon * h1[i];
-        q0[i] = q_initial[i] + epsilon * h0[i];
-    }
-
-    let ate: f64 = (q1.iter().sum::<f64>() - q0.iter().sum::<f64>()) / n as f64;
-
-    let influence_function: Vec<f64> = (0..n)
-        .map(|i| {
+        let mut var_sum = 0.0;
+        let mut influence_function = Vec::with_capacity(n);
+        for i in 0..n {
+            let h1 = 1.0 / propensity[i];
+            let h0 = -1.0 / (1.0 - propensity[i]);
+            let q1 = q_initial[i] + epsilon * h1;
+            let q0 = q_initial[i] + epsilon * h0;
             let d = if treatment[i] == 1 {
-                (outcome[i] - q1[i]) / propensity[i]
+                (outcome[i] - q1) * h1
             } else {
-                -(outcome[i] - q0[i]) / (1.0 - propensity[i])
+                (outcome[i] - q0) * h0
             };
-            d + q1[i] - q0[i] - ate
-        })
-        .collect();
+            let if_i = d + q1 - q0 - ate;
+            var_sum += if_i * if_i;
+            influence_function.push(if_i);
+        }
 
-    let var: f64 = influence_function
-        .iter()
-        .map(|&if_i| if_i * if_i)
-        .sum::<f64>()
-        / (n * (n - 1)) as f64;
-    let se = var.sqrt();
+        let se = (var_sum / (n * (n - 1)) as f64).sqrt();
+        let z = ate / se.max(DIVISION_FLOOR);
+        let pvalue = 2.0 * normal_sf(z.abs());
+        let (ci_lower, ci_upper) = normal_ci_95(ate, se);
 
-    let z = ate / se.max(DIVISION_FLOOR);
-    let pvalue = 2.0 * normal_sf(z.abs());
-
-    let (ci_lower, ci_upper) = normal_ci_95(ate, se);
-
-    Ok(TMLEResult {
-        ate,
-        se,
-        ci_lower,
-        ci_upper,
-        pvalue,
-        influence_function,
-        n_obs: n,
-    })
+        TMLEResult {
+            ate,
+            se,
+            ci_lower,
+            ci_upper,
+            pvalue,
+            influence_function,
+            n_obs: n,
+        }
+    }))
 }
 
 #[derive(Debug, Clone)]
@@ -365,118 +388,175 @@ pub fn tmle_survival(
         ));
     }
 
-    let max_time = time.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let time_points =
-        time_points.unwrap_or_else(|| (1..=10).map(|i| max_time * i as f64 / 10.0).collect());
+    Ok(crate::causal::detach_gil(move || {
+        let max_time = time.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let time_points =
+            time_points.unwrap_or_else(|| (1..=10).map(|i| max_time * i as f64 / 10.0).collect());
 
-    let treatment_float: Vec<f64> = treatment.iter().map(|&t| t as f64).collect();
-    let (ps_coeffs, ps_intercept) =
-        fit_logistic(&covariates, &treatment_float, config.max_iter, config.tol);
-    let mut propensity = logistic_regression_predict(&covariates, &ps_coeffs, ps_intercept);
+        let (x_flat, p) = flatten_covariates(&covariates);
+        drop(covariates);
 
-    for p in &mut propensity {
-        *p = p.clamp(config.trimming, 1.0 - config.trimming);
-    }
+        let propensity = fit_logistic_and_predict(
+            &x_flat,
+            n,
+            p,
+            &treatment,
+            config.max_iter,
+            config.tol,
+            config.trimming,
+        );
 
-    let mut survival_diff = Vec::new();
-    let mut se_vec = Vec::new();
-    let mut ci_lower = Vec::new();
-    let mut ci_upper = Vec::new();
+        let (x_mean, inv_denom) = precompute_x_stats(&x_flat, n, p);
 
-    for &t in &time_points {
-        let outcomes: Vec<f64> = time
-            .iter()
-            .zip(event.iter())
-            .map(|(&ti, &ei)| {
-                if ti > t {
+        // Precompute time-invariant clever covariates and h1/h0 once.
+        let mut h1 = Vec::with_capacity(n);
+        let mut h0 = Vec::with_capacity(n);
+        let mut clever = Vec::with_capacity(n);
+        let mut clever_denom = 0.0;
+        let mut h_diff_mean = 0.0;
+
+        for i in 0..n {
+            let h1i = 1.0 / propensity[i];
+            let h0i = -1.0 / (1.0 - propensity[i]);
+            let ci = if treatment[i] == 1 { h1i } else { h0i };
+            h1.push(h1i);
+            h0.push(h0i);
+            clever.push(ci);
+            clever_denom += ci * ci;
+            h_diff_mean += h1i - h0i;
+        }
+        h_diff_mean /= n as f64;
+        let inv_clever_denom = if clever_denom.abs() > crate::constants::DIVISION_FLOOR {
+            1.0 / clever_denom
+        } else {
+            0.0
+        };
+        let inv_n_nm1 = 1.0 / (n * (n - 1)) as f64;
+
+        let eval_time = |&t: &f64| {
+            let mut y_sum = 0.0;
+            for i in 0..n {
+                let y = if time[i] > t {
                     1.0
-                } else if ei == 1 {
+                } else if event[i] == 1 {
                     0.0
                 } else {
                     0.5
-                }
-            })
-            .collect();
-
-        let (q_coeffs, q_intercept) = fit_linear(&covariates, &outcomes);
-        let q_initial = linear_predict(&covariates, &q_coeffs, q_intercept);
-
-        let h1: Vec<f64> = propensity.iter().map(|&p| 1.0 / p).collect();
-        let h0: Vec<f64> = propensity.iter().map(|&p| -1.0 / (1.0 - p)).collect();
-
-        let clever_covariate: Vec<f64> = treatment
-            .iter()
-            .zip(h1.iter().zip(h0.iter()))
-            .map(|(&tr, (&h1i, &h0i))| if tr == 1 { h1i } else { h0i })
-            .collect();
-
-        let residuals: Vec<f64> = outcomes
-            .iter()
-            .zip(q_initial.iter())
-            .map(|(&y, &q)| y - q)
-            .collect();
-
-        let epsilon: f64 = {
-            let num: f64 = clever_covariate
-                .iter()
-                .zip(residuals.iter())
-                .map(|(&c, &r)| c * r)
-                .sum();
-            let denom: f64 = clever_covariate.iter().map(|&c| c * c).sum();
-            if denom.abs() > crate::constants::DIVISION_FLOOR {
-                num / denom
-            } else {
-                0.0
+                };
+                y_sum += y;
             }
+            let y_mean = y_sum / n as f64;
+
+            let mut num = vec![0.0; p];
+            for i in 0..n {
+                let y = if time[i] > t {
+                    1.0
+                } else if event[i] == 1 {
+                    0.0
+                } else {
+                    0.5
+                };
+                let yc = y - y_mean;
+                let row = &x_flat[i * p..(i + 1) * p];
+                for j in 0..p {
+                    num[j] += (row[j] - x_mean[j]) * yc;
+                }
+            }
+
+            let mut q_coeffs = vec![0.0; p];
+            let mut mean_dot = 0.0;
+            for j in 0..p {
+                let c = num[j] * inv_denom[j];
+                q_coeffs[j] = c;
+                mean_dot += x_mean[j] * c;
+            }
+            let q_intercept = y_mean - mean_dot;
+
+            let mut q_initial = Vec::with_capacity(n);
+            let mut eps_num = 0.0;
+            for i in 0..n {
+                let row = &x_flat[i * p..(i + 1) * p];
+                let mut q = q_intercept;
+                for j in 0..p {
+                    q += row[j] * q_coeffs[j];
+                }
+                q_initial.push(q);
+                let y = if time[i] > t {
+                    1.0
+                } else if event[i] == 1 {
+                    0.0
+                } else {
+                    0.5
+                };
+                eps_num += clever[i] * (y - q);
+            }
+
+            let epsilon = eps_num * inv_clever_denom;
+            let diff = epsilon * h_diff_mean;
+
+            let mut var_sum = 0.0;
+            for i in 0..n {
+                let y = if time[i] > t {
+                    1.0
+                } else if event[i] == 1 {
+                    0.0
+                } else {
+                    0.5
+                };
+                let q1 = q_initial[i] + epsilon * h1[i];
+                let q0 = q_initial[i] + epsilon * h0[i];
+                let d = if treatment[i] == 1 {
+                    (y - q1) * h1[i]
+                } else {
+                    (y - q0) * h0[i]
+                };
+                let if_i = d + q1 - q0 - diff;
+                var_sum += if_i * if_i;
+            }
+
+            let se = (var_sum * inv_n_nm1).sqrt();
+            let (lower, upper) = normal_ci_95(diff, se);
+            (diff, se, lower, upper)
         };
 
-        let q1: Vec<f64> = (0..n).map(|i| q_initial[i] + epsilon * h1[i]).collect();
-        let q0: Vec<f64> = (0..n).map(|i| q_initial[i] + epsilon * h0[i]).collect();
+        let per_time: Vec<(f64, f64, f64, f64)> =
+            if time_points.len() > 1 && n * time_points.len() >= 1024 {
+                time_points.par_iter().map(eval_time).collect()
+            } else {
+                time_points.iter().map(eval_time).collect()
+            };
 
-        let s1 = q1.iter().sum::<f64>() / n as f64;
-        let s0 = q0.iter().sum::<f64>() / n as f64;
-        let diff = s1 - s0;
+        let mut survival_diff = Vec::with_capacity(per_time.len());
+        let mut se_vec = Vec::with_capacity(per_time.len());
+        let mut ci_lower = Vec::with_capacity(per_time.len());
+        let mut ci_upper = Vec::with_capacity(per_time.len());
 
-        let influence: Vec<f64> = (0..n)
-            .map(|i| {
-                let d = if treatment[i] == 1 {
-                    (outcomes[i] - q1[i]) / propensity[i]
-                } else {
-                    -(outcomes[i] - q0[i]) / (1.0 - propensity[i])
-                };
-                d + q1[i] - q0[i] - diff
-            })
-            .collect();
+        for (d, s, lo, hi) in per_time {
+            survival_diff.push(d);
+            se_vec.push(s);
+            ci_lower.push(lo);
+            ci_upper.push(hi);
+        }
 
-        let var: f64 =
-            influence.iter().map(|&if_i| if_i * if_i).sum::<f64>() / (n * (n - 1)) as f64;
-        let se = var.sqrt();
+        let mut rmst_diff = 0.0;
+        for i in 1..time_points.len() {
+            let dt = time_points[i] - time_points[i - 1];
+            let avg_diff = (survival_diff[i] + survival_diff[i - 1]) * 0.5;
+            rmst_diff += dt * avg_diff;
+        }
 
-        survival_diff.push(diff);
-        se_vec.push(se);
-        let (lower, upper) = normal_ci_95(diff, se);
-        ci_lower.push(lower);
-        ci_upper.push(upper);
-    }
+        let rmst_se = se_vec.iter().map(|&s| s * s).sum::<f64>().sqrt() / time_points.len() as f64;
 
-    let mut rmst_diff = 0.0;
-    for i in 1..time_points.len() {
-        let dt = time_points[i] - time_points[i - 1];
-        let avg_diff = (survival_diff[i] + survival_diff[i - 1]) / 2.0;
-        rmst_diff += dt * avg_diff;
-    }
-
-    let rmst_se = se_vec.iter().map(|&s| s * s).sum::<f64>().sqrt() / time_points.len() as f64;
-
-    Ok(TMLESurvivalResult {
-        survival_diff,
-        time_points,
-        se: se_vec,
-        ci_lower,
-        ci_upper,
-        rmst_diff,
-        rmst_se,
-    })
+        TMLESurvivalResult {
+            survival_diff,
+            time_points,
+            se: se_vec,
+            ci_lower,
+            ci_upper,
+            rmst_diff,
+            rmst_se,
+        }
+    }))
 }
 
 #[cfg(test)]

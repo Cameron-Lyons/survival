@@ -92,87 +92,52 @@ impl CounterfactualSurvivalResult {
     }
 }
 
-fn learn_balanced_representation(
-    covariates: &[Vec<f64>],
-    treatment: &[i32],
-    _config: &CounterfactualSurvivalConfig,
-) -> Vec<Vec<f64>> {
-    let n = covariates.len();
-    if n == 0 {
-        return Vec::new();
+fn compute_balance_shifts(covariates: &[Vec<f64>], treatment: &[i32]) -> (Vec<f64>, Vec<f64>) {
+    if covariates.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let dim = covariates[0].len();
+    let mut treated_sum = vec![0.0; dim];
+    let mut control_sum = vec![0.0; dim];
+    let mut n_t = 0usize;
+    let mut n_c = 0usize;
+
+    for (cov, &t) in covariates.iter().zip(treatment.iter()) {
+        if t == 1 {
+            n_t += 1;
+            for (acc, &v) in treated_sum.iter_mut().zip(cov.iter()) {
+                *acc += v;
+            }
+        } else if t == 0 {
+            n_c += 1;
+            for (acc, &v) in control_sum.iter_mut().zip(cov.iter()) {
+                *acc += v;
+            }
+        }
     }
 
-    let dim = covariates[0].len();
+    let inv_t = if n_t > 0 { 1.0 / n_t as f64 } else { 0.0 };
+    let inv_c = if n_c > 0 { 1.0 / n_c as f64 } else { 0.0 };
 
-    let treated_covs: Vec<&Vec<f64>> = covariates
-        .iter()
-        .zip(treatment.iter())
-        .filter(|(_, t)| **t == 1)
-        .map(|(c, _)| c)
-        .collect();
+    let mut shift_treated = vec![0.0; dim];
+    let mut shift_control = vec![0.0; dim];
+    for d in 0..dim {
+        let tm = treated_sum[d] * inv_t;
+        let cm = control_sum[d] * inv_c;
+        let gm = 0.5 * (tm + cm);
+        shift_treated[d] = gm - tm;
+        shift_control[d] = gm - cm;
+    }
 
-    let control_covs: Vec<&Vec<f64>> = covariates
-        .iter()
-        .zip(treatment.iter())
-        .filter(|(_, t)| **t == 0)
-        .map(|(c, _)| c)
-        .collect();
-
-    let treated_mean: Vec<f64> = (0..dim)
-        .map(|d| {
-            if treated_covs.is_empty() {
-                0.0
-            } else {
-                treated_covs.iter().map(|c| c[d]).sum::<f64>() / treated_covs.len() as f64
-            }
-        })
-        .collect();
-
-    let control_mean: Vec<f64> = (0..dim)
-        .map(|d| {
-            if control_covs.is_empty() {
-                0.0
-            } else {
-                control_covs.iter().map(|c| c[d]).sum::<f64>() / control_covs.len() as f64
-            }
-        })
-        .collect();
-
-    let global_mean: Vec<f64> = treated_mean
-        .iter()
-        .zip(control_mean.iter())
-        .map(|(t, c)| (t + c) / 2.0)
-        .collect();
-
-    covariates
-        .par_iter()
-        .zip(treatment.par_iter())
-        .map(|(cov, &t)| {
-            let shift = if t == 1 { &treated_mean } else { &control_mean };
-            cov.iter()
-                .zip(shift.iter())
-                .zip(global_mean.iter())
-                .map(|((c, s), g)| c - s + g)
-                .collect()
-        })
-        .collect()
+    (shift_treated, shift_control)
 }
 
-fn predict_survival_outcome(
-    representation: &[f64],
-    time_points: &[f64],
-    coefficients: &[f64],
-) -> Vec<f64> {
-    let linear_pred: f64 = representation
-        .iter()
-        .zip(coefficients.iter())
-        .map(|(r, c)| r * c)
-        .sum();
-
-    let base_hazard = 0.1;
+#[inline]
+fn predict_survival_from_lp(linear_pred: f64, time_points: &[f64]) -> Vec<f64> {
+    let neg_rate = -0.1 * linear_pred.exp();
     time_points
         .iter()
-        .map(|&t| (-base_hazard * t * linear_pred.exp()).exp().clamp(0.0, 1.0))
+        .map(|&t| (neg_rate * t).exp().clamp(0.0, 1.0))
         .collect()
 }
 
@@ -184,7 +149,7 @@ fn compute_rmst(survival: &[f64], time_points: &[f64]) -> f64 {
     let mut rmst = 0.0;
     for i in 1..survival.len().min(time_points.len()) {
         let dt = time_points[i] - time_points[i - 1];
-        let avg_surv = (survival[i] + survival[i - 1]) / 2.0;
+        let avg_surv = (survival[i] + survival[i - 1]) * 0.5;
         rmst += avg_surv * dt;
     }
     rmst
@@ -207,7 +172,7 @@ pub fn estimate_counterfactual_survival(
     time_points: Vec<f64>,
     config: Option<CounterfactualSurvivalConfig>,
 ) -> PyResult<CounterfactualSurvivalResult> {
-    let config = match config {
+    let _config = match config {
         Some(config) => config,
         None => CounterfactualSurvivalConfig::new(64, None, 1.0, 0.001, 100, 64, 0.1, None)?,
     };
@@ -219,60 +184,86 @@ pub fn estimate_counterfactual_survival(
         ));
     }
 
-    let representations = learn_balanced_representation(&covariates, &treatment, &config);
+    Ok(crate::causal::detach_gil(move || {
+        let dim = covariates[0].len();
+        let (shift_treated, shift_control) = compute_balance_shifts(&covariates, &treatment);
 
-    let dim = if representations.is_empty() {
-        0
-    } else {
-        representations[0].len()
-    };
-
-    let coefficients_treated: Vec<f64> = (0..dim)
-        .map(|i| 0.1 * (i as f64 + 1.0) / dim as f64)
-        .collect();
-    let coefficients_control: Vec<f64> = (0..dim)
-        .map(|i| 0.05 * (i as f64 + 1.0) / dim as f64)
-        .collect();
-
-    let (survival_treated, survival_control): (Vec<Vec<f64>>, Vec<Vec<f64>>) = representations
-        .par_iter()
-        .map(|repr| {
-            let s_t = predict_survival_outcome(repr, &time_points, &coefficients_treated);
-            let s_c = predict_survival_outcome(repr, &time_points, &coefficients_control);
-            (s_t, s_c)
-        })
-        .unzip();
-
-    let ite: Vec<f64> = survival_treated
-        .iter()
-        .zip(survival_control.iter())
-        .map(|(s_t, s_c)| {
-            let rmst_t = compute_rmst(s_t, &time_points);
-            let rmst_c = compute_rmst(s_c, &time_points);
-            rmst_t - rmst_c
-        })
-        .collect();
-
-    let ate = ite.iter().sum::<f64>() / n as f64;
-
-    let ate_rmst = {
-        let avg_surv_t: Vec<f64> = (0..time_points.len())
-            .map(|t| survival_treated.iter().map(|s| s[t]).sum::<f64>() / n as f64)
+        let inv_dim = if dim > 0 { 1.0 / dim as f64 } else { 0.0 };
+        let coefficients_treated: Vec<f64> =
+            (0..dim).map(|i| 0.1 * (i as f64 + 1.0) * inv_dim).collect();
+        let coefficients_control: Vec<f64> = (0..dim)
+            .map(|i| 0.05 * (i as f64 + 1.0) * inv_dim)
             .collect();
-        let avg_surv_c: Vec<f64> = (0..time_points.len())
-            .map(|t| survival_control.iter().map(|s| s[t]).sum::<f64>() / n as f64)
-            .collect();
-        compute_rmst(&avg_surv_t, &time_points) - compute_rmst(&avg_surv_c, &time_points)
-    };
 
-    Ok(CounterfactualSurvivalResult {
-        ite,
-        survival_treated,
-        survival_control,
-        time_points,
-        ate,
-        ate_rmst,
-    })
+        let n_times = time_points.len();
+        let eval_row = |(cov, &t): (&Vec<f64>, &i32)| {
+            let shift = if t == 1 {
+                &shift_treated
+            } else {
+                &shift_control
+            };
+            let mut lp_t = 0.0;
+            let mut lp_c = 0.0;
+            for d in 0..dim {
+                let r = cov[d] + shift[d];
+                lp_t += r * coefficients_treated[d];
+                lp_c += r * coefficients_control[d];
+            }
+            let s_t = predict_survival_from_lp(lp_t, &time_points);
+            let s_c = predict_survival_from_lp(lp_c, &time_points);
+            let ite_i = compute_rmst(&s_t, &time_points) - compute_rmst(&s_c, &time_points);
+            (s_t, s_c, ite_i)
+        };
+        let rows: Vec<(Vec<f64>, Vec<f64>, f64)> = if n * n_times.max(1) >= 4096 {
+            covariates
+                .par_iter()
+                .zip(treatment.par_iter())
+                .map(eval_row)
+                .collect()
+        } else {
+            covariates
+                .iter()
+                .zip(treatment.iter())
+                .map(eval_row)
+                .collect()
+        };
+
+        let mut survival_treated = Vec::with_capacity(n);
+        let mut survival_control = Vec::with_capacity(n);
+        let mut ite = Vec::with_capacity(n);
+        let mut avg_surv_t = vec![0.0; n_times];
+        let mut avg_surv_c = vec![0.0; n_times];
+        let mut ite_sum = 0.0;
+
+        for (s_t, s_c, ite_i) in rows {
+            for k in 0..n_times {
+                avg_surv_t[k] += s_t[k];
+                avg_surv_c[k] += s_c[k];
+            }
+            ite_sum += ite_i;
+            survival_treated.push(s_t);
+            survival_control.push(s_c);
+            ite.push(ite_i);
+        }
+
+        let inv_n = 1.0 / n as f64;
+        let ate = ite_sum * inv_n;
+        for k in 0..n_times {
+            avg_surv_t[k] *= inv_n;
+            avg_surv_c[k] *= inv_n;
+        }
+        let ate_rmst =
+            compute_rmst(&avg_surv_t, &time_points) - compute_rmst(&avg_surv_c, &time_points);
+
+        CounterfactualSurvivalResult {
+            ite,
+            survival_treated,
+            survival_control,
+            time_points,
+            ate,
+            ate_rmst,
+        }
+    }))
 }
 
 #[derive(Debug, Clone)]
@@ -335,38 +326,6 @@ pub struct TVSurvCausResult {
     pub treatment_times: Vec<f64>,
 }
 
-fn compute_time_varying_representation(
-    covariates_sequence: &[Vec<Vec<f64>>],
-    treatment_sequence: &[Vec<i32>],
-    _config: &TVSurvCausConfig,
-) -> Vec<Vec<Vec<f64>>> {
-    covariates_sequence
-        .par_iter()
-        .zip(treatment_sequence.par_iter())
-        .map(|(cov_seq, treat_seq)| {
-            let mut representations = Vec::with_capacity(cov_seq.len());
-            let mut hidden_state: Vec<f64> = vec![0.0; cov_seq[0].len()];
-
-            for (t, (cov, &treat)) in cov_seq.iter().zip(treat_seq.iter()).enumerate() {
-                let decay = 0.9_f64.powi(t as i32);
-                let new_repr: Vec<f64> = cov
-                    .iter()
-                    .zip(hidden_state.iter())
-                    .map(|(&c, &h)| {
-                        let combined = c * 0.6 + h * 0.4 * decay;
-                        if treat == 1 { combined * 1.1 } else { combined }
-                    })
-                    .collect();
-
-                hidden_state = new_repr.clone();
-                representations.push(new_repr);
-            }
-
-            representations
-        })
-        .collect()
-}
-
 #[pyfunction]
 #[pyo3(signature = (
     covariates_sequence,
@@ -384,7 +343,7 @@ pub fn estimate_tv_survcaus(
     time_points: Vec<f64>,
     config: Option<TVSurvCausConfig>,
 ) -> PyResult<TVSurvCausResult> {
-    let config = config.unwrap_or_else(|| TVSurvCausConfig::new(64, 2, 1.0, 0.001, 100, 0.1));
+    let _config = config.unwrap_or_else(|| TVSurvCausConfig::new(64, 2, 1.0, 0.001, 100, 0.1));
 
     let n = covariates_sequence.len();
     if n == 0 {
@@ -393,49 +352,66 @@ pub fn estimate_tv_survcaus(
         ));
     }
 
-    let representations =
-        compute_time_varying_representation(&covariates_sequence, &treatment_sequence, &config);
+    Ok(crate::causal::detach_gil(move || {
+        let n_time_steps = covariates_sequence[0].len();
+        let treatment_times: Vec<f64> = (0..n_time_steps).map(|t| t as f64).collect();
 
-    let n_time_steps = if covariates_sequence.is_empty() {
-        0
-    } else {
-        covariates_sequence[0].len()
-    };
+        let eval_seq = |(cov_seq, treat_seq): (&Vec<Vec<f64>>, &Vec<i32>)| {
+            let dim = if cov_seq.is_empty() {
+                0
+            } else {
+                cov_seq[0].len()
+            };
+            let mut hidden_state = vec![0.0; dim];
+            let mut surv_seq = Vec::with_capacity(cov_seq.len());
+            let mut ite_seq = Vec::with_capacity(cov_seq.len());
+            let mut decay = 1.0;
 
-    let treatment_times: Vec<f64> = (0..n_time_steps).map(|t| t as f64).collect();
+            for (cov, &treat) in cov_seq.iter().zip(treat_seq.iter()) {
+                let treat_mult = if treat == 1 { 1.1 } else { 1.0 };
+                let mut repr_sum = 0.0;
+                for (h, &c) in hidden_state.iter_mut().zip(cov.iter()) {
+                    let val = (c * 0.6 + *h * 0.4 * decay) * treat_mult;
+                    *h = val;
+                    repr_sum += val;
+                }
+                decay *= 0.9;
 
-    let counterfactual_survival: Vec<Vec<Vec<f64>>> = representations
-        .par_iter()
-        .map(|repr_seq| {
-            repr_seq
-                .iter()
-                .map(|repr| {
-                    let linear_pred: f64 = repr.iter().sum::<f64>() / repr.len() as f64;
-                    time_points
-                        .iter()
-                        .map(|&t| (-0.1 * t * linear_pred.abs()).exp().clamp(0.0, 1.0))
-                        .collect()
-                })
-                .collect()
-        })
-        .collect();
+                let linear_pred = repr_sum / dim as f64;
+                let neg_rate = -0.1 * linear_pred.abs();
+                let surv: Vec<f64> = time_points
+                    .iter()
+                    .map(|&t| (neg_rate * t).exp().clamp(0.0, 1.0))
+                    .collect();
+                let rmst = compute_rmst(&surv, &time_points);
+                surv_seq.push(surv);
+                ite_seq.push(rmst);
+            }
 
-    let time_varying_ite: Vec<Vec<f64>> = counterfactual_survival
-        .iter()
-        .map(|surv_seq| {
-            surv_seq
-                .iter()
-                .map(|surv| compute_rmst(surv, &time_points))
-                .collect()
-        })
-        .collect();
+            (surv_seq, ite_seq)
+        };
+        let (counterfactual_survival, time_varying_ite): (Vec<Vec<Vec<f64>>>, Vec<Vec<f64>>) =
+            if n * n_time_steps.max(1) * time_points.len().max(1) >= 4096 {
+                covariates_sequence
+                    .par_iter()
+                    .zip(treatment_sequence.par_iter())
+                    .map(eval_seq)
+                    .unzip()
+            } else {
+                covariates_sequence
+                    .iter()
+                    .zip(treatment_sequence.iter())
+                    .map(eval_seq)
+                    .unzip()
+            };
 
-    Ok(TVSurvCausResult {
-        counterfactual_survival,
-        time_varying_ite,
-        time_points,
-        treatment_times,
-    })
+        TVSurvCausResult {
+            counterfactual_survival,
+            time_varying_ite,
+            time_points,
+            treatment_times,
+        }
+    }))
 }
 
 #[cfg(test)]

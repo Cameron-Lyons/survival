@@ -13,8 +13,9 @@ use super::config_validation::{
     ensure_positive_usize,
 };
 use super::utils::{
-    EarlyStopping, compute_duration_bins, linear_forward, relu_vec, shuffled_epoch_indices,
-    tensor_to_vec_f32, train_validation_split_indices, training_device,
+    EarlyStopping, compute_duration_bins, detach_gil, linear_forward_into,
+    linear_weight_and_bias_f32, relu_vec, shuffled_epoch_indices, tensor_to_vec_f32,
+    train_validation_split_indices, training_device,
 };
 
 include!("config.rs");

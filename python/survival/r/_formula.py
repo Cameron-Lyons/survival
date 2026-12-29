@@ -66,6 +66,7 @@ from ._surv import (
     _normalize_surv_type,
     _repeated_option,
     _strata,
+    _strata_factor_from_arrays,
     _subset_surv,
 )
 from ._types import (
@@ -3681,7 +3682,7 @@ def _strata_term(data: Any, spec: _StrataSpec, *, drop_unused: bool = True) -> S
     if isinstance(data, _FormulaRows) and spec in data.strata_cache:
         factor = data.strata_cache[spec]
         return _drop_empty_strata(factor) if drop_unused else factor
-    n = len(_materialize_1d(_column_source(data, spec.columns[0]), spec.columns[0]))
+    n = _column_length(_column_source(data, spec.columns[0]), spec.columns[0])
     shortlabel = spec.shortlabel
     if shortlabel is None and any(
         (term.transform is not None or term.arithmetic is not None)
@@ -3720,26 +3721,39 @@ def _with_strata_cache(data: Any, specs: Sequence[_StrataSpec], n: int) -> Any:
 def _strata_rows(factor: StrataFactor, rows: Sequence[int]) -> StrataFactor:
     """Subset evaluated strata, retaining the model frame's original factor levels."""
 
-    if factor._codes_array is not None:
+    arr = factor._codes_array
+    if arr is not None:
         idx = np.asarray(rows, dtype=np.intp)
-        if len(idx) == 0:
-            sub = np.empty(0, dtype=np.int64)
+        if idx.size == 0:
+            sub = np.empty(0, dtype=np.int32)
+            has_na = False
             counts = [0] * len(factor.levels)
-        elif (idx >= 0).all():
-            sub = factor._codes_array[idx]
-            valid = sub[sub >= 0]
-            counts = np.bincount(valid, minlength=len(factor.levels)).tolist()
+        elif int(idx.min()) < 0:
+            bad = idx < 0
+            safe = np.where(bad, 0, idx)
+            sub = np.where(bad, -1, arr[safe]).astype(np.int32, copy=False)
+            has_na = True
+            present = sub[sub >= 0]
+            counts = (
+                np.bincount(present, minlength=len(factor.levels))
+                .astype(np.int64, copy=False)
+                .tolist()
+                if factor.levels
+                else []
+            )
         else:
-            sub = np.where(idx < 0, -1, factor._codes_array[np.maximum(idx, 0)])
-            valid = sub[sub >= 0]
-            counts = np.bincount(valid, minlength=len(factor.levels)).tolist()
-        return StrataFactor(
-            codes=None,
-            levels=factor.levels,
-            labels=None,
-            counts=counts,
-            _codes_array=sub,
-        )
+            sub = arr[idx]
+            prev_has_na = factor.__dict__.get("_has_na")
+            has_na = False if prev_has_na is False else bool((sub < 0).any())
+            present = sub[sub >= 0] if has_na else sub
+            counts = (
+                np.bincount(present, minlength=len(factor.levels))
+                .astype(np.int64, copy=False)
+                .tolist()
+                if factor.levels
+                else []
+            )
+        return _strata_factor_from_arrays(sub, factor.levels, counts, has_na)
     factor_codes = factor.codes
     codes = [None if row < 0 else factor_codes[row] for row in rows]
     counts = [0] * len(factor.levels)
@@ -3762,19 +3776,27 @@ def _drop_empty_strata(factor: StrataFactor) -> StrataFactor:
         return factor
     kept = [code for code, count in enumerate(counts) if count]
     existing_labels = factor.__dict__.get("labels")
-    if factor._codes_array is not None:
-        remap_arr = np.full(len(counts), -1, dtype=np.int64)
+    arr = factor._codes_array
+    if arr is not None:
+        prev_has_na = factor.__dict__.get("_has_na")
+        has_na = prev_has_na if prev_has_na is not None else bool((arr < 0).any())
+        lut = np.full(len(counts), -1, dtype=np.int32)
         for new_code, old_code in enumerate(kept):
-            remap_arr[old_code] = new_code
-        arr = factor._codes_array
-        remapped = np.where(arr < 0, -1, remap_arr[np.maximum(arr, 0)])
-        return StrataFactor(
-            codes=None,
-            levels=[factor.levels[code] for code in kept],
-            labels=existing_labels,
-            counts=[counts[code] for code in kept],
-            _codes_array=remapped,
+            lut[old_code] = new_code
+        remapped = (
+            np.where(arr < 0, -1, lut[np.maximum(arr, 0)]).astype(np.int32, copy=False)
+            if has_na
+            else lut[arr]
         )
+        result = _strata_factor_from_arrays(
+            remapped,
+            [factor.levels[code] for code in kept],
+            [counts[code] for code in kept],
+            has_na,
+        )
+        if existing_labels is not None:
+            object.__setattr__(result, "labels", existing_labels)
+        return result
     remap = {code: i for i, code in enumerate(kept)}
     return StrataFactor(
         codes=[None if code is None else remap[code] for code in factor.codes],

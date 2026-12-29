@@ -1,12 +1,28 @@
 use crate::constants::{exp_ci_bounds_95, same_time};
-use crate::internal::matrix::{invert_matrix, solve_linear_system};
+use crate::internal::matrix::{matrix_inverse, matrix_rows};
 use crate::internal::validation::{
     validate_finite, validate_no_nan, validate_non_empty, validate_non_negative,
 };
+use ndarray::Array2;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-#[cfg(feature = "python")]
 use rayon::prelude::*;
+
+#[cfg(feature = "python")]
+#[inline]
+fn detach_cause_specific<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    let mut f = Some(f);
+    match pyo3::Python::try_attach(|py| py.detach(|| (f.take().unwrap())())) {
+        Some(result) => result,
+        None => (f.take().unwrap())(),
+    }
+}
+
+#[cfg(not(feature = "python"))]
+#[inline]
+fn detach_cause_specific<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[pyclass(module = "survival._survival", from_py_object)]
@@ -126,6 +142,20 @@ pub struct CauseSpecificCoxResult {
     pub cumulative_baseline_hazard: Vec<f64>,
 }
 
+#[cfg(feature = "python")]
+impl CauseSpecificCoxResult {
+    #[inline]
+    fn row_exp_lp(&self, x: &[f64], i: usize) -> f64 {
+        let p = self.coefficients.len();
+        x[i * p..(i + 1) * p]
+            .iter()
+            .zip(self.coefficients.iter())
+            .map(|(&xv, &c)| xv * c)
+            .sum::<f64>()
+            .exp()
+    }
+}
+
 #[pymethods]
 impl CauseSpecificCoxResult {
     fn __repr__(&self) -> String {
@@ -137,63 +167,59 @@ impl CauseSpecificCoxResult {
 
     #[cfg(feature = "python")]
     fn predict_cumulative_hazard(&self, x: Vec<f64>, n_obs: usize) -> Vec<Vec<f64>> {
-        let n_vars = self.coefficients.len();
-
-        (0..n_obs)
-            .into_par_iter()
-            .map(|i| {
-                let mut linear_pred = 0.0;
-                for j in 0..n_vars {
-                    linear_pred += x[i * n_vars + j] * self.coefficients[j];
-                }
-                let exp_lp = linear_pred.exp();
-
-                self.cumulative_baseline_hazard
-                    .iter()
-                    .map(|&h0| h0 * exp_lp)
-                    .collect()
-            })
-            .collect()
+        detach_cause_specific(|| {
+            (0..n_obs)
+                .into_par_iter()
+                .map(|i| {
+                    let exp_lp = self.row_exp_lp(&x, i);
+                    self.cumulative_baseline_hazard
+                        .iter()
+                        .map(|&h0| h0 * exp_lp)
+                        .collect()
+                })
+                .collect()
+        })
     }
 
     #[cfg(feature = "python")]
     fn predict_survival(&self, x: Vec<f64>, n_obs: usize) -> Vec<Vec<f64>> {
-        let cum_haz = self.predict_cumulative_hazard(x, n_obs);
-        cum_haz
-            .into_par_iter()
-            .map(|h| h.iter().map(|&ch| (-ch).exp()).collect())
-            .collect()
+        detach_cause_specific(|| {
+            (0..n_obs)
+                .into_par_iter()
+                .map(|i| {
+                    let neg_exp_lp = -self.row_exp_lp(&x, i);
+                    self.cumulative_baseline_hazard
+                        .iter()
+                        .map(|&h0| (h0 * neg_exp_lp).exp())
+                        .collect()
+                })
+                .collect()
+        })
     }
 
     #[cfg(feature = "python")]
     fn predict_cif(&self, x: Vec<f64>, n_obs: usize) -> Vec<Vec<f64>> {
-        let n_vars = self.coefficients.len();
-        let n_times = self.baseline_hazard_times.len();
+        detach_cause_specific(|| {
+            let n_times = self.baseline_hazard.len();
+            (0..n_obs)
+                .into_par_iter()
+                .map(|i| {
+                    let exp_lp = self.row_exp_lp(&x, i);
+                    let mut cif = Vec::with_capacity(n_times);
+                    let mut cum_inc = 0.0;
+                    let mut prev_surv = 1.0;
 
-        (0..n_obs)
-            .into_par_iter()
-            .map(|i| {
-                let mut linear_pred = 0.0;
-                for j in 0..n_vars {
-                    linear_pred += x[i * n_vars + j] * self.coefficients[j];
-                }
-                let exp_lp = linear_pred.exp();
+                    for &h0_t in &self.baseline_hazard {
+                        let h_t = h0_t * exp_lp;
+                        cum_inc += prev_surv * h_t;
+                        prev_surv *= (1.0 - h_t).max(0.0);
+                        cif.push(cum_inc);
+                    }
 
-                let mut cif = Vec::with_capacity(n_times);
-                let mut cum_inc = 0.0;
-                let mut prev_surv = 1.0;
-
-                for t in 0..n_times {
-                    let h0_t = self.baseline_hazard[t];
-                    let h_t = h0_t * exp_lp;
-                    cum_inc += prev_surv * h_t;
-                    prev_surv *= (1.0 - h_t).max(0.0);
-                    cif.push(cum_inc);
-                }
-
-                cif
-            })
-            .collect()
+                    cif
+                })
+                .collect()
+        })
     }
 }
 
@@ -276,133 +302,308 @@ fn observation_weight(weights: Option<&[f64]>, idx: usize) -> f64 {
     weights.map_or(1.0, |values| values[idx])
 }
 
-fn compute_cause_specific_gradient_hessian(
-    x: &[f64],
+struct CauseSpecificPrepared {
     n: usize,
     p: usize,
-    time: &[f64],
-    cause: &[i32],
-    weights: Option<&[f64]>,
+    x_desc: Vec<f64>,
+    time_desc: Vec<f64>,
+    cause_desc: Vec<i32>,
+    weights_desc: Option<Vec<f64>>,
+}
+
+impl CauseSpecificPrepared {
+    fn build(
+        x: &[f64],
+        n: usize,
+        p: usize,
+        time: &[f64],
+        cause: &[i32],
+        weights: Option<&[f64]>,
+    ) -> Self {
+        let mut sorted_desc: Vec<usize> = (0..n).collect();
+        sorted_desc.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
+
+        let mut x_desc = Vec::with_capacity(n * p);
+        let mut time_desc = Vec::with_capacity(n);
+        let mut cause_desc = Vec::with_capacity(n);
+        for &idx in &sorted_desc {
+            x_desc.extend_from_slice(&x[idx * p..(idx + 1) * p]);
+            time_desc.push(time[idx]);
+            cause_desc.push(cause[idx]);
+        }
+        let weights_desc = weights.map(|w| sorted_desc.iter().map(|&idx| w[idx]).collect());
+
+        Self {
+            n,
+            p,
+            x_desc,
+            time_desc,
+            cause_desc,
+            weights_desc,
+        }
+    }
+}
+
+struct CauseSpecificScratch {
+    eta: Vec<f64>,
+    exp_eta: Vec<f64>,
+    weighted_x: Vec<f64>,
+    x_bar: Vec<f64>,
+    ev_inv_risk: Vec<f64>,
+    row_weight: Vec<f64>,
+    gradient: Vec<f64>,
+    hessian: Vec<f64>,
+    aug: Vec<f64>,
+    rhs: Vec<f64>,
+    delta: Vec<f64>,
+}
+
+impl CauseSpecificScratch {
+    fn new(n: usize, p: usize) -> Self {
+        Self {
+            eta: vec![0.0; n],
+            exp_eta: vec![0.0; n],
+            weighted_x: vec![0.0; p],
+            x_bar: vec![0.0; p],
+            ev_inv_risk: vec![0.0; n],
+            row_weight: vec![0.0; n],
+            gradient: vec![0.0; p],
+            hessian: vec![0.0; p * p],
+            aug: vec![0.0; p * p],
+            rhs: vec![0.0; p],
+            delta: vec![0.0; p],
+        }
+    }
+}
+
+#[inline]
+fn is_at_risk_cause(c: i32, cause_of_interest: i32, treat_other_as: CensoringType) -> bool {
+    match treat_other_as {
+        CensoringType::Censored => true,
+        CensoringType::Competing => c == 0 || c == cause_of_interest,
+    }
+}
+
+fn compute_cause_specific_gradient_hessian_fast(
+    prep: &CauseSpecificPrepared,
     beta: &[f64],
     cause_of_interest: i32,
     treat_other_as: CensoringType,
-    _ties: &str,
-) -> (Vec<f64>, Vec<Vec<f64>>, f64) {
-    let eta: Vec<f64> = (0..n)
-        .map(|i| {
+    scratch: &mut CauseSpecificScratch,
+) -> f64 {
+    let n = prep.n;
+    let p = prep.p;
+
+    let all_zero_beta = beta.iter().all(|&b| b == 0.0);
+    if all_zero_beta {
+        scratch.eta.fill(0.0);
+        scratch.exp_eta.fill(1.0);
+    } else {
+        for ((eta_dst, exp_dst), row) in scratch
+            .eta
+            .iter_mut()
+            .zip(scratch.exp_eta.iter_mut())
+            .zip(prep.x_desc.chunks_exact(p))
+        {
             let mut e = 0.0;
-            for j in 0..p {
-                e += x[i * p + j] * beta[j];
+            for (&xv, &b) in row.iter().zip(beta.iter()) {
+                e += xv * b;
             }
-            e.clamp(-700.0, 700.0)
-        })
-        .collect();
-
-    let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
-
-    let mut sorted_indices: Vec<usize> = (0..n).collect();
-    sorted_indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
-
-    let is_at_risk = |idx: usize| -> bool {
-        match treat_other_as {
-            CensoringType::Censored => true,
-            CensoringType::Competing => cause[idx] == 0 || cause[idx] == cause_of_interest,
+            let clamped = e.clamp(-700.0, 700.0);
+            *eta_dst = clamped;
+            *exp_dst = clamped.exp();
         }
-    };
+    }
 
-    let mut gradient = vec![0.0; p];
-    let mut hessian = vec![vec![0.0; p]; p];
+    scratch.gradient.fill(0.0);
+    scratch.hessian.fill(0.0);
+    scratch.weighted_x.fill(0.0);
+
+    let weights = prep.weights_desc.as_deref();
+    let mut risk_sum = 0.0;
     let mut loglik = 0.0;
 
-    let mut risk_sum = 0.0;
-    let mut weighted_x = vec![0.0; p];
-    let mut weighted_x_outer = vec![vec![0.0; p]; p];
+    for r in 0..n {
+        let cw = observation_weight(weights, r);
+        let c = prep.cause_desc[r];
+        let row = &prep.x_desc[r * p..(r + 1) * p];
 
-    for &idx in &sorted_indices {
-        let case_weight = observation_weight(weights, idx);
-        if is_at_risk(idx) {
-            let w = case_weight * exp_eta[idx];
+        if is_at_risk_cause(c, cause_of_interest, treat_other_as) {
+            let w = cw * scratch.exp_eta[r];
             risk_sum += w;
-
-            for j in 0..p {
-                let xij = x[idx * p + j];
-                weighted_x[j] += w * xij;
-
-                for k in 0..p {
-                    let xik = x[idx * p + k];
-                    weighted_x_outer[j][k] += w * xij * xik;
-                }
+            for (wx, &x) in scratch.weighted_x.iter_mut().zip(row).take(p) {
+                *wx += w * x;
             }
         }
 
-        if cause[idx] == cause_of_interest && risk_sum > 0.0 {
-            loglik += case_weight * (eta[idx] - risk_sum.ln());
+        if c == cause_of_interest && risk_sum > 0.0 {
+            let inv_r = 1.0 / risk_sum;
+            loglik += cw * (scratch.eta[r] - risk_sum.ln());
+            scratch.ev_inv_risk[r] = cw * inv_r;
 
+            for (j, &x) in row.iter().enumerate().take(p) {
+                let xb = scratch.weighted_x[j] * inv_r;
+                scratch.x_bar[j] = xb;
+                scratch.gradient[j] += cw * (x - xb);
+            }
+
+            // hessian += cw * x_bar * x_bar^T (upper triangle)
             for j in 0..p {
-                let xij = x[idx * p + j];
-                let x_bar = weighted_x[j] / risk_sum;
-                gradient[j] += case_weight * (xij - x_bar);
-
-                for k in 0..p {
-                    let x_bar_k = weighted_x[k] / risk_sum;
-                    let x_outer_bar = weighted_x_outer[j][k] / risk_sum;
-                    hessian[j][k] -= case_weight * (x_outer_bar - x_bar * x_bar_k);
+                let c_xj = cw * scratch.x_bar[j];
+                let hrow = &mut scratch.hessian[j * p..(j + 1) * p];
+                for (h, &xb_k) in hrow[j..p].iter_mut().zip(&scratch.x_bar[j..p]) {
+                    *h += c_xj * xb_k;
                 }
+            }
+        } else {
+            scratch.ev_inv_risk[r] = 0.0;
+        }
+    }
+
+    // Backward suffix sum of ev_inv_risk to collapse weighted_x_outer into one weighted Gram pass.
+    let mut suffix = 0.0;
+    for r in (0..n).rev() {
+        suffix += scratch.ev_inv_risk[r];
+        let c = prep.cause_desc[r];
+        if suffix != 0.0 && is_at_risk_cause(c, cause_of_interest, treat_other_as) {
+            scratch.row_weight[r] = observation_weight(weights, r) * scratch.exp_eta[r] * suffix;
+        } else {
+            scratch.row_weight[r] = 0.0;
+        }
+    }
+
+    for r in 0..n {
+        let w = scratch.row_weight[r];
+        if w == 0.0 {
+            continue;
+        }
+        let row = &prep.x_desc[r * p..(r + 1) * p];
+        for j in 0..p {
+            let wxj = w * row[j];
+            let hrow = &mut scratch.hessian[j * p..(j + 1) * p];
+            for k in j..p {
+                hrow[k] -= wxj * row[k];
             }
         }
     }
 
-    (gradient, hessian, loglik)
+    for j in 0..p {
+        for k in (j + 1)..p {
+            scratch.hessian[k * p + j] = scratch.hessian[j * p + k];
+        }
+    }
+
+    loglik
 }
 
-fn compute_baseline_hazard(
+fn solve_linear_system_flat(
+    a: &[f64],
+    b: &[f64],
     n: usize,
-    time: &[f64],
-    cause: &[i32],
-    weights: Option<&[f64]>,
-    exp_eta: &[f64],
+    aug: &mut [f64],
+    rhs: &mut [f64],
+    x: &mut [f64],
+) -> bool {
+    aug.copy_from_slice(a);
+    rhs.copy_from_slice(b);
+
+    for i in 0..n {
+        let mut max_row = i;
+        let mut max_val = aug[i * n + i].abs();
+        for k in (i + 1)..n {
+            let v = aug[k * n + i].abs();
+            if v > max_val {
+                max_val = v;
+                max_row = k;
+            }
+        }
+        if max_row != i {
+            for col in i..n {
+                aug.swap(i * n + col, max_row * n + col);
+            }
+            rhs.swap(i, max_row);
+        }
+
+        let pivot = aug[i * n + i];
+        if pivot.abs() < 1e-12 {
+            return false;
+        }
+
+        let inv_pivot = 1.0 / pivot;
+        let rhs_i = rhs[i];
+        let (upper, lower) = aug.split_at_mut((i + 1) * n);
+        let pivot_row = &upper[i * n..(i + 1) * n];
+        for k in (i + 1)..n {
+            let lower_row = &mut lower[(k - i - 1) * n..(k - i) * n];
+            let factor = lower_row[i] * inv_pivot;
+            rhs[k] -= factor * rhs_i;
+            for col in i..n {
+                lower_row[col] -= factor * pivot_row[col];
+            }
+        }
+    }
+
+    for i in (0..n).rev() {
+        let mut sum = rhs[i];
+        let row = &aug[i * n..(i + 1) * n];
+        for j in (i + 1)..n {
+            sum -= row[j] * x[j];
+        }
+        x[i] = sum / row[i];
+    }
+
+    true
+}
+
+fn compute_baseline_hazard_fast(
+    prep: &CauseSpecificPrepared,
+    exp_eta_desc: &[f64],
     cause_of_interest: i32,
     treat_other_as: CensoringType,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    let mut sorted_indices: Vec<usize> = (0..n).collect();
-    sorted_indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
+    let n = prep.n;
+    let weights = prep.weights_desc.as_deref();
 
-    let is_at_risk = |idx: usize| -> bool {
-        match treat_other_as {
-            CensoringType::Censored => true,
-            CensoringType::Competing => cause[idx] == 0 || cause[idx] == cause_of_interest,
+    // `prep.*_desc` is sorted descending by time; ascending position `a` maps to `r = n - 1 - a`.
+    // Build suffix_risk[a] = sum_{m >= a, at_risk(m)} w_m * exp_eta_m in one O(n) pass.
+    let mut suffix_risk = vec![0.0; n + 1];
+    let mut running = 0.0;
+    for r in 0..n {
+        if is_at_risk_cause(prep.cause_desc[r], cause_of_interest, treat_other_as) {
+            running += observation_weight(weights, r) * exp_eta_desc[r];
         }
-    };
+        suffix_risk[n - 1 - r] = running;
+    }
 
     let mut unique_event_times = Vec::new();
     let mut baseline_hazard = Vec::new();
     let mut cumulative_hazard = Vec::new();
 
     let mut cum_h0 = 0.0;
-    let mut i = 0;
+    let mut a = 0usize;
+    let mut risk_ptr = 0usize;
 
-    while i < n {
-        let idx = sorted_indices[i];
-        if cause[idx] != cause_of_interest {
-            i += 1;
+    while a < n {
+        let r = n - 1 - a;
+        if prep.cause_desc[r] != cause_of_interest {
+            a += 1;
             continue;
         }
 
-        let current_time = time[idx];
+        let current_time = prep.time_desc[r];
+
+        while risk_ptr < n && prep.time_desc[n - 1 - risk_ptr] < current_time {
+            risk_ptr += 1;
+        }
+        let risk_sum = suffix_risk[risk_ptr];
 
         let mut n_events = 0.0;
-        while i < n && same_time(time[sorted_indices[i]], current_time) {
-            if cause[sorted_indices[i]] == cause_of_interest {
-                n_events += observation_weight(weights, sorted_indices[i]);
+        while a < n && same_time(prep.time_desc[n - 1 - a], current_time) {
+            let r_cur = n - 1 - a;
+            if prep.cause_desc[r_cur] == cause_of_interest {
+                n_events += observation_weight(weights, r_cur);
             }
-            i += 1;
-        }
-
-        let mut risk_sum = 0.0;
-        for &j in &sorted_indices {
-            if time[j] >= current_time && is_at_risk(j) {
-                risk_sum += observation_weight(weights, j) * exp_eta[j];
-            }
+            a += 1;
         }
 
         if risk_sum > 0.0 && n_events > 0.0 {
@@ -432,33 +633,35 @@ pub fn cause_specific_cox(
     validate_cause_specific_inputs(&x, n_obs, n_vars, &time, &cause, weights.as_deref())?;
     validate_cause_specific_config(config)?;
 
-    cause_specific_cox_fit(&x, n_obs, n_vars, &time, &cause, config, weights.as_deref())
+    let config_cloned = config.clone();
+    Ok(detach_cause_specific(move || {
+        let prep =
+            CauseSpecificPrepared::build(&x, n_obs, n_vars, &time, &cause, weights.as_deref());
+        cause_specific_cox_fit_prepared(&prep, &config_cloned)
+    }))
 }
 
-fn cause_specific_cox_fit(
-    x: &[f64],
-    n_obs: usize,
-    n_vars: usize,
-    time: &[f64],
-    cause: &[i32],
+fn cause_specific_cox_fit_prepared(
+    prep: &CauseSpecificPrepared,
     config: &CauseSpecificCoxConfig,
-    weights: Option<&[f64]>,
-) -> PyResult<CauseSpecificCoxResult> {
-    debug_assert_eq!(x.len(), n_obs * n_vars);
-    debug_assert_eq!(time.len(), n_obs);
-    debug_assert_eq!(cause.len(), n_obs);
-    debug_assert!(weights.is_none_or(|values| values.len() == n_obs));
+) -> CauseSpecificCoxResult {
+    let n_obs = prep.n;
+    let n_vars = prep.p;
 
-    let n_events = cause
-        .iter()
-        .filter(|&&c| c == config.cause_of_interest)
-        .count();
-    let n_competing = cause
-        .iter()
-        .filter(|&&c| c > 0 && c != config.cause_of_interest)
-        .count();
-    let n_censored = cause.iter().filter(|&&c| c == 0).count();
+    let mut n_events = 0usize;
+    let mut n_competing = 0usize;
+    let mut n_censored = 0usize;
+    for &c in &prep.cause_desc {
+        if c == config.cause_of_interest {
+            n_events += 1;
+        } else if c == 0 {
+            n_censored += 1;
+        } else if c > 0 {
+            n_competing += 1;
+        }
+    }
 
+    let mut scratch = CauseSpecificScratch::new(n_obs, n_vars);
     let mut beta = vec![0.0; n_vars];
     let mut converged = false;
     let mut n_iter = 0;
@@ -467,31 +670,29 @@ fn cause_specific_cox_fit(
     for iter in 0..config.max_iter {
         n_iter = iter + 1;
 
-        let (gradient, hessian, ll) = compute_cause_specific_gradient_hessian(
-            x,
-            n_obs,
-            n_vars,
-            time,
-            cause,
-            weights,
+        loglik = compute_cause_specific_gradient_hessian_fast(
+            prep,
             &beta,
             config.cause_of_interest,
             config.treat_other_causes_as,
-            &config.ties,
+            &mut scratch,
         );
-        loglik = ll;
 
-        let neg_hessian: Vec<Vec<f64>> = hessian.to_vec();
+        if !solve_linear_system_flat(
+            &scratch.hessian,
+            &scratch.gradient,
+            n_vars,
+            &mut scratch.aug,
+            &mut scratch.rhs,
+            &mut scratch.delta,
+        ) {
+            break;
+        }
 
-        let delta = match solve_linear_system(&neg_hessian, &gradient) {
-            Some(d) => d,
-            None => break,
-        };
-
-        let max_change: f64 = delta.iter().map(|d| d.abs()).fold(0.0, f64::max);
-
-        for j in 0..n_vars {
-            beta[j] += delta[j];
+        let mut max_change = 0.0f64;
+        for (b, &d) in beta.iter_mut().zip(&scratch.delta).take(n_vars) {
+            max_change = max_change.max(d.abs());
+            *b += d;
         }
 
         if max_change < config.tol {
@@ -500,22 +701,19 @@ fn cause_specific_cox_fit(
         }
     }
 
-    let (_, final_hessian, _) = compute_cause_specific_gradient_hessian(
-        x,
-        n_obs,
-        n_vars,
-        time,
-        cause,
-        weights,
+    compute_cause_specific_gradient_hessian_fast(
+        prep,
         &beta,
         config.cause_of_interest,
         config.treat_other_causes_as,
-        &config.ties,
+        &mut scratch,
     );
 
-    let neg_hessian: Vec<Vec<f64>> = final_hessian.to_vec();
-
-    let var_cov = invert_matrix(&neg_hessian).unwrap_or_else(|| vec![vec![0.0; n_vars]; n_vars]);
+    let final_hess_mat = Array2::from_shape_vec((n_vars, n_vars), scratch.hessian.clone())
+        .expect("hessian dimensions match n_vars * n_vars");
+    let var_cov = matrix_inverse(&final_hess_mat)
+        .map(|inv| matrix_rows(&inv))
+        .unwrap_or_else(|| vec![vec![0.0; n_vars]; n_vars]);
 
     let std_errors: Vec<f64> = (0..n_vars)
         .map(|j| {
@@ -530,27 +728,15 @@ fn cause_specific_cox_fit(
 
     let (hr_ci_lower, hr_ci_upper) = exp_ci_bounds_95(&beta, &std_errors);
 
-    let exp_eta: Vec<f64> = (0..n_obs)
-        .map(|i| {
-            let mut e = 0.0;
-            for j in 0..n_vars {
-                e += x[i * n_vars + j] * beta[j];
-            }
-            e.clamp(-700.0, 700.0).exp()
-        })
-        .collect();
-
-    let (baseline_times, baseline_hazard, cum_baseline_hazard) = compute_baseline_hazard(
-        n_obs,
-        time,
-        cause,
-        weights,
-        &exp_eta,
+    // `scratch.exp_eta` already holds exp(clamped(x_desc * beta)) from the final Hessian evaluation.
+    let (baseline_times, baseline_hazard, cum_baseline_hazard) = compute_baseline_hazard_fast(
+        prep,
+        &scratch.exp_eta,
         config.cause_of_interest,
         config.treat_other_causes_as,
     );
 
-    Ok(CauseSpecificCoxResult {
+    CauseSpecificCoxResult {
         coefficients: beta,
         std_errors,
         hazard_ratios,
@@ -567,7 +753,7 @@ fn cause_specific_cox_fit(
         baseline_hazard_times: baseline_times,
         baseline_hazard,
         cumulative_baseline_hazard: cum_baseline_hazard,
-    })
+    }
 }
 
 #[pyfunction]
@@ -594,19 +780,25 @@ pub fn cause_specific_cox_all(
     }
     validate_cause_specific_inputs(&x, n_obs, n_vars, &time, &cause, weights.as_deref())?;
 
-    let mut results = Vec::with_capacity(max_cause as usize);
-    let weights = weights.as_deref();
-
-    for c in 1..=max_cause {
-        let config =
-            CauseSpecificCoxConfig::new(c, CensoringType::Censored, max_iter, tol, "breslow")?;
-
-        let result = cause_specific_cox_fit(&x, n_obs, n_vars, &time, &cause, &config, weights)?;
-
-        results.push(result);
-    }
-
-    Ok(results)
+    Ok(detach_cause_specific(move || {
+        let prep =
+            CauseSpecificPrepared::build(&x, n_obs, n_vars, &time, &cause, weights.as_deref());
+        let fit_cause = |c| {
+            let config = CauseSpecificCoxConfig {
+                cause_of_interest: c,
+                treat_other_causes_as: CensoringType::Censored,
+                max_iter,
+                tol,
+                ties: String::from("breslow"),
+            };
+            cause_specific_cox_fit_prepared(&prep, &config)
+        };
+        if max_cause >= 2 && n_obs * n_vars >= 1024 {
+            (1..=max_cause).into_par_iter().map(fit_cause).collect()
+        } else {
+            (1..=max_cause).map(fit_cause).collect()
+        }
+    }))
 }
 
 #[cfg(test)]

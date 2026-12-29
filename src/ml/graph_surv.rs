@@ -2,6 +2,8 @@ use pyo3::prelude::*;
 #[cfg(feature = "python")]
 use rayon::prelude::*;
 
+use super::utils::detach_gil;
+
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct GraphSurvConfig {
@@ -83,26 +85,34 @@ fn message_passing(
     biases: &[f64],
 ) -> Vec<Vec<f64>> {
     let n_nodes = node_features.len();
+    if n_nodes == 0 {
+        return Vec::new();
+    }
+    let in_dim = node_features[0].len();
     let hidden_dim = weights.len();
 
     let mut output = vec![vec![0.0; hidden_dim]; n_nodes];
+    let mut aggregated = vec![0.0; in_dim];
 
     for i in 0..n_nodes {
-        let mut aggregated = vec![0.0; node_features[0].len()];
+        aggregated.fill(0.0);
         let mut neighbor_count = 0.0;
+        let adj_i = &adjacency[i];
 
-        for j in 0..n_nodes {
-            if adjacency[i][j] > 0.0 {
-                for (k, &f) in node_features[j].iter().enumerate() {
-                    aggregated[k] += adjacency[i][j] * f;
+        for (j, &a_ij) in adj_i.iter().enumerate().take(n_nodes) {
+            if a_ij > 0.0 {
+                let nf_j = &node_features[j];
+                for (dst, &f) in aggregated.iter_mut().zip(nf_j.iter()) {
+                    *dst += a_ij * f;
                 }
-                neighbor_count += adjacency[i][j];
+                neighbor_count += a_ij;
             }
         }
 
         if neighbor_count > 0.0 {
+            let inv_nc = 1.0 / neighbor_count;
             for a in &mut aggregated {
-                *a /= neighbor_count;
+                *a *= inv_nc;
             }
         }
 
@@ -123,7 +133,21 @@ fn message_passing(
     output
 }
 
-#[cfg(feature = "python")]
+#[cfg(any(test, feature = "python"))]
+fn project_nodes_flat(node_features: &[Vec<f64>], weights: &[Vec<f64>]) -> (Vec<f64>, usize) {
+    let n_nodes = node_features.len();
+    let out_dim = weights.len();
+    let mut projected = Vec::with_capacity(n_nodes * out_dim);
+    for nf in node_features {
+        for w in weights {
+            let dot: f64 = nf.iter().zip(w.iter()).map(|(&f, &wi)| f * wi).sum();
+            projected.push(dot);
+        }
+    }
+    (projected, out_dim)
+}
+
+#[cfg(any(test, feature = "python"))]
 fn graph_attention(
     node_features: &[Vec<f64>],
     adjacency: &[Vec<f64>],
@@ -133,81 +157,63 @@ fn graph_attention(
     num_heads: usize,
 ) -> Vec<Vec<f64>> {
     let n_nodes = node_features.len();
+    if n_nodes == 0 {
+        return Vec::new();
+    }
     let d_model = node_features[0].len();
     let d_head = d_model / num_heads.max(1);
+    let inv_sqrt_d_head = 1.0 / (d_head as f64).sqrt();
+
+    // Precompute Q, K, V projections once in O(n * d^2) instead of O(n^2 * d^2).
+    let (queries, q_dim) = project_nodes_flat(node_features, query_weights);
+    let (keys, k_dim) = project_nodes_flat(node_features, key_weights);
+    let (values, v_dim) = project_nodes_flat(node_features, value_weights);
+    let qk_dim = q_dim.min(k_dim);
+    let out_dim = d_model.min(v_dim);
 
     let mut output = vec![vec![0.0; d_model]; n_nodes];
+    let mut attention_weights: Vec<(usize, f64)> = Vec::with_capacity(n_nodes);
 
     for i in 0..n_nodes {
-        let query: Vec<f64> = query_weights
-            .iter()
-            .map(|w| {
-                node_features[i]
-                    .iter()
-                    .zip(w.iter())
-                    .map(|(&f, &wi)| f * wi)
-                    .sum()
-            })
-            .collect();
+        let q_i = &queries[i * q_dim..i * q_dim + qk_dim];
+        let adj_i = &adjacency[i];
 
-        let mut attention_sum = vec![0.0; d_model];
-        let mut attention_weights = Vec::new();
+        attention_weights.clear();
+        let mut max_score = f64::NEG_INFINITY;
 
-        for j in 0..n_nodes {
-            if adjacency[i][j] > 0.0 || i == j {
-                let key: Vec<f64> = key_weights
+        for (j, &a_ij) in adj_i.iter().enumerate().take(n_nodes) {
+            if a_ij > 0.0 || i == j {
+                let k_j = &keys[j * k_dim..j * k_dim + qk_dim];
+                let score = q_i
                     .iter()
-                    .map(|w| {
-                        node_features[j]
-                            .iter()
-                            .zip(w.iter())
-                            .map(|(&f, &wi)| f * wi)
-                            .sum()
-                    })
-                    .collect();
-
-                let score: f64 = query
-                    .iter()
-                    .zip(key.iter())
+                    .zip(k_j.iter())
                     .map(|(&q, &k)| q * k)
                     .sum::<f64>()
-                    / (d_head as f64).sqrt();
-
+                    * inv_sqrt_d_head;
+                if score > max_score {
+                    max_score = score;
+                }
                 attention_weights.push((j, score));
             }
         }
 
         if !attention_weights.is_empty() {
-            let max_score = attention_weights
-                .iter()
-                .map(|(_, s)| *s)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let exp_sum: f64 = attention_weights
-                .iter()
-                .map(|(_, s)| (s - max_score).exp())
-                .sum();
-
-            for (j, score) in &attention_weights {
-                let att = (score - max_score).exp() / exp_sum;
-
-                let value: Vec<f64> = value_weights
-                    .iter()
-                    .map(|w| {
-                        node_features[*j]
-                            .iter()
-                            .zip(w.iter())
-                            .map(|(&f, &wi)| f * wi)
-                            .sum()
-                    })
-                    .collect();
-
-                for (k, &v) in value.iter().enumerate() {
-                    attention_sum[k] += att * v;
+            let mut exp_sum = 0.0;
+            for &mut (_, ref mut score) in &mut attention_weights {
+                let e = (*score - max_score).exp();
+                *score = e;
+                exp_sum += e;
+            }
+            let inv_exp_sum = 1.0 / exp_sum;
+            let out_i = &mut output[i][..out_dim];
+            for &(j, exp_s) in &attention_weights {
+                let att = exp_s * inv_exp_sum;
+                let v_j = &values[j * v_dim..j * v_dim + out_dim];
+                for (dst, &v) in out_i.iter_mut().zip(v_j.iter()) {
+                    *dst += att * v;
                 }
             }
         }
-
-        output[i] = attention_sum;
     }
 
     output
@@ -256,6 +262,32 @@ pub struct GraphSurvModel {
     _n_node_features: usize,
 }
 
+#[cfg(feature = "python")]
+impl GraphSurvModel {
+    fn forward_layers(&self, mut hidden: Vec<Vec<f64>>, adj: &[Vec<f64>]) -> Vec<Vec<f64>> {
+        for layer in 0..self.config.num_layers {
+            hidden = if self.config.aggregation == "attention" {
+                graph_attention(
+                    &hidden,
+                    adj,
+                    &self.query_weights,
+                    &self.key_weights,
+                    &self.value_weights,
+                    self.config.num_heads,
+                )
+            } else {
+                message_passing(
+                    &hidden,
+                    adj,
+                    &self.layer_weights[layer],
+                    &self.layer_biases[layer],
+                )
+            };
+        }
+        hidden
+    }
+}
+
 #[pymethods]
 impl GraphSurvModel {
     #[cfg(feature = "python")]
@@ -268,62 +300,46 @@ impl GraphSurvModel {
             return Ok(Vec::new());
         }
 
-        let survival: Vec<Vec<f64>> = node_features
-            .par_iter()
-            .zip(adjacency_matrices.par_iter())
-            .map(|(nodes, adj)| {
-                let mut hidden = nodes.clone();
+        let survival: Vec<Vec<f64>> = detach_gil(|| {
+            node_features
+                .par_iter()
+                .zip(adjacency_matrices.par_iter())
+                .map(|(nodes, adj)| {
+                    let hidden = self.forward_layers(nodes.clone(), adj);
+                    let graph_repr = global_pooling(&hidden, &self.config.aggregation);
 
-                for layer in 0..self.config.num_layers {
-                    hidden = if self.config.aggregation == "attention" {
-                        graph_attention(
-                            &hidden,
-                            adj,
-                            &self.query_weights,
-                            &self.key_weights,
-                            &self.value_weights,
-                            self.config.num_heads,
-                        )
-                    } else {
-                        message_passing(
-                            &hidden,
-                            adj,
-                            &self.layer_weights[layer],
-                            &self.layer_biases[layer],
-                        )
-                    };
-                }
-
-                let graph_repr = global_pooling(&hidden, &self.config.aggregation);
-
-                let logits: Vec<f64> = self
-                    .output_weights
-                    .iter()
-                    .zip(self.output_biases.iter())
-                    .map(|(w, &b)| {
+                    let n_bins = self.output_weights.len();
+                    let mut surv = Vec::with_capacity(n_bins);
+                    let mut max_logit = f64::NEG_INFINITY;
+                    for (w, &b) in self.output_weights.iter().zip(self.output_biases.iter()) {
                         let sum: f64 = graph_repr
                             .iter()
                             .zip(w.iter())
                             .map(|(&g, &wi)| g * wi)
-                            .sum();
-                        sum + b
-                    })
-                    .collect();
+                            .sum::<f64>()
+                            + b;
+                        if sum > max_logit {
+                            max_logit = sum;
+                        }
+                        surv.push(sum);
+                    }
 
-                let max_logit = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                let exp_logits: Vec<f64> = logits.iter().map(|&l| (l - max_logit).exp()).collect();
-                let sum_exp: f64 = exp_logits.iter().sum();
-                let probs: Vec<f64> = exp_logits.iter().map(|&e| e / sum_exp).collect();
-
-                let mut surv = vec![0.0; probs.len()];
-                let mut cumsum = 0.0;
-                for i in (0..probs.len()).rev() {
-                    cumsum += probs[i];
-                    surv[i] = cumsum.min(1.0);
-                }
-                surv
-            })
-            .collect();
+                    let mut sum_exp = 0.0;
+                    for v in &mut surv {
+                        let e = (*v - max_logit).exp();
+                        *v = e;
+                        sum_exp += e;
+                    }
+                    let inv_sum_exp = 1.0 / sum_exp;
+                    let mut cumsum = 0.0;
+                    for v in surv.iter_mut().rev() {
+                        cumsum += *v * inv_sum_exp;
+                        *v = cumsum.min(1.0);
+                    }
+                    surv
+                })
+                .collect()
+        });
 
         Ok(survival)
     }
@@ -334,29 +350,9 @@ impl GraphSurvModel {
         node_features: Vec<Vec<f64>>,
         adjacency: Vec<Vec<f64>>,
     ) -> PyResult<Vec<Vec<f64>>> {
-        let mut hidden = node_features;
-
-        for layer in 0..self.config.num_layers {
-            hidden = if self.config.aggregation == "attention" {
-                graph_attention(
-                    &hidden,
-                    &adjacency,
-                    &self.query_weights,
-                    &self.key_weights,
-                    &self.value_weights,
-                    self.config.num_heads,
-                )
-            } else {
-                message_passing(
-                    &hidden,
-                    &adjacency,
-                    &self.layer_weights[layer],
-                    &self.layer_biases[layer],
-                )
-            };
-        }
-
-        Ok(hidden)
+        Ok(detach_gil(|| {
+            self.forward_layers(node_features, &adjacency)
+        }))
     }
 
     #[cfg(feature = "python")]
@@ -399,87 +395,51 @@ pub fn fit_graph_surv(
         ));
     }
 
-    let n_node_features = node_features[0]
-        .first()
-        .map(|n| n.len())
-        .unwrap_or(config.hidden_dim);
+    Ok(detach_gil(|| {
+        let n_node_features = node_features[0]
+            .first()
+            .map(|n| n.len())
+            .unwrap_or(config.hidden_dim);
 
-    let mut rng = crate::internal::rng::Rng::new();
-    if let Some(seed) = config.seed {
-        rng.seed(seed);
-    }
+        let mut rng = crate::internal::rng::Rng::new();
+        if let Some(seed) = config.seed {
+            rng.seed(seed);
+        }
 
-    let layer_weights: Vec<Vec<Vec<f64>>> = (0..config.num_layers)
-        .map(|_| {
-            (0..config.hidden_dim)
-                .map(|_| {
-                    (0..n_node_features.max(config.hidden_dim))
-                        .map(|_| rng.f64() * 0.1 - 0.05)
-                        .collect()
-                })
-                .collect()
-        })
-        .collect();
+        let mut rand_vec = |len| -> Vec<f64> { (0..len).map(|_| rng.f64() * 0.1 - 0.05).collect() };
+        let mut rand_mat =
+            |rows, cols| -> Vec<Vec<f64>> { (0..rows).map(|_| rand_vec(cols)).collect() };
 
-    let layer_biases: Vec<Vec<f64>> = (0..config.num_layers)
-        .map(|_| {
-            (0..config.hidden_dim)
-                .map(|_| rng.f64() * 0.1 - 0.05)
-                .collect()
-        })
-        .collect();
+        let feat_dim = n_node_features.max(config.hidden_dim);
+        let layer_weights: Vec<Vec<Vec<f64>>> = (0..config.num_layers)
+            .map(|_| rand_mat(config.hidden_dim, feat_dim))
+            .collect();
+        let layer_biases = rand_mat(config.num_layers, config.hidden_dim);
+        let query_weights = rand_mat(config.hidden_dim, config.hidden_dim);
+        let key_weights = rand_mat(config.hidden_dim, config.hidden_dim);
+        let value_weights = rand_mat(config.hidden_dim, config.hidden_dim);
+        let output_weights = rand_mat(config.num_time_bins, config.hidden_dim);
+        let output_biases = rand_vec(config.num_time_bins);
 
-    let query_weights: Vec<Vec<f64>> = (0..config.hidden_dim)
-        .map(|_| {
-            (0..config.hidden_dim)
-                .map(|_| rng.f64() * 0.1 - 0.05)
-                .collect()
-        })
-        .collect();
-    let key_weights: Vec<Vec<f64>> = (0..config.hidden_dim)
-        .map(|_| {
-            (0..config.hidden_dim)
-                .map(|_| rng.f64() * 0.1 - 0.05)
-                .collect()
-        })
-        .collect();
-    let value_weights: Vec<Vec<f64>> = (0..config.hidden_dim)
-        .map(|_| {
-            (0..config.hidden_dim)
-                .map(|_| rng.f64() * 0.1 - 0.05)
-                .collect()
-        })
-        .collect();
+        let min_time = time.iter().cloned().fold(f64::INFINITY, f64::min);
+        let max_time = time.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let time_bins: Vec<f64> = (0..=config.num_time_bins)
+            .map(|i| min_time + (max_time - min_time) * i as f64 / config.num_time_bins as f64)
+            .collect();
 
-    let output_weights: Vec<Vec<f64>> = (0..config.num_time_bins)
-        .map(|_| {
-            (0..config.hidden_dim)
-                .map(|_| rng.f64() * 0.1 - 0.05)
-                .collect()
-        })
-        .collect();
-    let output_biases: Vec<f64> = (0..config.num_time_bins)
-        .map(|_| rng.f64() * 0.1 - 0.05)
-        .collect();
-
-    let min_time = time.iter().cloned().fold(f64::INFINITY, f64::min);
-    let max_time = time.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let time_bins: Vec<f64> = (0..=config.num_time_bins)
-        .map(|i| min_time + (max_time - min_time) * i as f64 / config.num_time_bins as f64)
-        .collect();
-
-    Ok(GraphSurvModel {
-        layer_weights,
-        layer_biases,
-        query_weights,
-        key_weights,
-        value_weights,
-        output_weights,
-        output_biases,
-        time_bins,
-        config,
-        _n_node_features: n_node_features,
-    })
+        GraphSurvModel {
+            layer_weights,
+            layer_biases,
+            query_weights,
+            key_weights,
+            value_weights,
+            output_weights,
+            output_biases,
+            time_bins,
+            config,
+            _n_node_features: n_node_features,
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -519,5 +479,18 @@ mod tests {
         let biases = vec![0.0, 0.0];
         let output = message_passing(&features, &adj, &weights, &biases);
         assert_eq!(output.len(), 2);
+    }
+
+    #[test]
+    fn test_graph_attention_exact_two_nodes() {
+        let nf = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+        let adj = vec![vec![1.0, 1.0], vec![0.0, 1.0]];
+        let eye = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+        let out = graph_attention(&nf, &adj, &eye, &eye, &eye, 1);
+        let s = (1.0 / 2.0_f64.sqrt()).exp();
+        let w0 = s / (s + 1.0);
+        assert!((out[0][0] - w0).abs() < 1e-12);
+        assert!((out[0][1] - (1.0 - w0)).abs() < 1e-12);
+        assert!((out[1][0]).abs() < 1e-12 && (out[1][1] - 1.0).abs() < 1e-12);
     }
 }

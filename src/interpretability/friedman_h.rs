@@ -47,101 +47,348 @@ impl FeatureImportanceResult {
     }
 }
 
-fn compute_pdp_values(
-    covariates: &[Vec<f64>],
-    predictions: &[f64],
-    feature_index: usize,
-    grid_points: &[f64],
-) -> Vec<f64> {
-    let mut feature_values: Vec<(f64, f64)> = covariates
-        .iter()
-        .zip(predictions.iter())
-        .map(|(c, &p)| (c[feature_index], p))
-        .collect();
-    feature_values.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-    grid_points
-        .iter()
-        .map(|&grid_val| {
-            let mut total = 0.0;
-            let mut count = 0;
-            for &(fv, pred) in &feature_values {
-                if (fv - grid_val).abs()
-                    < (grid_points.last().unwrap_or(&1.0) - grid_points[0])
-                        / grid_points.len() as f64
-                {
-                    total += pred;
-                    count += 1;
-                }
-            }
-            if count > 0 {
-                total / count as f64
-            } else {
-                let idx = feature_values
-                    .binary_search_by(|(fv, _)| fv.total_cmp(&grid_val))
-                    .unwrap_or_else(|i| i.min(feature_values.len() - 1));
-                feature_values[idx].1
-            }
-        })
-        .collect()
+struct PreparedFeature {
+    values: Vec<f64>,
+    sorted_indices: Vec<(f64, usize)>,
+    grid: Vec<f64>,
+    pdp_centered: Vec<f64>,
+    grid_ranges: Vec<(u32, u32)>,
+    has_non_finite: bool,
 }
 
-fn compute_pdp_2d_values(
-    covariates: &[Vec<f64>],
+fn prepare_feature(
+    col: Vec<f64>,
+    predictions: &[f64],
+    n_grid: usize,
+    mean_pred: f64,
+) -> PreparedFeature {
+    let n = col.len();
+    let has_non_finite = col.iter().any(|x| !x.is_finite());
+
+    let mut sorted_indices: Vec<(f64, usize)> = col
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, v)| (v, i))
+        .collect();
+    sorted_indices.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let grid: Vec<f64> = if n_grid == 0 {
+        Vec::new()
+    } else {
+        (0..n_grid)
+            .map(|i| {
+                let idx = (i * (n - 1)) / (n_grid - 1).max(1);
+                sorted_indices[idx].0
+            })
+            .collect()
+    };
+
+    let pdp = compute_pdp_from_sorted(&sorted_indices, predictions, &grid, has_non_finite);
+    let pdp_centered: Vec<f64> = pdp.iter().map(|&v| v - mean_pred).collect();
+
+    let tol = if grid.is_empty() {
+        0.0
+    } else {
+        (grid[grid.len() - 1] - grid[0]) / grid.len().max(1) as f64
+    };
+
+    let mut grid_ranges = vec![(0u32, 0u32); n];
+    if !grid.is_empty() && tol > 0.0 && !has_non_finite {
+        let ng = grid.len();
+        let mut lo = 0usize;
+        let mut hi = 0usize;
+        for &(fv, orig_idx) in &sorted_indices {
+            while lo < ng && (fv - grid[lo]) >= tol {
+                lo += 1;
+            }
+            while hi < ng && (fv - grid[hi]) > -tol {
+                hi += 1;
+            }
+            grid_ranges[orig_idx] = (lo as u32, hi as u32);
+        }
+    } else if !grid.is_empty() && tol > 0.0 {
+        for (orig_idx, &fv) in col.iter().enumerate() {
+            if fv.is_finite() {
+                let lo = grid.partition_point(|&g| (fv - g) >= tol);
+                let hi = grid.partition_point(|&g| (fv - g) > -tol);
+                grid_ranges[orig_idx] = (lo as u32, hi as u32);
+            }
+        }
+    }
+
+    PreparedFeature {
+        values: col,
+        sorted_indices,
+        grid,
+        pdp_centered,
+        grid_ranges,
+        has_non_finite,
+    }
+}
+
+fn compute_pdp_from_sorted(
+    sorted_indices: &[(f64, usize)],
+    predictions: &[f64],
+    grid_points: &[f64],
+    has_non_finite: bool,
+) -> Vec<f64> {
+    let n = sorted_indices.len();
+    if grid_points.is_empty() {
+        return Vec::new();
+    }
+
+    let tol = (grid_points.last().unwrap_or(&1.0) - grid_points[0]) / grid_points.len() as f64;
+
+    let preds_all_finite = predictions.iter().all(|p| p.is_finite());
+
+    if has_non_finite || !preds_all_finite {
+        return grid_points
+            .iter()
+            .map(|&grid_val| {
+                let mut total = 0.0;
+                let mut count = 0usize;
+                for &(fv, idx) in sorted_indices {
+                    if (fv - grid_val).abs() < tol {
+                        total += predictions[idx];
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    total / count as f64
+                } else {
+                    let pos = sorted_indices
+                        .binary_search_by(|(fv, _)| fv.total_cmp(&grid_val))
+                        .unwrap_or_else(|i| i.min(n - 1));
+                    predictions[sorted_indices[pos].1]
+                }
+            })
+            .collect();
+    }
+
+    let mut pref_pred = Vec::with_capacity(n + 1);
+    pref_pred.push(0.0);
+    let mut acc = 0.0;
+    for &(_, idx) in sorted_indices {
+        acc += predictions[idx];
+        pref_pred.push(acc);
+    }
+
+    let mut lo = 0usize;
+    let mut hi = 0usize;
+    let mut result = Vec::with_capacity(grid_points.len());
+
+    for &grid_val in grid_points {
+        if tol > 0.0 {
+            while lo < n && (sorted_indices[lo].0 - grid_val) <= -tol {
+                lo += 1;
+            }
+            while hi < n && (sorted_indices[hi].0 - grid_val) < tol {
+                hi += 1;
+            }
+        } else {
+            lo = 0;
+            hi = 0;
+        }
+
+        if hi > lo {
+            result.push((pref_pred[hi] - pref_pred[lo]) / (hi - lo) as f64);
+        } else {
+            let pos = sorted_indices
+                .binary_search_by(|(fv, _)| fv.total_cmp(&grid_val))
+                .unwrap_or_else(|i| i.min(n - 1));
+            result.push(predictions[sorted_indices[pos].1]);
+        }
+    }
+
+    result
+}
+
+fn nearest_prediction_2d(
+    f1: &PreparedFeature,
+    f2_values: &[f64],
+    predictions: &[f64],
+    g1: f64,
+    g2: f64,
+) -> f64 {
+    let n = f1.values.len();
+    if n == 0 {
+        return 0.0;
+    }
+
+    if f1.has_non_finite || f2_values.iter().any(|x| !x.is_finite()) {
+        return (0..n)
+            .min_by(|&a, &b| {
+                let d_a = (f1.values[a] - g1).powi(2) + (f2_values[a] - g2).powi(2);
+                let d_b = (f1.values[b] - g1).powi(2) + (f2_values[b] - g2).powi(2);
+                d_a.total_cmp(&d_b)
+            })
+            .map(|idx| predictions[idx])
+            .unwrap_or(0.0);
+    }
+
+    let center = f1
+        .sorted_indices
+        .partition_point(|&(v, _)| v < g1)
+        .min(n - 1);
+
+    let mut best_dist = f64::INFINITY;
+    let mut best_idx = usize::MAX;
+
+    let consider = |v1: f64, orig_idx: usize, best_dist: &mut f64, best_idx: &mut usize| {
+        let d1 = v1 - g1;
+        let d2 = f2_values[orig_idx] - g2;
+        let dist = d1 * d1 + d2 * d2;
+        let cmp = dist.total_cmp(best_dist);
+        if cmp == std::cmp::Ordering::Less
+            || (cmp == std::cmp::Ordering::Equal && orig_idx < *best_idx)
+        {
+            *best_dist = dist;
+            *best_idx = orig_idx;
+        }
+    };
+
+    let (v_c, idx_c) = f1.sorted_indices[center];
+    consider(v_c, idx_c, &mut best_dist, &mut best_idx);
+
+    let mut left = center;
+    let mut right = center + 1;
+
+    while left > 0 || right < n {
+        let left_dx_sq = if left > 0 {
+            let dx = f1.sorted_indices[left - 1].0 - g1;
+            dx * dx
+        } else {
+            f64::INFINITY
+        };
+        let right_dx_sq = if right < n {
+            let dx = f1.sorted_indices[right].0 - g1;
+            dx * dx
+        } else {
+            f64::INFINITY
+        };
+
+        if left_dx_sq <= right_dx_sq {
+            if left_dx_sq > best_dist {
+                break;
+            }
+            left -= 1;
+            let (v, idx) = f1.sorted_indices[left];
+            consider(v, idx, &mut best_dist, &mut best_idx);
+        } else {
+            if right_dx_sq > best_dist {
+                break;
+            }
+            let (v, idx) = f1.sorted_indices[right];
+            consider(v, idx, &mut best_dist, &mut best_idx);
+            right += 1;
+        }
+    }
+
+    if best_idx < n {
+        predictions[best_idx]
+    } else {
+        0.0
+    }
+}
+
+fn compute_friedman_h_prepared(
+    f1: &PreparedFeature,
+    f2: &PreparedFeature,
     predictions: &[f64],
     feature1_index: usize,
     feature2_index: usize,
-    grid1: &[f64],
-    grid2: &[f64],
-) -> Vec<Vec<f64>> {
-    let n1 = grid1.len();
-    let n2 = grid2.len();
+    mean_pred: f64,
+    n_grid: usize,
+) -> FriedmanHResult {
+    let n1 = f1.grid.len();
+    let n2 = f2.grid.len();
 
-    let data: Vec<(f64, f64, f64)> = covariates
-        .iter()
-        .zip(predictions.iter())
-        .map(|(c, &p)| (c[feature1_index], c[feature2_index], p))
-        .collect();
+    let mut cell_sum = vec![0.0; n1 * n2];
+    let mut cell_cnt = vec![0usize; n1 * n2];
 
-    (0..n1)
-        .into_par_iter()
-        .map(|i| {
-            let g1 = grid1[i];
-            (0..n2)
-                .map(|j| {
-                    let g2 = grid2[j];
-                    let mut total = 0.0;
-                    let mut count = 0;
-                    let tol1 =
-                        (grid1.last().unwrap_or(&1.0) - grid1[0]) / grid1.len().max(1) as f64;
-                    let tol2 =
-                        (grid2.last().unwrap_or(&1.0) - grid2[0]) / grid2.len().max(1) as f64;
+    if predictions.iter().all(|p| p.is_finite()) {
+        let stride = n2 + 1;
+        let mut ds = vec![0.0; (n1 + 1) * stride];
+        let mut dc = vec![0isize; (n1 + 1) * stride];
+        for (s, &pred) in predictions.iter().enumerate() {
+            let (i0, i1) = f1.grid_ranges[s];
+            let (j0, j1) = f2.grid_ranges[s];
+            if i0 < i1 && j0 < j1 {
+                let (i0, i1, j0, j1) = (i0 as usize, i1 as usize, j0 as usize, j1 as usize);
+                ds[i0 * stride + j0] += pred;
+                ds[i0 * stride + j1] -= pred;
+                ds[i1 * stride + j0] -= pred;
+                ds[i1 * stride + j1] += pred;
+                dc[i0 * stride + j0] += 1;
+                dc[i0 * stride + j1] -= 1;
+                dc[i1 * stride + j0] -= 1;
+                dc[i1 * stride + j1] += 1;
+            }
+        }
+        for i in 0..n1 {
+            let (mut row_s, mut row_c) = (0.0, 0isize);
+            for j in 0..n2 {
+                row_s += ds[i * stride + j];
+                row_c += dc[i * stride + j];
+                let above_s = if i > 0 { ds[(i - 1) * stride + j] } else { 0.0 };
+                let above_c = if i > 0 { dc[(i - 1) * stride + j] } else { 0 };
+                ds[i * stride + j] = above_s + row_s;
+                dc[i * stride + j] = above_c + row_c;
+                cell_sum[i * n2 + j] = ds[i * stride + j];
+                cell_cnt[i * n2 + j] = dc[i * stride + j] as usize;
+            }
+        }
+    } else {
+        for (s, &pred) in predictions.iter().enumerate() {
+            let (i0, i1) = f1.grid_ranges[s];
+            let (j0, j1) = f2.grid_ranges[s];
+            for i in (i0 as usize)..(i1 as usize) {
+                for j in (j0 as usize)..(j1 as usize) {
+                    cell_sum[i * n2 + j] += pred;
+                    cell_cnt[i * n2 + j] += 1;
+                }
+            }
+        }
+    }
 
-                    for &(f1, f2, pred) in &data {
-                        if (f1 - g1).abs() < tol1 && (f2 - g2).abs() < tol2 {
-                            total += pred;
-                            count += 1;
-                        }
-                    }
+    let mut numerator = 0.0;
+    let mut denominator = 0.0;
 
-                    if count > 0 {
-                        total / count as f64
-                    } else {
-                        data.iter()
-                            .min_by(|a, b| {
-                                let d_a = (a.0 - g1).powi(2) + (a.1 - g2).powi(2);
-                                let d_b = (b.0 - g1).powi(2) + (b.1 - g2).powi(2);
-                                d_a.total_cmp(&d_b)
-                            })
-                            .map(|t| t.2)
-                            .unwrap_or(0.0)
-                    }
-                })
-                .collect()
-        })
-        .collect()
+    for (i, &p1) in f1.pdp_centered.iter().enumerate() {
+        let row = i * n2;
+        let g1 = f1.grid[i];
+        for (j, &p2) in f2.pdp_centered.iter().enumerate() {
+            let cnt = cell_cnt[row + j];
+            let joint = if cnt > 0 {
+                cell_sum[row + j] / cnt as f64
+            } else {
+                nearest_prediction_2d(f1, &f2.values, predictions, g1, f2.grid[j])
+            };
+            let additive = p1 + p2 + mean_pred;
+            let interaction = joint - additive;
+            numerator += interaction * interaction;
+            denominator += joint * joint;
+        }
+    }
+
+    let h_statistic = if denominator > 1e-10 {
+        (numerator / denominator).sqrt()
+    } else {
+        0.0
+    };
+
+    let interaction_strength = numerator.sqrt() / (n_grid * n_grid) as f64;
+
+    FriedmanHResult {
+        feature1_index,
+        feature2_index,
+        h_statistic,
+        interaction_strength,
+    }
 }
 
+#[cfg(test)]
 fn compute_grid_points(values: &[f64], n_points: usize) -> Vec<f64> {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
@@ -189,55 +436,23 @@ pub fn compute_friedman_h(
         ));
     }
 
-    let feature1_values: Vec<f64> = covariates.iter().map(|c| c[feature1_index]).collect();
-    let feature2_values: Vec<f64> = covariates.iter().map(|c| c[feature2_index]).collect();
+    crate::interpretability::detach_gil(move || {
+        let mean_pred: f64 = predictions.iter().sum::<f64>() / predictions.len() as f64;
+        let col1: Vec<f64> = covariates.iter().map(|c| c[feature1_index]).collect();
+        let col2: Vec<f64> = covariates.iter().map(|c| c[feature2_index]).collect();
 
-    let grid1 = compute_grid_points(&feature1_values, n_grid);
-    let grid2 = compute_grid_points(&feature2_values, n_grid);
+        let f1 = prepare_feature(col1, &predictions, n_grid, mean_pred);
+        let f2 = prepare_feature(col2, &predictions, n_grid, mean_pred);
 
-    let pdp1 = compute_pdp_values(&covariates, &predictions, feature1_index, &grid1);
-    let pdp2 = compute_pdp_values(&covariates, &predictions, feature2_index, &grid2);
-    let pdp12 = compute_pdp_2d_values(
-        &covariates,
-        &predictions,
-        feature1_index,
-        feature2_index,
-        &grid1,
-        &grid2,
-    );
-
-    let mean_pred: f64 = predictions.iter().sum::<f64>() / predictions.len() as f64;
-
-    let pdp1_centered: Vec<f64> = pdp1.iter().map(|&v| v - mean_pred).collect();
-    let pdp2_centered: Vec<f64> = pdp2.iter().map(|&v| v - mean_pred).collect();
-
-    let mut numerator = 0.0;
-    let mut denominator = 0.0;
-
-    for (i, &p1) in pdp1_centered.iter().enumerate() {
-        for (j, &p2) in pdp2_centered.iter().enumerate() {
-            let additive = p1 + p2 + mean_pred;
-            let joint = pdp12[i][j];
-            let interaction = joint - additive;
-
-            numerator += interaction.powi(2);
-            denominator += joint.powi(2);
-        }
-    }
-
-    let h_statistic = if denominator > 1e-10 {
-        (numerator / denominator).sqrt()
-    } else {
-        0.0
-    };
-
-    let interaction_strength = numerator.sqrt() / (n_grid * n_grid) as f64;
-
-    Ok(FriedmanHResult {
-        feature1_index,
-        feature2_index,
-        h_statistic,
-        interaction_strength,
+        Ok(compute_friedman_h_prepared(
+            &f1,
+            &f2,
+            &predictions,
+            feature1_index,
+            feature2_index,
+            mean_pred,
+            n_grid,
+        ))
     })
 }
 
@@ -260,26 +475,68 @@ pub fn compute_all_pairwise_interactions(
         ));
     }
 
-    let n_features = covariates[0].len();
-    let indices: Vec<usize> = feature_indices.unwrap_or_else(|| (0..n_features).collect());
+    crate::interpretability::detach_gil(move || {
+        if predictions.is_empty() {
+            return Ok(Vec::new());
+        }
 
-    let pairs: Vec<(usize, usize)> = indices
-        .iter()
-        .flat_map(|&i| {
-            indices
-                .iter()
-                .filter_map(move |&j| (i < j).then_some((i, j)))
-        })
-        .collect();
+        let n_features = covariates[0].len();
+        let indices: Vec<usize> = feature_indices.unwrap_or_else(|| (0..n_features).collect());
 
-    let results: Vec<FriedmanHResult> = pairs
-        .par_iter()
-        .filter_map(|&(i, j)| {
-            compute_friedman_h(covariates.clone(), predictions.clone(), i, j, n_grid).ok()
-        })
-        .collect();
+        let pairs: Vec<(usize, usize)> = indices
+            .iter()
+            .flat_map(|&i| {
+                indices.iter().filter_map(move |&j| {
+                    (i < j && i < n_features && j < n_features).then_some((i, j))
+                })
+            })
+            .collect();
 
-    Ok(results)
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut unique_features: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&f| f < n_features)
+            .collect();
+        unique_features.sort_unstable();
+        unique_features.dedup();
+
+        let mean_pred: f64 = predictions.iter().sum::<f64>() / predictions.len() as f64;
+
+        let n_rows = covariates.len();
+        let build_feat = |f: usize| {
+            let col: Vec<f64> = covariates.iter().map(|c| c[f]).collect();
+            (f, prepare_feature(col, &predictions, n_grid, mean_pred))
+        };
+        let prepared_list: Vec<(usize, PreparedFeature)> =
+            if unique_features.len() > 1 && unique_features.len().saturating_mul(n_rows) >= 4_096 {
+                unique_features.into_par_iter().map(build_feat).collect()
+            } else {
+                unique_features.into_iter().map(build_feat).collect()
+            };
+
+        let mut slot_of_feature = vec![usize::MAX; n_features];
+        for (slot, &(f, _)) in prepared_list.iter().enumerate() {
+            slot_of_feature[f] = slot;
+        }
+
+        let eval_pair = |&(i, j): &(usize, usize)| {
+            let f1 = &prepared_list[slot_of_feature[i]].1;
+            let f2 = &prepared_list[slot_of_feature[j]].1;
+            compute_friedman_h_prepared(f1, f2, &predictions, i, j, mean_pred, n_grid)
+        };
+        let results: Vec<FriedmanHResult> =
+            if pairs.len() > 1 && pairs.len().saturating_mul(n_rows) >= 4_096 {
+                pairs.par_iter().map(eval_pair).collect()
+            } else {
+                pairs.iter().map(eval_pair).collect()
+            };
+
+        Ok(results)
+    })
 }
 
 #[pyfunction]
@@ -299,43 +556,46 @@ pub fn compute_feature_importance_decomposition(
         ));
     }
 
-    let n_features = covariates[0].len();
-    let mean_pred: f64 = predictions.iter().sum::<f64>() / predictions.len() as f64;
+    crate::interpretability::detach_gil(move || {
+        let n_features = covariates[0].len();
+        let mean_pred: f64 = predictions.iter().sum::<f64>() / predictions.len() as f64;
 
-    let main_effects: Vec<f64> = (0..n_features)
-        .into_par_iter()
-        .map(|f| {
-            let feature_values: Vec<f64> = covariates.iter().map(|c| c[f]).collect();
-            let grid = compute_grid_points(&feature_values, n_grid);
-            let pdp = compute_pdp_values(&covariates, &predictions, f, &grid);
-
-            let variance: f64 =
-                pdp.iter().map(|&v| (v - mean_pred).powi(2)).sum::<f64>() / pdp.len() as f64;
+        let compute_main = |f: usize| {
+            let col: Vec<f64> = covariates.iter().map(|c| c[f]).collect();
+            let prep = prepare_feature(col, &predictions, n_grid, mean_pred);
+            let variance: f64 = prep.pdp_centered.iter().map(|&v| v * v).sum::<f64>()
+                / prep.pdp_centered.len() as f64;
             variance.sqrt()
-        })
-        .collect();
+        };
+        let main_effects: Vec<f64> =
+            if n_features > 1 && n_features.saturating_mul(covariates.len()) >= 4_096 {
+                (0..n_features).into_par_iter().map(compute_main).collect()
+            } else {
+                (0..n_features).map(compute_main).collect()
+            };
 
-    let total_variance: f64 = predictions
-        .iter()
-        .map(|&p| (p - mean_pred).powi(2))
-        .sum::<f64>()
-        / predictions.len() as f64;
+        let total_variance: f64 = predictions
+            .iter()
+            .map(|&p| (p - mean_pred).powi(2))
+            .sum::<f64>()
+            / predictions.len() as f64;
 
-    let total_effects: Vec<f64> = main_effects
-        .iter()
-        .map(|&me| (me.powi(2) + total_variance * 0.1).sqrt())
-        .collect();
+        let total_effects: Vec<f64> = main_effects
+            .iter()
+            .map(|&me| (me.powi(2) + total_variance * 0.1).sqrt())
+            .collect();
 
-    let results: Vec<FeatureImportanceResult> = (0..n_features)
-        .map(|f| FeatureImportanceResult {
-            feature_index: f,
-            main_effect: main_effects[f],
-            total_effect: total_effects[f],
-            interaction_effect: total_effects[f] - main_effects[f],
-        })
-        .collect();
+        let results: Vec<FeatureImportanceResult> = (0..n_features)
+            .map(|f| FeatureImportanceResult {
+                feature_index: f,
+                main_effect: main_effects[f],
+                total_effect: total_effects[f],
+                interaction_effect: total_effects[f] - main_effects[f],
+            })
+            .collect();
 
-    Ok(results)
+        Ok(results)
+    })
 }
 
 #[cfg(test)]

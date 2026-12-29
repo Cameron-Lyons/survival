@@ -26,7 +26,20 @@ fn fit_deephit_inner(
     let train_indices = split.train_indices;
     let val_indices = split.val_indices;
 
-    let mut train_loss_history = Vec::new();
+    let x_f32: Vec<f32> = x.iter().map(|&v| v as f32).collect();
+
+    let x_val_tensor: Option<Tensor<2>> = if !val_indices.is_empty() {
+        let mut x_val = Vec::with_capacity(n_val * n_features);
+        for &i in &val_indices {
+            x_val.extend_from_slice(&x_f32[i * n_features..(i + 1) * n_features]);
+        }
+        let x_val_data = burn::tensor::TensorData::new(x_val, [n_val, n_features]);
+        Some(Tensor::from_data(x_val_data, &device))
+    } else {
+        None
+    };
+
+    let mut train_loss_history = Vec::with_capacity(config.n_epochs);
     let mut val_loss_history = Vec::new();
     let mut early_stopping = EarlyStopping::new(config.early_stopping_patience);
 
@@ -38,13 +51,13 @@ fn fit_deephit_inner(
 
         for batch_start in (0..n_train).step_by(config.batch_size) {
             let batch_end = (batch_start + config.batch_size).min(n_train);
-            let batch_indices: Vec<usize> = epoch_indices[batch_start..batch_end].to_vec();
+            let batch_indices = &epoch_indices[batch_start..batch_end];
             let batch_size = batch_indices.len();
 
-            let x_batch: Vec<f32> = batch_indices
-                .iter()
-                .flat_map(|&i| (0..n_features).map(move |j| x[i * n_features + j] as f32))
-                .collect();
+            let mut x_batch = Vec::with_capacity(batch_size * n_features);
+            for &i in batch_indices {
+                x_batch.extend_from_slice(&x_f32[i * n_features..(i + 1) * n_features]);
+            }
 
             let x_data = burn::tensor::TensorData::new(x_batch, [batch_size, n_features]);
             let x_tensor: Tensor<2> = Tensor::from_data(x_data, &device);
@@ -65,7 +78,7 @@ fn fit_deephit_inner(
                 event,
                 config.num_risks,
                 config.num_durations,
-                &batch_indices,
+                batch_indices,
             );
 
             let ranking_loss = compute_ranking_loss(
@@ -74,7 +87,7 @@ fn fit_deephit_inner(
                 event,
                 config.num_risks,
                 config.num_durations,
-                &batch_indices,
+                batch_indices,
                 config.sigma,
             );
 
@@ -89,7 +102,7 @@ fn fit_deephit_inner(
                 event,
                 config.num_risks,
                 config.num_durations,
-                &batch_indices,
+                batch_indices,
                 config.alpha,
                 config.sigma,
             );
@@ -111,16 +124,8 @@ fn fit_deephit_inner(
         };
         train_loss_history.push(avg_train_loss);
 
-        if !val_indices.is_empty() {
-            let x_val: Vec<f32> = val_indices
-                .iter()
-                .flat_map(|&i| (0..n_features).map(move |j| x[i * n_features + j] as f32))
-                .collect();
-
-            let x_val_data = burn::tensor::TensorData::new(x_val, [n_val, n_features]);
-            let x_val_tensor: Tensor<2> = Tensor::from_data(x_val_data, &device);
-
-            let val_logits = model.forward_inference(x_val_tensor);
+        if let Some(ref val_tensor) = x_val_tensor {
+            let val_logits = model.forward_inference(val_tensor.clone());
             let val_logits_vec: Vec<f32> = tensor_to_vec_f32(val_logits.without_autodiff());
 
             let val_pmf = softmax_pmf(
@@ -173,6 +178,19 @@ pub struct DeepHit {
     pub val_loss: Vec<f64>,
 }
 
+impl DeepHit {
+    fn predict_pmf_flat(&self, x_new: &[f64], n_new: usize) -> Vec<f32> {
+        let logits = predict_with_weights(x_new, n_new, &self.weights);
+        let logits_f32: Vec<f32> = logits.iter().map(|&v| v as f32).collect();
+        softmax_pmf(
+            &logits_f32,
+            self.weights.num_risks,
+            self.weights.num_durations,
+            n_new,
+        )
+    }
+}
+
 #[pymethods]
 impl DeepHit {
     #[staticmethod]
@@ -208,43 +226,31 @@ impl DeepHit {
         n_new: usize,
         risk_idx: Option<usize>,
     ) -> PyResult<Vec<Vec<f64>>> {
-        let logits = predict_with_weights(&x_new, n_new, &self.weights);
-        let logits_f32: Vec<f32> = logits.iter().map(|&x| x as f32).collect();
-
-        let pmf = softmax_pmf(
-            &logits_f32,
-            self.weights.num_risks,
-            self.weights.num_durations,
-            n_new,
-        );
-
-        let total_outputs = self.weights.num_risks * self.weights.num_durations;
-
-        if let Some(risk) = risk_idx {
-            if risk >= self.weights.num_risks {
-                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                    "risk_idx out of range",
-                ));
-            }
-
-            let result: Vec<Vec<f64>> = (0..n_new)
-                .map(|i| {
-                    let start = i * total_outputs + risk * self.weights.num_durations;
-                    (0..self.weights.num_durations)
-                        .map(|t| pmf[start + t] as f64)
-                        .collect()
-                })
-                .collect();
-            Ok(result)
-        } else {
-            let result: Vec<Vec<f64>> = (0..n_new)
-                .map(|i| {
-                    let start = i * total_outputs;
-                    (0..total_outputs).map(|t| pmf[start + t] as f64).collect()
-                })
-                .collect();
-            Ok(result)
+        if let Some(risk) = risk_idx
+            && risk >= self.weights.num_risks
+        {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                "risk_idx out of range",
+            ));
         }
+
+        let num_durations = self.weights.num_durations;
+        let total_outputs = self.weights.num_risks * num_durations;
+
+        Ok(detach_gil(|| {
+            let pmf = self.predict_pmf_flat(&x_new, n_new);
+            let (offset, len) = match risk_idx {
+                Some(risk) => (risk * num_durations, num_durations),
+                None => (0, total_outputs),
+            };
+            (0..n_new)
+                .into_par_iter()
+                .map(|i| {
+                    let start = i * total_outputs + offset;
+                    pmf[start..start + len].iter().map(|&v| v as f64).collect()
+                })
+                .collect()
+        }))
     }
 
     #[pyo3(signature = (x_new, n_new, risk_idx=None))]
@@ -254,81 +260,90 @@ impl DeepHit {
         n_new: usize,
         risk_idx: Option<usize>,
     ) -> PyResult<Vec<Vec<f64>>> {
-        let pmf_all = self.predict_pmf(x_new, n_new, None)?;
+        if let Some(risk) = risk_idx
+            && risk >= self.weights.num_risks
+        {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                "risk_idx out of range",
+            ));
+        }
 
-        if let Some(risk) = risk_idx {
-            if risk >= self.weights.num_risks {
-                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                    "risk_idx out of range",
-                ));
-            }
+        let num_risks = self.weights.num_risks;
+        let num_durations = self.weights.num_durations;
+        let total_outputs = num_risks * num_durations;
 
-            let cif: Vec<Vec<f64>> = pmf_all
-                .par_iter()
-                .map(|pmf| {
-                    let mut cumulative = Vec::with_capacity(self.weights.num_durations);
-                    let mut sum = 0.0;
-                    for t in 0..self.weights.num_durations {
-                        sum += pmf[risk * self.weights.num_durations + t];
-                        cumulative.push(sum);
-                    }
-                    cumulative
-                })
-                .collect();
-            Ok(cif)
-        } else {
-            let cif: Vec<Vec<f64>> = pmf_all
-                .par_iter()
-                .map(|pmf| {
-                    let mut all_cif = Vec::new();
-                    for risk in 0..self.weights.num_risks {
+        Ok(detach_gil(|| {
+            let pmf = self.predict_pmf_flat(&x_new, n_new);
+            let risks = match risk_idx {
+                Some(risk) => risk..risk + 1,
+                None => 0..num_risks,
+            };
+            let out_len = risks.len() * num_durations;
+            (0..n_new)
+                .into_par_iter()
+                .map(|i| {
+                    let base = i * total_outputs;
+                    let mut out = Vec::with_capacity(out_len);
+                    for risk in risks.clone() {
+                        let start = base + risk * num_durations;
                         let mut sum = 0.0;
-                        for t in 0..self.weights.num_durations {
-                            sum += pmf[risk * self.weights.num_durations + t];
-                            all_cif.push(sum);
+                        for &p in &pmf[start..start + num_durations] {
+                            sum += p as f64;
+                            out.push(sum);
                         }
                     }
-                    all_cif
+                    out
                 })
-                .collect();
-            Ok(cif)
-        }
+                .collect()
+        }))
     }
 
     #[pyo3(signature = (x_new, n_new))]
     pub fn predict_survival(&self, x_new: Vec<f64>, n_new: usize) -> PyResult<Vec<Vec<f64>>> {
-        let pmf_all = self.predict_pmf(x_new, n_new, None)?;
+        let num_risks = self.weights.num_risks;
+        let num_durations = self.weights.num_durations;
+        let total_outputs = num_risks * num_durations;
 
-        let survival: Vec<Vec<f64>> = pmf_all
-            .par_iter()
-            .map(|pmf| {
-                let mut surv = Vec::with_capacity(self.weights.num_durations);
-                for t in 0..self.weights.num_durations {
-                    let mut total_pmf_up_to_t = 0.0;
-                    for risk in 0..self.weights.num_risks {
-                        for tau in 0..=t {
-                            total_pmf_up_to_t += pmf[risk * self.weights.num_durations + tau];
+        Ok(detach_gil(|| {
+            let pmf = self.predict_pmf_flat(&x_new, n_new);
+            (0..n_new)
+                .into_par_iter()
+                .map(|i| {
+                    let row = &pmf[i * total_outputs..(i + 1) * total_outputs];
+                    let mut surv = Vec::with_capacity(num_durations);
+                    let mut cum_pmf = 0.0f64;
+                    for t in 0..num_durations {
+                        for risk in 0..num_risks {
+                            cum_pmf += row[risk * num_durations + t] as f64;
                         }
+                        surv.push((1.0 - cum_pmf).max(0.0));
                     }
-                    surv.push((1.0 - total_pmf_up_to_t).max(0.0));
-                }
-                surv
-            })
-            .collect();
-
-        Ok(survival)
+                    surv
+                })
+                .collect()
+        }))
     }
 
     #[pyo3(signature = (x_new, n_new))]
     pub fn predict_risk(&self, x_new: Vec<f64>, n_new: usize) -> PyResult<Vec<f64>> {
-        let survival = self.predict_survival(x_new, n_new)?;
+        let total_outputs = self.weights.num_risks * self.weights.num_durations;
 
-        let risks: Vec<f64> = survival
-            .par_iter()
-            .map(|s| 1.0 - s.last().copied().unwrap_or(1.0))
-            .collect();
-
-        Ok(risks)
+        Ok(detach_gil(|| {
+            if self.weights.num_durations == 0 {
+                return vec![0.0; n_new];
+            }
+            let pmf = self.predict_pmf_flat(&x_new, n_new);
+            (0..n_new)
+                .into_par_iter()
+                .map(|i| {
+                    let total_pmf: f64 = pmf[i * total_outputs..(i + 1) * total_outputs]
+                        .iter()
+                        .map(|&v| v as f64)
+                        .sum();
+                    1.0 - (1.0 - total_pmf).max(0.0)
+                })
+                .collect()
+        }))
     }
 
     #[getter]

@@ -65,13 +65,76 @@ fn compute_quantile_bins(values: &[f64], num_intervals: usize) -> Vec<f64> {
     bins
 }
 
+#[inline]
 fn find_interval(value: f64, bins: &[f64]) -> usize {
-    for (i, window) in bins.windows(2).enumerate() {
-        if value >= window[0] && value < window[1] {
-            return i;
-        }
+    if bins.len() < 2 || !(value >= bins[0] && value < bins[bins.len() - 1]) {
+        return bins.len().saturating_sub(2);
     }
-    bins.len().saturating_sub(2)
+    bins.partition_point(|&b| b <= value).saturating_sub(1)
+}
+
+fn fold_binned_sums_counts<F>(
+    n: usize,
+    n_bins: usize,
+    parallel: bool,
+    step: F,
+) -> (Vec<f64>, Vec<usize>)
+where
+    F: Fn(&mut [f64], &mut [usize], usize) + Sync,
+{
+    if parallel {
+        (0..n)
+            .into_par_iter()
+            .fold(
+                || (vec![0.0; n_bins], vec![0usize; n_bins]),
+                |(mut s, mut c), idx| {
+                    step(&mut s, &mut c, idx);
+                    (s, c)
+                },
+            )
+            .reduce(
+                || (vec![0.0; n_bins], vec![0usize; n_bins]),
+                |(mut s1, mut c1), (s2, c2)| {
+                    for i in 0..n_bins {
+                        s1[i] += s2[i];
+                        c1[i] += c2[i];
+                    }
+                    (s1, c1)
+                },
+            )
+    } else {
+        let mut s = vec![0.0; n_bins];
+        let mut c = vec![0usize; n_bins];
+        for idx in 0..n {
+            step(&mut s, &mut c, idx);
+        }
+        (s, c)
+    }
+}
+
+fn finalize_ale_curve(
+    interval_sums: &[f64],
+    interval_counts: &[usize],
+    actual_intervals: usize,
+) -> Vec<f64> {
+    let mut ale_values = vec![0.0; actual_intervals + 1];
+    let mut cumsum = 0.0;
+
+    for i in 0..actual_intervals {
+        let avg_diff = if interval_counts[i] > 0 {
+            interval_sums[i] / interval_counts[i] as f64
+        } else {
+            0.0
+        };
+        cumsum += avg_diff;
+        ale_values[i + 1] = cumsum;
+    }
+
+    let mean_ale: f64 = ale_values.iter().sum::<f64>() / ale_values.len() as f64;
+    for v in &mut ale_values {
+        *v -= mean_ale;
+    }
+    ale_values
 }
 
 #[pyfunction]
@@ -105,62 +168,36 @@ pub fn compute_ale(
         ));
     }
 
-    let feature_values: Vec<f64> = covariates.iter().map(|c| c[feature_index]).collect();
-    let bins = compute_quantile_bins(&feature_values, num_intervals);
-    let actual_intervals = bins.len() - 1;
+    crate::interpretability::detach_gil(move || {
+        let feature_values: Vec<f64> = covariates.iter().map(|c| c[feature_index]).collect();
+        let bins = compute_quantile_bins(&feature_values, num_intervals);
+        let actual_intervals = bins.len().saturating_sub(1);
 
-    let interval_diffs: Vec<(usize, f64)> = covariates
-        .par_iter()
-        .zip(predictions.par_iter())
-        .filter_map(|(cov, &pred)| {
-            let interval = find_interval(cov[feature_index], &bins);
-            if interval < actual_intervals {
-                let lower = bins[interval];
-                let upper = bins[interval + 1];
-                let range = upper - lower;
-                if range > 1e-10 {
-                    let diff = pred * (upper - lower) / range;
-                    Some((interval, diff))
-                } else {
-                    None
+        let valid_interval: Vec<bool> = (0..actual_intervals)
+            .map(|i| (bins[i + 1] - bins[i]) > 1e-10)
+            .collect();
+
+        let (interval_sums, interval_counts) = fold_binned_sums_counts(
+            feature_values.len(),
+            actual_intervals,
+            feature_values.len() >= 4096,
+            |sums, counts, idx| {
+                let interval = find_interval(feature_values[idx], &bins);
+                if interval < actual_intervals && valid_interval[interval] {
+                    sums[interval] += predictions[idx];
+                    counts[interval] += 1;
                 }
-            } else {
-                None
-            }
+            },
+        );
+
+        let ale_values = finalize_ale_curve(&interval_sums, &interval_counts, actual_intervals);
+
+        Ok(ALEResult {
+            feature_values: bins,
+            ale_values,
+            feature_index,
+            num_intervals: actual_intervals,
         })
-        .collect();
-
-    let mut interval_sums = vec![0.0; actual_intervals];
-    let mut interval_counts = vec![0usize; actual_intervals];
-
-    for (interval, diff) in interval_diffs {
-        interval_sums[interval] += diff;
-        interval_counts[interval] += 1;
-    }
-
-    let mut ale_values = vec![0.0; actual_intervals + 1];
-    let mut cumsum = 0.0;
-
-    for i in 0..actual_intervals {
-        let avg_diff = if interval_counts[i] > 0 {
-            interval_sums[i] / interval_counts[i] as f64
-        } else {
-            0.0
-        };
-        cumsum += avg_diff;
-        ale_values[i + 1] = cumsum;
-    }
-
-    let mean_ale: f64 = ale_values.iter().sum::<f64>() / ale_values.len() as f64;
-    for v in &mut ale_values {
-        *v -= mean_ale;
-    }
-
-    Ok(ALEResult {
-        feature_values: bins,
-        ale_values,
-        feature_index,
-        num_intervals: actual_intervals,
     })
 }
 
@@ -192,72 +229,68 @@ pub fn compute_ale_2d(
         ));
     }
 
-    let feature1_values: Vec<f64> = covariates.iter().map(|c| c[feature1_index]).collect();
-    let feature2_values: Vec<f64> = covariates.iter().map(|c| c[feature2_index]).collect();
+    crate::interpretability::detach_gil(move || {
+        let feature1_values: Vec<f64> = covariates.iter().map(|c| c[feature1_index]).collect();
+        let feature2_values: Vec<f64> = covariates.iter().map(|c| c[feature2_index]).collect();
 
-    let bins1 = compute_quantile_bins(&feature1_values, num_intervals);
-    let bins2 = compute_quantile_bins(&feature2_values, num_intervals);
+        let bins1 = compute_quantile_bins(&feature1_values, num_intervals);
+        let bins2 = compute_quantile_bins(&feature2_values, num_intervals);
 
-    let n1 = bins1.len() - 1;
-    let n2 = bins2.len() - 1;
+        let n1 = bins1.len().saturating_sub(1);
+        let n2 = bins2.len().saturating_sub(1);
+        let total_cells = n1 * n2;
 
-    let mut ale_grid = vec![vec![0.0; n2 + 1]; n1 + 1];
+        let (cell_sums, cell_counts) = fold_binned_sums_counts(
+            predictions.len(),
+            total_cells,
+            predictions.len() >= 4096,
+            |sums, counts, idx| {
+                let i1 = find_interval(feature1_values[idx], &bins1);
+                let i2 = find_interval(feature2_values[idx], &bins2);
+                if i1 < n1 && i2 < n2 {
+                    let cell = i1 * n2 + i2;
+                    sums[cell] += predictions[idx];
+                    counts[cell] += 1;
+                }
+            },
+        );
 
-    let cell_diffs: Vec<(usize, usize, f64)> = covariates
-        .par_iter()
-        .zip(predictions.par_iter())
-        .filter_map(|(cov, &pred)| {
-            let i1 = find_interval(cov[feature1_index], &bins1);
-            let i2 = find_interval(cov[feature2_index], &bins2);
-            if i1 < n1 && i2 < n2 {
-                Some((i1, i2, pred))
-            } else {
-                None
+        let mut ale_grid = vec![vec![0.0; n2 + 1]; n1 + 1];
+        for i in 0..n1 {
+            for j in 0..n2 {
+                let cell = i * n2 + j;
+                let avg = if cell_counts[cell] > 0 {
+                    cell_sums[cell] / cell_counts[cell] as f64
+                } else {
+                    0.0
+                };
+                ale_grid[i + 1][j + 1] = avg;
             }
+        }
+
+        for i in 1..=n1 {
+            for j in 1..=n2 {
+                ale_grid[i][j] += ale_grid[i - 1][j] + ale_grid[i][j - 1] - ale_grid[i - 1][j - 1];
+            }
+        }
+
+        let total: f64 = ale_grid.iter().flat_map(|row| row.iter()).sum();
+        let count = ((n1 + 1) * (n2 + 1)) as f64;
+        let mean = total / count;
+
+        for row in &mut ale_grid {
+            for v in row {
+                *v -= mean;
+            }
+        }
+
+        Ok(ALE2DResult {
+            feature1_values: bins1,
+            feature2_values: bins2,
+            ale_values: ale_grid,
+            feature1_index,
+            feature2_index,
         })
-        .collect();
-
-    let mut cell_sums = vec![vec![0.0; n2]; n1];
-    let mut cell_counts = vec![vec![0usize; n2]; n1];
-
-    for (i1, i2, diff) in cell_diffs {
-        cell_sums[i1][i2] += diff;
-        cell_counts[i1][i2] += 1;
-    }
-
-    for i in 0..n1 {
-        for j in 0..n2 {
-            let avg = if cell_counts[i][j] > 0 {
-                cell_sums[i][j] / cell_counts[i][j] as f64
-            } else {
-                0.0
-            };
-            ale_grid[i + 1][j + 1] = avg;
-        }
-    }
-
-    for i in 1..=n1 {
-        for j in 1..=n2 {
-            ale_grid[i][j] += ale_grid[i - 1][j] + ale_grid[i][j - 1] - ale_grid[i - 1][j - 1];
-        }
-    }
-
-    let total: f64 = ale_grid.iter().flat_map(|row| row.iter()).sum();
-    let count = ((n1 + 1) * (n2 + 1)) as f64;
-    let mean = total / count;
-
-    for row in &mut ale_grid {
-        for v in row {
-            *v -= mean;
-        }
-    }
-
-    Ok(ALE2DResult {
-        feature1_values: bins1,
-        feature2_values: bins2,
-        ale_values: ale_grid,
-        feature1_index,
-        feature2_index,
     })
 }
 
@@ -282,6 +315,18 @@ pub fn compute_time_varying_ale(
         ));
     }
 
+    if covariates.len() != predictions.len() {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "covariates and predictions must have the same length",
+        ));
+    }
+
+    if feature_index >= covariates[0].len() {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "feature_index out of bounds",
+        ));
+    }
+
     let n_times = time_points.len();
     if predictions[0].len() != n_times {
         return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
@@ -289,14 +334,84 @@ pub fn compute_time_varying_ale(
         ));
     }
 
-    let mut results = Vec::with_capacity(n_times);
-    for t in 0..n_times {
-        let preds_at_t: Vec<f64> = predictions.iter().map(|p| p[t]).collect();
-        let result = compute_ale(covariates.clone(), preds_at_t, feature_index, num_intervals)?;
-        results.push(result);
-    }
+    crate::interpretability::detach_gil(move || {
+        let n = covariates.len();
+        let feature_values: Vec<f64> = covariates.iter().map(|c| c[feature_index]).collect();
+        let bins = compute_quantile_bins(&feature_values, num_intervals);
+        let actual_intervals = bins.len().saturating_sub(1);
 
-    Ok(results)
+        let valid_interval: Vec<bool> = (0..actual_intervals)
+            .map(|i| (bins[i + 1] - bins[i]) > 1e-10)
+            .collect();
+
+        let mut sample_interval = vec![usize::MAX; n];
+        let mut interval_counts = vec![0usize; actual_intervals];
+        for (i, &fv) in feature_values.iter().enumerate() {
+            let interval = find_interval(fv, &bins);
+            if interval < actual_intervals && valid_interval[interval] {
+                sample_interval[i] = interval;
+                interval_counts[interval] += 1;
+            }
+        }
+
+        let buf_len = actual_intervals * n_times;
+        let accum = |sums: &mut [f64], i: usize| {
+            let interval = sample_interval[i];
+            if interval != usize::MAX {
+                let dst = &mut sums[interval * n_times..(interval + 1) * n_times];
+                let pred_row = &predictions[i];
+                for t in 0..n_times {
+                    dst[t] += pred_row[t];
+                }
+            }
+        };
+        let sums_flat: Vec<f64> = if n * n_times >= 8192 {
+            (0..n)
+                .into_par_iter()
+                .fold(
+                    || vec![0.0; buf_len],
+                    |mut sums, i| {
+                        accum(&mut sums, i);
+                        sums
+                    },
+                )
+                .reduce(
+                    || vec![0.0; buf_len],
+                    |mut s1, s2| {
+                        for i in 0..buf_len {
+                            s1[i] += s2[i];
+                        }
+                        s1
+                    },
+                )
+        } else {
+            let mut sums = vec![0.0; buf_len];
+            for i in 0..n {
+                accum(&mut sums, i);
+            }
+            sums
+        };
+
+        let results: Vec<ALEResult> = (0..n_times)
+            .map(|t| {
+                let interval_sums: Vec<f64> = (0..actual_intervals)
+                    .map(|i| sums_flat[i * n_times + t])
+                    .collect();
+                ALEResult {
+                    feature_values: bins.clone(),
+                    ale_values: finalize_ale_curve(
+                        &interval_sums,
+                        &interval_counts,
+                        actual_intervals,
+                    ),
+                    feature_index,
+                    num_intervals: actual_intervals,
+                }
+            })
+            .collect();
+
+        Ok(results)
+    })
 }
 
 #[cfg(test)]

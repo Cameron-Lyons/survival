@@ -1,7 +1,78 @@
 use super::SurvExpResult;
 use crate::error::{SurvivalError, SurvivalResult};
 #[cfg(feature = "python")]
+use crate::internal::numpy_utils::{FloatRows, FloatVec};
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+use rayon::prelude::*;
+
+#[inline]
+fn run_end_forward(times: &[f64], start: usize) -> usize {
+    let val = times[start];
+    let n = times.len();
+    if start + 1 >= n || times[start + 1] != val {
+        start + 1
+    } else {
+        start + times[start..].partition_point(|&x| x == val)
+    }
+}
+
+#[inline]
+fn run_start_backward(times: &[f64], end: usize) -> usize {
+    let val = times[end - 1];
+    if end < 2 || times[end - 2] != val {
+        end - 1
+    } else {
+        times[..end].partition_point(|&x| x < val)
+    }
+}
+
+#[inline]
+fn validate_fit_inputs(fit: &SurvExpResult) -> SurvivalResult<usize> {
+    let n = fit.time.len();
+    if fit.surv.len() != n || fit.n_risk.len() != n {
+        return Err(SurvivalError::invalid_input(
+            "survival and risk matrices must have one row per time",
+        ));
+    }
+    let ncols = fit.surv.first().map_or(0, Vec::len);
+    if n > 0 && ncols == 0 {
+        return Err(SurvivalError::invalid_input(
+            "survival and risk matrices must have the same positive column count",
+        ));
+    }
+    let validate_range = |s: usize, e: usize| -> SurvivalResult<()> {
+        let mut prev_t = if s == 0 {
+            f64::NEG_INFINITY
+        } else {
+            fit.time[s - 1]
+        };
+        for i in s..e {
+            let t = fit.time[i];
+            if !t.is_finite() || t < prev_t {
+                return Err(SurvivalError::invalid_input(
+                    "source times must be finite and nondecreasing",
+                ));
+            }
+            prev_t = t;
+            if fit.surv[i].len() != ncols || fit.n_risk[i].len() != ncols {
+                return Err(SurvivalError::invalid_input(
+                    "survival and risk matrices must have the same positive column count",
+                ));
+            }
+        }
+        Ok(())
+    };
+    if n >= 16_384 {
+        let chunk = 4096usize;
+        (0..n.div_ceil(chunk))
+            .into_par_iter()
+            .try_for_each(|c| validate_range(c * chunk, ((c + 1) * chunk).min(n)))?;
+    } else {
+        validate_range(0, n)?;
+    }
+    Ok(ncols)
+}
 
 pub fn summary_survexp(
     fit: &SurvExpResult,
@@ -9,29 +80,15 @@ pub fn summary_survexp(
     scale: f64,
 ) -> SurvivalResult<SurvExpResult> {
     let n = fit.time.len();
-    if fit.surv.len() != n || fit.n_risk.len() != n {
-        return Err(SurvivalError::invalid_input(
-            "survival and risk matrices must have one row per time",
-        ));
-    }
-    if fit.time.iter().any(|t| !t.is_finite()) || fit.time.windows(2).any(|w| w[0] > w[1]) {
-        return Err(SurvivalError::invalid_input(
-            "source times must be finite and nondecreasing",
-        ));
-    }
-    let ncols = fit.surv.first().map_or(0, Vec::len);
-    if n > 0
-        && (ncols == 0
-            || fit.surv.iter().any(|row| row.len() != ncols)
-            || fit.n_risk.iter().any(|row| row.len() != ncols))
-    {
-        return Err(SurvivalError::invalid_input(
-            "survival and risk matrices must have the same positive column count",
-        ));
-    }
+    let ncols = validate_fit_inputs(fit)?;
+    let unit_scale = scale == 1.0;
     let Some(times) = times else {
         return Ok(SurvExpResult {
-            time: fit.time.iter().map(|t| t / scale).collect(),
+            time: if unit_scale {
+                fit.time.clone()
+            } else {
+                fit.time.iter().map(|t| t / scale).collect()
+            },
             surv: fit.surv.clone(),
             n_risk: fit.n_risk.clone(),
             method: fit.method.clone(),
@@ -53,38 +110,75 @@ pub fn summary_survexp(
         .copied()
         .filter(|&t| t >= mintime && t <= maxtime)
         .collect();
+    if requested.is_empty() {
+        return Ok(result);
+    }
     if !requested.is_sorted() {
         requested.sort_unstable_by(f64::total_cmp);
     }
-    result.time.reserve(requested.len());
-    result.surv.reserve(requested.len());
-    result.n_risk.reserve(requested.len());
 
-    let mut levels = Vec::with_capacity(n);
-    let mut start = 0;
-    while start < n {
-        let mut end = start + 1;
-        while end < n && fit.time[end] == fit.time[start] {
-            end += 1;
-        }
-        levels.push((fit.time[start], start + (end - start - 1) / 2));
-        start = end;
-    }
-    let mut next = 0;
-    for t in requested {
-        while levels[next].0 < t {
-            next += 1;
-        }
-        let previous = if levels[next].0 == t {
-            Some(levels[next].1)
+    let q = requested.len();
+    let fit_time = &fit.time;
+    let sparse = q.saturating_mul(16) < n;
+    let eval_chunk = |req_chunk: &[f64]| -> (Vec<f64>, Vec<Vec<f64>>, Vec<Vec<f64>>) {
+        let m = req_chunk.len();
+        let mut t_out = Vec::with_capacity(m);
+        let mut s_out = Vec::with_capacity(m);
+        let mut r_out = Vec::with_capacity(m);
+        let mut cur_start = fit_time.partition_point(|&x| x < req_chunk[0]);
+        let mut cur_end = run_end_forward(fit_time, cur_start);
+        let mut cur_rep = cur_start + (cur_end - cur_start - 1) / 2;
+        let mut prev_rep = if cur_start == 0 {
+            None
         } else {
-            next.checked_sub(1).map(|idx| levels[idx].1)
+            let ps = run_start_backward(fit_time, cur_start);
+            Some(ps + (cur_start - ps - 1) / 2)
         };
-        result.time.push(t / scale);
-        result
-            .surv
-            .push(previous.map_or_else(|| vec![1.0; ncols], |idx| fit.surv[idx].clone()));
-        result.n_risk.push(fit.n_risk[levels[next].1].clone());
+        for &t in req_chunk {
+            if fit_time[cur_start] < t {
+                if sparse {
+                    let next_start = cur_end + fit_time[cur_end..].partition_point(|&x| x < t);
+                    let prev_start = run_start_backward(fit_time, next_start);
+                    prev_rep = Some(prev_start + (next_start - prev_start - 1) / 2);
+                    cur_start = next_start;
+                    cur_end = run_end_forward(fit_time, cur_start);
+                    cur_rep = cur_start + (cur_end - cur_start - 1) / 2;
+                } else {
+                    while fit_time[cur_start] < t {
+                        prev_rep = Some(cur_rep);
+                        cur_start = cur_end;
+                        cur_end = run_end_forward(fit_time, cur_start);
+                        cur_rep = cur_start + (cur_end - cur_start - 1) / 2;
+                    }
+                }
+            }
+            let previous = if fit_time[cur_start] == t {
+                Some(cur_rep)
+            } else {
+                prev_rep
+            };
+            t_out.push(if unit_scale { t } else { t / scale });
+            s_out.push(previous.map_or_else(|| vec![1.0; ncols], |idx| fit.surv[idx].clone()));
+            r_out.push(fit.n_risk[cur_rep].clone());
+        }
+        (t_out, s_out, r_out)
+    };
+
+    if q >= 8192 {
+        let parts: Vec<_> = requested.par_chunks(4096).map(eval_chunk).collect();
+        result.time.reserve(q);
+        result.surv.reserve(q);
+        result.n_risk.reserve(q);
+        for (mut t_p, mut s_p, mut r_p) in parts {
+            result.time.append(&mut t_p);
+            result.surv.append(&mut s_p);
+            result.n_risk.append(&mut r_p);
+        }
+    } else {
+        let (t_out, s_out, r_out) = eval_chunk(&requested);
+        result.time = t_out;
+        result.surv = s_out;
+        result.n_risk = r_out;
     }
     Ok(result)
 }
@@ -94,23 +188,21 @@ pub fn summary_survexp(
 #[pyfunction(name = "summary_survexp")]
 #[pyo3(signature = (time, surv, n_risk, times=None, scale=1.0, method=String::new()))]
 pub(crate) fn summary_survexp_py(
-    time: Vec<f64>,
-    surv: Vec<Vec<f64>>,
-    n_risk: Vec<Vec<f64>>,
-    times: Option<Vec<f64>>,
+    py: Python<'_>,
+    time: FloatVec,
+    surv: FloatRows,
+    n_risk: FloatRows,
+    times: Option<FloatVec>,
     scale: f64,
     method: String,
 ) -> PyResult<SurvExpResult> {
-    Ok(summary_survexp(
-        &SurvExpResult {
-            time,
-            surv,
-            n_risk,
-            method,
-        },
-        times.as_deref(),
-        scale,
-    )?)
+    let fit = SurvExpResult {
+        time: time.into_inner(),
+        surv: surv.into_inner(),
+        n_risk: n_risk.into_inner(),
+        method,
+    };
+    Ok(py.detach(|| summary_survexp(&fit, times.as_deref(), scale))?)
 }
 
 #[cfg(test)]

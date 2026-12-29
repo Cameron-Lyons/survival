@@ -30,7 +30,7 @@ from ._formula import (
     _term_values,
     _without_survival_namespace,
 )
-from ._surv import Surv, _apply_surv_na_action, _complete_codes_fast, _subset_surv
+from ._surv import Surv, _apply_surv_na_action, _complete_codes_array, _subset_surv
 from ._survfit import _curve_factor
 from ._types import (
     _MISSING,
@@ -91,7 +91,7 @@ def _one_sample(y: Surv, offset: list[float], rho: float) -> SurvdiffResult:
 
     if any(value < 0.0 or value > 1.0 for value in offset):
         raise ValueError("The offset must be a survival probability")
-    fit = _core.survdiff_one_sample(y._event_codes(), offset, rho)
+    fit = _core.survdiff_one_sample(y._event_array(), offset, rho)
     return SurvdiffResult(
         n=[len(y)],
         obs=[fit.obs[0][0]],
@@ -115,11 +115,11 @@ def _k_sample(
     strata_codes = (
         None
         if strata is None
-        else _complete_codes_fast(strata, "missing values in the grouping variables")
+        else _complete_codes_array(strata, "missing values in the grouping variables")
     )
     fit = _core.survdiff(
-        y.time,
-        y._event_codes(),
+        y._time_array(),
+        y._event_array(),
         group_codes,
         strata=strata_codes,
         rho=rho,

@@ -1,6 +1,7 @@
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
+use super::utils::detach_gil;
 use crate::internal::dist::qnorm;
 use crate::internal::statistical::{normal_cdf, normal_inverse_cdf, two_sided_normal_quantile};
 use crate::internal::validation::value_error;
@@ -102,34 +103,29 @@ fn compute_uncertainty_sampling(predictions: &[Vec<f64>]) -> Vec<f64> {
         .collect()
 }
 
-fn compute_diversity_scores(covariates: &[Vec<f64>], selected: &[usize]) -> Vec<f64> {
-    if selected.is_empty() {
-        return vec![1.0; covariates.len()];
+#[inline]
+fn squared_euclidean_distance(a: &[f64], b: &[f64]) -> f64 {
+    let len = a.len().min(b.len());
+    let chunks = len / 4;
+    let rem = chunks * 4;
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+    for c in 0..chunks {
+        let k = c * 4;
+        let d0 = a[k] - b[k];
+        let d1 = a[k + 1] - b[k + 1];
+        let d2 = a[k + 2] - b[k + 2];
+        let d3 = a[k + 3] - b[k + 3];
+        s0 += d0 * d0;
+        s1 += d1 * d1;
+        s2 += d2 * d2;
+        s3 += d3 * d3;
     }
-
-    covariates
-        .par_iter()
-        .enumerate()
-        .map(|(i, x)| {
-            if selected.contains(&i) {
-                return 0.0;
-            }
-
-            let min_dist: f64 = selected
-                .iter()
-                .map(|&j| {
-                    let dist: f64 = x
-                        .iter()
-                        .zip(covariates[j].iter())
-                        .map(|(&xi, &xj)| (xi - xj).powi(2))
-                        .sum::<f64>()
-                        .sqrt();
-                    dist
-                })
-                .fold(f64::INFINITY, f64::min);
-            min_dist
-        })
-        .collect()
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for k in rem..len {
+        let d = a[k] - b[k];
+        sum += d * d;
+    }
+    sum
 }
 
 fn compute_qbc_disagreement(ensemble_predictions: &[Vec<Vec<f64>>]) -> Vec<f64> {
@@ -209,36 +205,127 @@ pub fn active_learning_selection(
         ));
     }
 
-    let uncertainty_scores = compute_uncertainty_sampling(&predictions);
+    let (selected_indices, uncertainty_scores, diversity_scores, combined_scores) =
+        detach_gil(|| {
+            let uncertainty_scores = compute_uncertainty_sampling(&predictions);
 
-    let mut selected_indices = Vec::new();
-    let mut diversity_scores = vec![0.0; n];
-    let mut combined_scores = vec![0.0; n];
-
-    for _ in 0..config.batch_size {
-        let current_diversity = compute_diversity_scores(&covariates, &selected_indices);
-
-        for i in 0..n {
-            if labeled_indices.contains(&i) || selected_indices.contains(&i) {
-                combined_scores[i] = f64::NEG_INFINITY;
+            let p = covariates.first().map_or(0, Vec::len);
+            let uniform_cols = covariates.iter().all(|row| row.len() == p);
+            let flat_cov: Vec<f64> = if uniform_cols && p > 0 {
+                let mut buf = Vec::with_capacity(n * p);
+                for row in &covariates {
+                    buf.extend_from_slice(row);
+                }
+                buf
             } else {
-                combined_scores[i] = (1.0 - config.diversity_weight) * uncertainty_scores[i]
-                    + config.diversity_weight * current_diversity[i];
-            }
-        }
+                Vec::new()
+            };
 
-        if let Some((best_idx, _)) = combined_scores
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.is_finite())
-            .max_by(|(_, a), (_, b)| a.total_cmp(b))
-        {
-            selected_indices.push(best_idx);
-            diversity_scores = current_diversity;
-        } else {
-            break;
-        }
-    }
+            let mut excluded = vec![false; n];
+            for &idx in &labeled_indices {
+                if idx < n {
+                    excluded[idx] = true;
+                }
+            }
+            let mut is_selected = vec![false; n];
+            let mut selected_indices: Vec<usize> = Vec::with_capacity(config.batch_size.min(n));
+            let mut min_dist_sq = vec![f64::INFINITY; n];
+            let mut min_dist = vec![f64::INFINITY; n];
+            let mut diversity_scores = vec![0.0; n];
+            let mut combined_scores = vec![0.0; n];
+            let unc_weight = 1.0 - config.diversity_weight;
+            let div_weight = config.diversity_weight;
+            let use_par_dist = n * p >= 65_536;
+
+            let mut remaining_finite = (0..n)
+                .filter(|&i| !excluded[i] && uncertainty_scores[i].is_finite())
+                .count();
+
+            let mut last_pushed_step: Option<usize> = None;
+
+            for step in 0..config.batch_size {
+                if remaining_finite == 0 {
+                    combined_scores.fill(f64::NEG_INFINITY);
+                    break;
+                }
+
+                if step > 0 {
+                    let last_sel = *selected_indices.last().unwrap();
+                    let update_dist = |(i, (sq_slot, d_slot)): (usize, (&mut f64, &mut f64))| {
+                        if is_selected[i] {
+                            *sq_slot = 0.0;
+                            *d_slot = 0.0;
+                        } else {
+                            let d2 = if uniform_cols && p > 0 {
+                                squared_euclidean_distance(
+                                    &flat_cov[i * p..(i + 1) * p],
+                                    &flat_cov[last_sel * p..(last_sel + 1) * p],
+                                )
+                            } else {
+                                squared_euclidean_distance(&covariates[i], &covariates[last_sel])
+                            };
+                            if d2 < *sq_slot {
+                                *sq_slot = d2;
+                                *d_slot = d2.sqrt();
+                            }
+                        }
+                    };
+                    if uniform_cols && p > 0 && use_par_dist {
+                        min_dist_sq
+                            .par_iter_mut()
+                            .zip(min_dist.par_iter_mut())
+                            .enumerate()
+                            .for_each(update_dist);
+                    } else {
+                        min_dist_sq
+                            .iter_mut()
+                            .zip(min_dist.iter_mut())
+                            .enumerate()
+                            .for_each(update_dist);
+                    }
+                }
+
+                let mut best_idx: Option<usize> = None;
+                let mut best_score = f64::NEG_INFINITY;
+                for i in 0..n {
+                    if excluded[i] {
+                        combined_scores[i] = f64::NEG_INFINITY;
+                    } else {
+                        let div = if step == 0 { 1.0 } else { min_dist[i] };
+                        let s = unc_weight * uncertainty_scores[i] + div_weight * div;
+                        combined_scores[i] = s;
+                        if s.is_finite() && (best_idx.is_none() || s.total_cmp(&best_score).is_ge())
+                        {
+                            best_score = s;
+                            best_idx = Some(i);
+                        }
+                    }
+                }
+
+                if let Some(best) = best_idx {
+                    selected_indices.push(best);
+                    excluded[best] = true;
+                    is_selected[best] = true;
+                    remaining_finite -= 1;
+                    last_pushed_step = Some(step);
+                } else {
+                    break;
+                }
+            }
+
+            match last_pushed_step {
+                Some(0) => diversity_scores.fill(1.0),
+                Some(_) => diversity_scores = min_dist,
+                None => {}
+            }
+
+            (
+                selected_indices,
+                uncertainty_scores,
+                diversity_scores,
+                combined_scores,
+            )
+        });
 
     Ok(ActiveLearningResult {
         selected_indices,
@@ -288,22 +375,33 @@ pub fn query_by_committee(
         ));
     }
 
-    let disagreement_scores = compute_qbc_disagreement(&ensemble_predictions);
+    let (selected_indices, disagreement_scores) = detach_gil(|| {
+        let disagreement_scores = compute_qbc_disagreement(&ensemble_predictions);
+        let n = disagreement_scores.len();
+        let mut is_labeled = vec![false; n];
+        for &idx in &labeled_indices {
+            if idx < n {
+                is_labeled[idx] = true;
+            }
+        }
 
-    let mut scored_indices: Vec<(usize, f64)> = disagreement_scores
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !labeled_indices.contains(i))
-        .map(|(i, &s)| (i, s))
-        .collect();
+        let mut scored_indices: Vec<(usize, f64)> = disagreement_scores
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| !is_labeled[i])
+            .map(|(i, &s)| (i, s))
+            .collect();
 
-    scored_indices.sort_by(|(_, a), (_, b)| b.total_cmp(a));
+        scored_indices.sort_by(|(_, a), (_, b)| b.total_cmp(a));
 
-    let selected_indices: Vec<usize> = scored_indices
-        .iter()
-        .take(batch_size)
-        .map(|(i, _)| *i)
-        .collect();
+        let selected_indices: Vec<usize> = scored_indices
+            .iter()
+            .take(batch_size)
+            .map(|(i, _)| *i)
+            .collect();
+
+        (selected_indices, disagreement_scores)
+    });
 
     Ok(QBCResult {
         selected_indices,

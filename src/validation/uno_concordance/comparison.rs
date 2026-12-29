@@ -1,4 +1,3 @@
-
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct ConcordanceComparisonResult {
@@ -51,93 +50,68 @@ impl ConcordanceComparisonResult {
     }
 }
 
-struct UnoComparisonAccumulator {
-    concordant_1: f64,
-    concordant_2: f64,
-    total_pairs: f64,
-    influence_1: Vec<f64>,
-    influence_2: Vec<f64>,
-}
+/// O(n log n) Fenwick-tree computation of concordant sum, total comparable pairs, and
+/// per-subject influence vector `influence[i] = sum_j contrib(i,j) - sum_k contrib(k,i)`
+/// for a single risk score vector.
+fn uno_comparison_single_score(
+    subjects_asc: &[(f64, usize)],
+    event_weights: &[f64],
+    risk_score: &[f64],
+) -> (f64, f64, Vec<f64>) {
+    let n = subjects_asc.len();
+    let (n_ranks, risk_ranks) = uno_dense_risk_ranks(risk_score);
 
-impl UnoComparisonAccumulator {
-    fn new(n: usize) -> Self {
-        Self {
-            concordant_1: 0.0,
-            concordant_2: 0.0,
-            total_pairs: 0.0,
-            influence_1: vec![0.0; n],
-            influence_2: vec![0.0; n],
+    let mut subjects_packed: Vec<(f64, usize, usize)> = Vec::with_capacity(n);
+    let mut events_packed: Vec<(f64, usize, usize, f64)> = Vec::new();
+    for &(t, idx) in subjects_asc {
+        let r = risk_ranks[idx];
+        subjects_packed.push((t, r, idx));
+        let w = event_weights[idx];
+        if w > 0.0 {
+            events_packed.push((t, r, idx, w));
         }
     }
 
-    fn merge(&mut self, other: Self) {
-        self.concordant_1 += other.concordant_1;
-        self.concordant_2 += other.concordant_2;
-        self.total_pairs += other.total_pairs;
-        for (left, right) in self.influence_1.iter_mut().zip(other.influence_1.iter()) {
-            *left += right;
-        }
-        for (left, right) in self.influence_2.iter_mut().zip(other.influence_2.iter()) {
-            *left += right;
-        }
-    }
-}
+    // Pass 1 (descending time): for each event i, count later subjects j with lower/tied/higher risk.
+    let mut later_counts = FenwickTree::new(n_ranks);
+    let mut at_rank = vec![0.0; n_ranks];
+    let mut subj_rev = n;
+    let mut concordant = 0.0;
+    let mut total_pairs = 0.0;
+    let mut influence = vec![0.0; n];
 
-struct UnoComparisonContext<'a> {
-    time: &'a [f64],
-    status: &'a [i32],
-    risk_score_1: &'a [f64],
-    risk_score_2: &'a [f64],
-    km_times: &'a [f64],
-    km_values: &'a [f64],
-    tau: f64,
-    min_g: f64,
-}
-
-fn accumulate_uno_comparison_row(
-    accumulator: &mut UnoComparisonAccumulator,
-    context: &UnoComparisonContext<'_>,
-    i: usize,
-) {
-    if context.status[i] != 1 || !at_or_before_tau(context.time[i], context.tau) {
-        return;
+    for &(ev_t, ev_r, ev_idx, weight) in events_packed.iter().rev() {
+        while subj_rev > 0 && after_event_time(subjects_packed[subj_rev - 1].0, ev_t) {
+            subj_rev -= 1;
+            let sr = subjects_packed[subj_rev].1;
+            later_counts.update(sr, 1.0);
+            at_rank[sr] += 1.0;
+        }
+        let (lower, tied, higher) = uno_rank_counts_fast(&later_counts, &at_rank, ev_r);
+        let contrib_sum = weight * (lower + 0.5 * tied);
+        concordant += contrib_sum;
+        total_pairs += weight * (lower + tied + higher);
+        influence[ev_idx] += contrib_sum;
     }
 
-    let g_ti = km_step_prob_at(context.time[i], context.km_times, context.km_values)
-        .max(context.min_g);
-    let weight = 1.0 / (g_ti * g_ti);
-
-    for j in 0..context.time.len() {
-        if i == j || !after_event_time(context.time[j], context.time[i]) {
-            continue;
+    // Pass 2 (ascending time): for each subject j, subtract weights of earlier events i
+    // where risk[i] > risk[j] (weight) or risk[i] == risk[j] (0.5 * weight).
+    let mut earlier_weights = FenwickTree::new(n_ranks);
+    at_rank.fill(0.0);
+    let mut ev_cursor = 0usize;
+    let n_ev = events_packed.len();
+    for &(s_t, s_r, s_idx) in &subjects_packed {
+        while ev_cursor < n_ev && after_event_time(s_t, events_packed[ev_cursor].0) {
+            let (_, er, _, ew) = events_packed[ev_cursor];
+            earlier_weights.update(er, ew);
+            at_rank[er] += ew;
+            ev_cursor += 1;
         }
-
-        accumulator.total_pairs += weight;
-
-        let contrib_1 = if context.risk_score_1[i] > context.risk_score_1[j] {
-            weight
-        } else if context.risk_score_1[i] < context.risk_score_1[j] {
-            0.0
-        } else {
-            0.5 * weight
-        };
-
-        let contrib_2 = if context.risk_score_2[i] > context.risk_score_2[j] {
-            weight
-        } else if context.risk_score_2[i] < context.risk_score_2[j] {
-            0.0
-        } else {
-            0.5 * weight
-        };
-
-        accumulator.concordant_1 += contrib_1;
-        accumulator.concordant_2 += contrib_2;
-
-        accumulator.influence_1[i] += contrib_1;
-        accumulator.influence_1[j] -= contrib_1;
-        accumulator.influence_2[i] += contrib_2;
-        accumulator.influence_2[j] -= contrib_2;
+        let (_lower, tied, higher) = uno_rank_counts_fast(&earlier_weights, &at_rank, s_r);
+        influence[s_idx] -= higher + 0.5 * tied;
     }
+
+    (concordant, total_pairs, influence)
 }
 
 pub(crate) fn compare_uno_c_indices_core(
@@ -164,68 +138,41 @@ pub(crate) fn compare_uno_c_indices_core(
     }
 
     let tau_val = tau.unwrap_or_else(|| time.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    let (subjects_asc, event_weights) = uno_sorted_subjects_and_weights(time, status, tau_val);
 
-    let (km_times, km_values) = compute_censoring_km(time, status);
-
-    let min_g = IPCW_SURVIVAL_FLOOR;
-
-    let context = UnoComparisonContext {
-        time,
-        status,
-        risk_score_1,
-        risk_score_2,
-        km_times: &km_times,
-        km_values: &km_values,
-        tau: tau_val,
-        min_g,
-    };
-
-    let accumulator = if n > PARALLEL_THRESHOLD_LARGE {
-        (0..n)
-            .into_par_iter()
-            .fold(
-                || UnoComparisonAccumulator::new(n),
-                |mut accumulator, i| {
-                    accumulate_uno_comparison_row(&mut accumulator, &context, i);
-                    accumulator
-                },
-            )
-            .reduce(
-                || UnoComparisonAccumulator::new(n),
-                |mut left, right| {
-                    left.merge(right);
-                    left
-                },
-            )
+    let ((concordant_1, total_pairs, influence_1), (concordant_2, _, influence_2)) = if n >= 2048 {
+        rayon::join(
+            || uno_comparison_single_score(&subjects_asc, &event_weights, risk_score_1),
+            || uno_comparison_single_score(&subjects_asc, &event_weights, risk_score_2),
+        )
     } else {
-        let mut accumulator = UnoComparisonAccumulator::new(n);
-        for i in 0..n {
-            accumulate_uno_comparison_row(&mut accumulator, &context, i);
-        }
-        accumulator
+        (
+            uno_comparison_single_score(&subjects_asc, &event_weights, risk_score_1),
+            uno_comparison_single_score(&subjects_asc, &event_weights, risk_score_2),
+        )
     };
 
-    let c_index_1 = if accumulator.total_pairs > 0.0 {
-        accumulator.concordant_1 / accumulator.total_pairs
+    let c_index_1 = if total_pairs > 0.0 {
+        concordant_1 / total_pairs
     } else {
         0.5
     };
 
-    let c_index_2 = if accumulator.total_pairs > 0.0 {
-        accumulator.concordant_2 / accumulator.total_pairs
+    let c_index_2 = if total_pairs > 0.0 {
+        concordant_2 / total_pairs
     } else {
         0.5
     };
 
     let difference = c_index_1 - c_index_2;
 
-    let variance_diff = if accumulator.total_pairs > 0.0 {
+    let variance_diff = if total_pairs > 0.0 {
         let n_f = n as f64;
+        let inv_total = 1.0 / total_pairs;
         let mut var_sum = 0.0;
 
         for k in 0..n {
-            let diff_inf =
-                (accumulator.influence_1[k] - accumulator.influence_2[k]) / accumulator.total_pairs;
+            let diff_inf = (influence_1[k] - influence_2[k]) * inv_total;
             var_sum += diff_inf * diff_inf;
         }
 

@@ -1,6 +1,8 @@
 mod log_kp;
 
+use crate::core::risk_sweep::sort_rows_by_u64_key;
 use crate::core::strata_order::validate_intervals;
+use crate::core::time_order::total_order_key;
 use crate::error::{SurvivalError, SurvivalResult};
 #[cfg(feature = "python")]
 use crate::internal::matrix::matrix_rows;
@@ -10,6 +12,7 @@ use crate::internal::validation::{
     ValidationError, validate_binary_f64, validate_binary_i32, validate_finite, validate_length,
     validate_non_negative, validate_positive, validate_sorted,
 };
+use ndarray::linalg::general_mat_mul;
 use ndarray::{Array2, ArrayView2};
 use pyo3::prelude::*;
 
@@ -99,10 +102,6 @@ impl AgsurvData<'_> {
         validate_finite(self.risk, "risk")?;
         validate_positive(self.risk, "risk")?;
         Ok(())
-    }
-
-    fn centered(&self, i: usize, k: usize) -> f64 {
-        self.x[(i, k)] - self.means.map_or(0.0, |means| means[k])
     }
 }
 
@@ -241,24 +240,33 @@ fn efron_sums(
     death_x: &[f64],
     xbar: &mut [f64],
 ) -> (f64, f64) {
+    if deaths == 0 {
+        xbar.fill(0.0);
+        return (0.0, 0.0);
+    }
     if deaths == 1 {
         let inv = 1.0 / risk;
+        let inv2 = inv * inv;
         for (out, &x) in xbar.iter_mut().zip(risk_x) {
-            *out = x * inv * inv;
+            *out = x * inv2;
         }
-        return (inv, inv * inv);
+        return (inv, inv2);
     }
     let mut sum1 = 0.0;
     let mut sum2 = 0.0;
-    xbar.fill(0.0);
+    let mut sum_rem2 = 0.0;
     let d = deaths as f64;
+    let inv_d = 1.0 / d;
     for j in 0..deaths {
-        let inv = 1.0 / (risk - death_risk * j as f64 / d);
-        sum1 += inv / d;
-        sum2 += inv * inv / d;
-        for ((out, &x), &dx) in xbar.iter_mut().zip(risk_x).zip(death_x) {
-            *out += (x - dx * j as f64 / d) * inv * inv / d;
-        }
+        let frac = j as f64 * inv_d;
+        let inv = 1.0 / (risk - death_risk * frac);
+        let inv2_d = inv * inv * inv_d;
+        sum1 += inv * inv_d;
+        sum2 += inv2_d;
+        sum_rem2 += (1.0 - frac) * inv2_d;
+    }
+    for ((out, &x), &dx) in xbar.iter_mut().zip(risk_x).zip(death_x) {
+        *out = (x - dx) * sum2 + dx * sum_rem2;
     }
     (sum1, sum2)
 }
@@ -335,6 +343,45 @@ pub(crate) fn agsurv_rows_log_kp(
     Ok(logs.filter(|_| stable).map(|logs| (curve, logs)))
 }
 
+#[inline]
+fn accumulate_centered_x(
+    dst: &mut [f64],
+    weighted_risk: f64,
+    x_flat: Option<&[f64]>,
+    x: ArrayView2<'_, f64>,
+    means: Option<&[f64]>,
+    row: usize,
+    ncols: usize,
+) {
+    if ncols == 0 {
+        return;
+    }
+    match (x_flat, means) {
+        (Some(flat), Some(m)) => {
+            let xr = &flat[row * ncols..row * ncols + ncols];
+            for k in 0..ncols {
+                dst[k] += weighted_risk * (xr[k] - m[k]);
+            }
+        }
+        (Some(flat), None) => {
+            let xr = &flat[row * ncols..row * ncols + ncols];
+            for k in 0..ncols {
+                dst[k] += weighted_risk * xr[k];
+            }
+        }
+        (None, Some(m)) => {
+            for k in 0..ncols {
+                dst[k] += weighted_risk * (x[(row, k)] - m[k]);
+            }
+        }
+        (None, None) => {
+            for k in 0..ncols {
+                dst[k] += weighted_risk * x[(row, k)];
+            }
+        }
+    }
+}
+
 fn agsurv_of_rows(
     data: &AgsurvData<'_>,
     rows: &[usize],
@@ -345,78 +392,166 @@ fn agsurv_of_rows(
 ) -> AgsurvCurve {
     let n = rows.len();
     let nvar = data.x.ncols();
-    let time = sort_unique(rows.iter().map(|&i| data.stop[i]));
-    let ntime = time.len();
-
-    let mut n_event = vec![0.0; ntime];
-    let mut n_censor = vec![0.0; ntime];
-    let mut nrisk = vec![0.0; ntime];
-    let mut irisk = vec![0.0; ntime];
-    let mut ndeath = vec![0usize; ntime];
-    let mut xsum = Array2::zeros((ntime, nvar));
-    // Only Efron variance needs the covariates of the tied deaths.
     let death_columns = if vartype == CoxSurvType::Efron {
         nvar
     } else {
         0
     };
-    let mut xsum2 = Array2::zeros((ntime, death_columns));
+    if n == 0 {
+        return AgsurvCurve {
+            n: 0,
+            time: Vec::new(),
+            n_event: Vec::new(),
+            n_risk: Vec::new(),
+            n_censor: Vec::new(),
+            hazard: Vec::new(),
+            cumhaz: Vec::new(),
+            varhaz: Vec::new(),
+            ndeath: Vec::new(),
+            xbar: Array2::zeros((0, nvar)),
+            surv: (survtype == CoxSurvType::KalbfleischPrentice).then(Vec::new),
+        };
+    }
+
+    let x_flat = data.x.as_slice();
+    let stop_sorted = rows
+        .windows(2)
+        .all(|pair| data.stop[pair[0]].total_cmp(&data.stop[pair[1]]).is_le());
+
+    let time = if stop_sorted {
+        let mut time = Vec::with_capacity(n);
+        for &i in rows {
+            let t = data.stop[i];
+            if time.last() != Some(&t) {
+                time.push(t);
+            }
+        }
+        time
+    } else {
+        sort_unique(rows.iter().map(|&i| data.stop[i]))
+    };
+    let ntime = time.len();
+    let mut n_event = vec![0.0; ntime];
+    let mut n_censor = vec![0.0; ntime];
+    let mut nrisk = vec![0.0; ntime];
+    let mut irisk = vec![0.0; ntime];
+    let mut ndeath = vec![0usize; ntime];
     let mut erisk = vec![0.0; ntime];
+    let mut xsum = Array2::zeros((ntime, nvar));
+    let mut xsum2 = Array2::zeros((ntime, death_columns));
+    let xsum_slice = xsum.as_slice_mut().expect("contiguous xsum");
+    let xsum2_slice = xsum2.as_slice_mut().expect("contiguous xsum2");
+    let mut g = 0usize;
     for &i in rows {
-        let weighted_risk = data.weights[i] * data.risk[i];
-        let g = group_index(&time, data.stop[i]);
-        let death = data.status[i] == 1;
-        if death {
-            n_event[g] += data.weights[i];
-            ndeath[g] += 1;
-            erisk[g] += weighted_risk;
-            for k in 0..death_columns {
-                xsum2[(g, k)] += weighted_risk * data.centered(i, k);
+        let t = data.stop[i];
+        if stop_sorted {
+            if time[g] != t {
+                g += 1;
             }
         } else {
-            n_censor[g] += data.weights[i];
+            g = group_index(&time, t);
+        }
+        let w = data.weights[i];
+        let weighted_risk = w * data.risk[i];
+        if data.status[i] == 1 {
+            n_event[g] += w;
+            ndeath[g] += 1;
+            erisk[g] += weighted_risk;
+            accumulate_centered_x(
+                &mut xsum2_slice[g * death_columns..(g + 1) * death_columns],
+                weighted_risk,
+                x_flat,
+                data.x,
+                data.means,
+                i,
+                death_columns,
+            );
+        } else {
+            n_censor[g] += w;
         }
         nrisk[g] += weighted_risk;
-        irisk[g] += data.weights[i];
-        for k in 0..nvar {
-            xsum[(g, k)] += weighted_risk * data.centered(i, k);
-        }
+        irisk[g] += w;
+        accumulate_centered_x(
+            &mut xsum_slice[g * nvar..(g + 1) * nvar],
+            weighted_risk,
+            x_flat,
+            data.x,
+            data.means,
+            i,
+            nvar,
+        );
     }
+
     reverse_cumsum(&mut nrisk);
     reverse_cumsum(&mut irisk);
     reverse_cumsum_columns(&mut xsum);
 
     if let Some(start) = data.start {
-        let etime = sort_unique(rows.iter().map(|&i| start[i]));
-        let mut esum = vec![0.0; etime.len()];
-        let mut ewt = vec![0.0; etime.len()];
-        let mut xout = Array2::zeros((etime.len(), nvar));
-        for &i in rows {
-            let weighted_risk = data.weights[i] * data.risk[i];
-            let g = group_index(&etime, start[i]);
-            esum[g] += weighted_risk;
-            ewt[g] += data.weights[i];
-            for k in 0..nvar {
-                xout[(g, k)] += weighted_risk * data.centered(i, k);
-            }
-        }
-        reverse_cumsum(&mut esum);
-        reverse_cumsum(&mut ewt);
-        reverse_cumsum_columns(&mut xout);
-        for (g, &t) in time.iter().enumerate() {
-            let indx = group_index(&etime, t);
-            if indx < etime.len() {
-                let before = nrisk[g];
-                nrisk[g] -= esum[indx];
-                if let Some(stable) = stable.as_deref_mut()
-                    && n_event[g] > 0.0
-                    && nrisk[g] <= before * 1e-6
-                {
-                    *stable = false;
+        let first_stop = time[0];
+        let has_delayed_entry = rows.iter().any(|&i| start[i] >= first_stop);
+        if has_delayed_entry {
+            let mut start_keys: Vec<(u64, u32)> = rows
+                .iter()
+                .enumerate()
+                .map(|(pos, &i)| (total_order_key(start[i]), pos as u32))
+                .collect();
+            sort_rows_by_u64_key(&mut start_keys);
+            let mut etime = Vec::with_capacity(n);
+            let mut esum = Vec::with_capacity(n);
+            let mut ewt = Vec::with_capacity(n);
+            let mut xout_flat = Vec::with_capacity(n * nvar);
+            let mut eg = 0usize;
+            for (k_pos, &(_, pos)) in start_keys.iter().enumerate() {
+                let i = rows[pos as usize];
+                let s = start[i];
+                if k_pos == 0 || s != etime[eg] {
+                    etime.push(s);
+                    esum.push(0.0);
+                    ewt.push(0.0);
+                    xout_flat.resize(xout_flat.len() + nvar, 0.0);
+                    eg = etime.len() - 1;
                 }
-                irisk[g] -= ewt[indx];
-                for k in 0..nvar {
-                    xsum[(g, k)] -= xout[(indx, k)];
+                let w = data.weights[i];
+                let weighted_risk = w * data.risk[i];
+                esum[eg] += weighted_risk;
+                ewt[eg] += w;
+                accumulate_centered_x(
+                    &mut xout_flat[eg * nvar..(eg + 1) * nvar],
+                    weighted_risk,
+                    x_flat,
+                    data.x,
+                    data.means,
+                    i,
+                    nvar,
+                );
+            }
+            let netime = etime.len();
+            let mut xout = Array2::from_shape_vec((netime, nvar), xout_flat).expect("xout");
+            reverse_cumsum(&mut esum);
+            reverse_cumsum(&mut ewt);
+            reverse_cumsum_columns(&mut xout);
+            let xsum_slice = xsum.as_slice_mut().expect("contiguous xsum");
+            let xout_slice = xout.as_slice().expect("contiguous xout");
+            let mut indx = 0usize;
+            for (g, &t) in time.iter().enumerate() {
+                while indx < netime && etime[indx] < t {
+                    indx += 1;
+                }
+                if indx < netime {
+                    let before = nrisk[g];
+                    nrisk[g] -= esum[indx];
+                    if let Some(stable) = stable.as_deref_mut()
+                        && n_event[g] > 0.0
+                        && nrisk[g] <= before * 1e-6
+                    {
+                        *stable = false;
+                    }
+                    irisk[g] -= ewt[indx];
+                    let dst = &mut xsum_slice[g * nvar..(g + 1) * nvar];
+                    let src = &xout_slice[indx * nvar..(indx + 1) * nvar];
+                    for k in 0..nvar {
+                        dst[k] -= src[k];
+                    }
                 }
             }
         }
@@ -428,7 +563,15 @@ fn agsurv_of_rows(
             .copied()
             .filter(|&i| data.status[i] == 1)
             .collect();
-        deaths.sort_by(|&a, &b| data.stop[a].total_cmp(&data.stop[b]).then(a.cmp(&b)));
+        let deaths_sorted = deaths.windows(2).all(|pair| {
+            data.stop[pair[0]]
+                .total_cmp(&data.stop[pair[1]])
+                .then(pair[0].cmp(&pair[1]))
+                .is_le()
+        });
+        if !deaths_sorted {
+            deaths.sort_by(|&a, &b| data.stop[a].total_cmp(&data.stop[b]).then(a.cmp(&b)));
+        }
         if let Some((log_risk, output)) = log_kp {
             if stable.as_deref().is_some_and(|value| !*value) {
                 return vec![1.0; ntime];
@@ -451,18 +594,18 @@ fn agsurv_of_rows(
     let mut hazard = Vec::with_capacity(ntime);
     let mut varhaz = Vec::with_capacity(ntime);
     let mut xbar = xsum;
+    let xsum2_slice = xsum2.as_slice().expect("contiguous xsum2");
     for (g, mut row) in xbar.rows_mut().into_iter().enumerate() {
         let row = row.as_slice_mut().expect("contiguous risk sums");
+        if ndeath[g] == 0 {
+            hazard.push(0.0);
+            varhaz.push(0.0);
+            row.fill(0.0);
+            continue;
+        }
         let (sum1, sum2) = if use_efron {
-            let death_x = xsum2.row(g);
-            efron_sums(
-                ndeath[g],
-                nrisk[g],
-                erisk[g],
-                row,
-                death_x.as_slice().expect("contiguous death sums"),
-                &mut tied_xbar,
-            )
+            let death_x = &xsum2_slice[g * death_columns..(g + 1) * death_columns];
+            efron_sums(ndeath[g], nrisk[g], erisk[g], row, death_x, &mut tied_xbar)
         } else {
             (0.0, 0.0)
         };
@@ -485,12 +628,14 @@ fn agsurv_of_rows(
             CoxSurvType::Breslow => n_event[g] / (nrisk[g] * nrisk[g]),
         });
         if vartype == CoxSurvType::Efron {
+            let ev = n_event[g];
             for (out, &tied) in row.iter_mut().zip(&tied_xbar) {
-                *out = n_event[g] * tied;
+                *out = ev * tied;
             }
         } else {
+            let factor = h / nrisk[g];
             for value in row {
-                *value = *value / nrisk[g] * h;
+                *value *= factor;
             }
         }
     }
@@ -574,11 +719,6 @@ impl<'a> CurveVariance<'a> {
         })
     }
 
-    fn reset(&mut self) {
-        self.dt.fill(0.0);
-        self.baseline = 0.0;
-    }
-
     fn accumulate(&mut self, varhaz: f64, increments: impl Iterator<Item = f64>) -> f64 {
         self.baseline += varhaz;
         for (total, increment) in self.dt.iter_mut().zip(increments) {
@@ -639,6 +779,231 @@ pub(crate) fn expand_curve_log_kp(
     )
 }
 
+#[inline]
+fn quad_form_flat(v_flat: &[f64], dt: &[f64]) -> f64 {
+    let p = dt.len();
+    let mut sum = 0.0;
+    for i in 0..p {
+        let di = dt[i];
+        let vr = &v_flat[i * p..(i + 1) * p];
+        for j in 0..p {
+            sum += di * vr[j] * dt[j];
+        }
+    }
+    sum
+}
+
+fn mul_right_sym(a: ArrayView2<'_, f64>, v_sym: &Array2<f64>) -> Array2<f64> {
+    let (rows, nvar) = a.dim();
+    let mut out = Array2::zeros((rows, nvar));
+    if nvar >= 8 && rows >= 8 {
+        general_mat_mul(1.0, &a, v_sym, 0.0, &mut out);
+    } else {
+        let a_std = a.as_standard_layout();
+        let af = a_std.as_slice().expect("standard layout");
+        let vs = v_sym.as_slice().expect("contiguous v_sym");
+        let of = out.as_slice_mut().expect("contiguous out");
+        for r in 0..rows {
+            let ar = &af[r * nvar..(r + 1) * nvar];
+            let or = &mut of[r * nvar..(r + 1) * nvar];
+            for k in 0..nvar {
+                let ak = ar[k];
+                let vr = &vs[k * nvar..(k + 1) * nvar];
+                for j in 0..nvar {
+                    or[j] += ak * vr[j];
+                }
+            }
+        }
+    }
+    out
+}
+
+fn row_dots(a: &[f64], b: &[f64], rows: usize, nvar: usize) -> Vec<f64> {
+    (0..rows)
+        .map(|r| {
+            a[r * nvar..(r + 1) * nvar]
+                .iter()
+                .zip(&b[r * nvar..(r + 1) * nvar])
+                .map(|(&u, &v)| u * v)
+                .sum()
+        })
+        .collect()
+}
+
+fn compute_expanded_std_err(
+    curve: &AgsurvCurve,
+    x2: ArrayView2<'_, f64>,
+    risk2: &[f64],
+    varmat: &Array2<f64>,
+) -> SurvivalResult<Array2<f64>> {
+    let m = x2.nrows();
+    let nvar = curve.xbar.ncols();
+    let ntime = curve.time.len();
+    if varmat.dim() != (nvar, nvar) {
+        return Err(SurvivalError::invalid_input(format!(
+            "varmat must have shape ({nvar}, {nvar})"
+        )));
+    }
+    let mut std_err = Array2::zeros((ntime, m));
+    if m == 0 || ntime == 0 {
+        return Ok(std_err);
+    }
+    let out = std_err.as_slice_mut().expect("contiguous std_err");
+    if nvar == 0 {
+        let mut baseline = 0.0;
+        for g in 0..ntime {
+            baseline += curve.varhaz[g];
+            let row = &mut out[g * m..(g + 1) * m];
+            for (dst, &r) in row.iter_mut().zip(risk2) {
+                *dst = (baseline * r * r).sqrt();
+            }
+        }
+        return Ok(std_err);
+    }
+
+    let xbar_layout = curve.xbar.as_standard_layout();
+    let xbar_flat = xbar_layout.as_slice().expect("standard layout");
+    let v_layout = varmat.as_standard_layout();
+    let v_flat = v_layout.as_slice().expect("standard layout");
+
+    if m == 1 && nvar < 12 {
+        let r2 = risk2[0] * risk2[0];
+        let x2_row: Vec<f64> = (0..nvar).map(|k| x2[(0, k)]).collect();
+        let mut dt = vec![0.0; nvar];
+        let mut baseline = 0.0;
+        let mut prev_se = 0.0;
+        for g in 0..ntime {
+            let h = curve.hazard[g];
+            let vh = curve.varhaz[g];
+            let xb = &xbar_flat[g * nvar..(g + 1) * nvar];
+            if h == 0.0 && vh == 0.0 && xb.iter().all(|&v| v == 0.0) {
+                out[g] = prev_se;
+                continue;
+            }
+            baseline += vh;
+            for k in 0..nvar {
+                dt[k] += h * x2_row[k] - xb[k];
+            }
+            prev_se = ((baseline + quad_form_flat(v_flat, &dt)) * r2).sqrt();
+            out[g] = prev_se;
+        }
+        return Ok(std_err);
+    }
+
+    // Factor dt(g, i)^T V dt(g, i) where dt(g, i) = H_g * x2_i - B_g across
+    // active (non-censoring) times: O((m + n_active) * p^2 + m * n_active * p).
+    let v_sym = Array2::from_shape_fn((nvar, nvar), |(i, j)| {
+        0.5 * (v_flat[i * nvar + j] + v_flat[j * nvar + i])
+    });
+
+    let mut active_cum_h = Vec::with_capacity(ntime);
+    let mut active_cum_vh = Vec::with_capacity(ntime);
+    let mut b_flat = Vec::new();
+    let mut running_h = 0.0;
+    let mut running_vh = 0.0;
+    let mut running_b = vec![0.0; nvar];
+    let mut time_to_active = vec![usize::MAX; ntime];
+    for g in 0..ntime {
+        let h = curve.hazard[g];
+        let vh = curve.varhaz[g];
+        let xb = &xbar_flat[g * nvar..(g + 1) * nvar];
+        if h == 0.0 && vh == 0.0 && xb.iter().all(|&v| v == 0.0) {
+            continue;
+        }
+        running_h += h;
+        running_vh += vh;
+        for k in 0..nvar {
+            running_b[k] += xb[k];
+        }
+        time_to_active[g] = active_cum_h.len();
+        active_cum_h.push(running_h);
+        active_cum_vh.push(running_vh);
+        b_flat.extend_from_slice(&running_b);
+    }
+    let n_active = active_cum_h.len();
+    if n_active == 0 {
+        return Ok(std_err);
+    }
+
+    let b_mat = Array2::from_shape_vec((n_active, nvar), b_flat).expect("cum_xbar");
+    let x2_owned = x2.as_standard_layout();
+    let x2_flat = x2_owned.as_slice().expect("standard layout");
+    let vb = mul_right_sym(b_mat.view(), &v_sym);
+    let vx2 = mul_right_sym(x2_owned.view(), &v_sym);
+    let bf = b_mat.as_slice().expect("contiguous B");
+    let vbf = vb.as_slice().expect("contiguous VB");
+    let vx2f = vx2.as_slice().expect("contiguous VX2");
+    let q_bar = row_dots(bf, vbf, n_active, nvar);
+    let q_x = row_dots(x2_flat, vx2f, m, nvar);
+
+    let mut cross = Array2::zeros((n_active, m));
+    if nvar >= 8 && m >= 4 && n_active >= 16 {
+        general_mat_mul(1.0, &vb, &x2_owned.t(), 0.0, &mut cross);
+    } else {
+        let cf = cross.as_slice_mut().expect("contiguous cross");
+        for a in 0..n_active {
+            let vbr = &vbf[a * nvar..(a + 1) * nvar];
+            let cr = &mut cf[a * m..(a + 1) * m];
+            for i in 0..m {
+                let xr = &x2_flat[i * nvar..(i + 1) * nvar];
+                cr[i] = vbr.iter().zip(xr).map(|(&u, &v)| u * v).sum();
+            }
+        }
+    }
+    let cf = cross.as_slice().expect("contiguous cross");
+    let mut dt = vec![0.0; nvar];
+
+    for g in 0..ntime {
+        let a = time_to_active[g];
+        if a == usize::MAX {
+            if g > 0 {
+                let (prev_part, cur_part) = out.split_at_mut(g * m);
+                cur_part[..m].copy_from_slice(&prev_part[(g - 1) * m..g * m]);
+            }
+            continue;
+        }
+        let h = active_cum_h[a];
+        let h2 = h * h;
+        let vh = active_cum_vh[a];
+        let qb = q_bar[a];
+        let cr = &cf[a * m..(a + 1) * m];
+        let dst = &mut out[g * m..(g + 1) * m];
+        for i in 0..m {
+            let term_x = h2 * q_x[i];
+            let mut quad = term_x - 2.0 * h * cr[i] + qb;
+            let scale = term_x.abs() + qb.abs();
+            if !quad.is_finite() || quad < 1e-6 * scale {
+                let br = &bf[a * nvar..(a + 1) * nvar];
+                let xr = &x2_flat[i * nvar..(i + 1) * nvar];
+                for k in 0..nvar {
+                    dt[k] = h * xr[k] - br[k];
+                }
+                quad = quad_form_flat(v_flat, &dt);
+            }
+            let r = risk2[i];
+            dst[i] = ((vh + quad) * r * r).sqrt();
+        }
+    }
+    Ok(std_err)
+}
+
+#[inline]
+fn kp_surv_power(bs: f64, lbg: Option<f64>, r: f64) -> f64 {
+    if r == 0.0 || bs == 1.0 {
+        1.0
+    } else if r == 1.0 {
+        bs
+    } else if r.is_nan() {
+        r
+    } else if bs <= 0.0 && r > 0.0 {
+        0.0
+    } else if let Some(lbg) = lbg {
+        (lbg * r).exp()
+    } else {
+        bs.powf(r)
+    }
+}
+
 fn expand_curve_impl(
     curve: &AgsurvCurve,
     survtype: CoxSurvType,
@@ -661,57 +1026,89 @@ fn expand_curve_impl(
         ));
     }
     let ntime = curve.time.len();
-    let base_surv = if let Some((increments, _)) = log_kp {
-        let mut total = f64::NEG_INFINITY;
-        increments
-            .iter()
-            .map(|&log| {
-                total = if total == f64::NEG_INFINITY {
-                    log
-                } else if log == f64::NEG_INFINITY {
-                    total
-                } else if total == f64::INFINITY || log == f64::INFINITY {
-                    f64::INFINITY
-                } else {
-                    total.max(log) + (-(total - log).abs()).exp().ln_1p()
-                };
-                total
-            })
-            .collect()
-    } else {
-        baseline_survival(curve, survtype)?
-    };
     let mut surv = Array2::zeros((ntime, m));
     let mut cumhaz = Array2::zeros((ntime, m));
-    let mut std_err = varmat.map(|_| Array2::zeros((ntime, m)));
-    let mut variance = varmat.map(|v| CurveVariance::new(v, nvar)).transpose()?;
-    for i in 0..m {
+    let surv_flat = surv.as_slice_mut().expect("contiguous surv");
+    let cumhaz_flat = cumhaz.as_slice_mut().expect("contiguous cumhaz");
+
+    if let Some((increments, log_risk)) = log_kp {
+        let mut base_surv = Vec::with_capacity(ntime);
+        let mut total = f64::NEG_INFINITY;
+        for &log in increments {
+            total = if total == f64::NEG_INFINITY {
+                log
+            } else if log == f64::NEG_INFINITY {
+                total
+            } else if total == f64::INFINITY || log == f64::INFINITY {
+                f64::INFINITY
+            } else {
+                total.max(log) + (-(total - log).abs()).exp().ln_1p()
+            };
+            base_surv.push(total);
+        }
         for g in 0..ntime {
-            surv[(g, i)] = if let Some((_, log_risk)) = log_kp {
-                if log_risk[i].is_nan() {
+            let bs = base_surv[g];
+            let ch = curve.cumhaz[g];
+            let s_row = &mut surv_flat[g * m..(g + 1) * m];
+            let c_row = &mut cumhaz_flat[g * m..(g + 1) * m];
+            for i in 0..m {
+                s_row[i] = if log_risk[i].is_nan() {
                     log_risk[i]
-                } else if base_surv[g] == f64::INFINITY {
+                } else if bs == f64::INFINITY {
                     0.0
-                } else if base_surv[g] == f64::NEG_INFINITY {
+                } else if bs == f64::NEG_INFINITY {
                     1.0
                 } else {
-                    (-(base_surv[g] + log_risk[i]).exp()).exp()
-                }
-            } else {
-                base_surv[g].powf(risk2[i])
-            };
-            cumhaz[(g, i)] = curve.cumhaz[g] * risk2[i];
+                    (-(bs + log_risk[i]).exp()).exp()
+                };
+                c_row[i] = ch * risk2[i];
+            }
         }
-        if let (Some(variance), Some(std_err)) = (variance.as_mut(), std_err.as_mut()) {
-            variance.reset();
-            for g in 0..ntime {
-                let increments =
-                    (0..nvar).map(|k| curve.hazard[g] * x2[(i, k)] - curve.xbar[(g, k)]);
-                let var = variance.accumulate(curve.varhaz[g], increments);
-                std_err[(g, i)] = (var * risk2[i] * risk2[i]).sqrt();
+    } else if kp_increments(curve, survtype)?.is_some() {
+        let base_surv = baseline_survival(curve, survtype)?;
+        let log_base: Option<Vec<f64>> = (m > 1).then(|| {
+            base_surv
+                .iter()
+                .map(|&s| if s > 0.0 { s.ln() } else { f64::NEG_INFINITY })
+                .collect()
+        });
+        for g in 0..ntime {
+            let bs = base_surv[g];
+            let ch = curve.cumhaz[g];
+            let lbg = log_base.as_deref().map(|lb| lb[g]);
+            let s_row = &mut surv_flat[g * m..(g + 1) * m];
+            let c_row = &mut cumhaz_flat[g * m..(g + 1) * m];
+            for i in 0..m {
+                let r = risk2[i];
+                s_row[i] = kp_surv_power(bs, lbg, r);
+                c_row[i] = ch * r;
+            }
+        }
+    } else {
+        for g in 0..ntime {
+            let ch = curve.cumhaz[g];
+            let base = (-ch).exp();
+            let s_row = &mut surv_flat[g * m..(g + 1) * m];
+            let c_row = &mut cumhaz_flat[g * m..(g + 1) * m];
+            for i in 0..m {
+                let r = risk2[i];
+                c_row[i] = ch * r;
+                s_row[i] = if r == 1.0 {
+                    base
+                } else if r == 0.0 {
+                    1.0
+                } else if base == 0.0 && ch.is_finite() {
+                    (-ch * r).exp()
+                } else {
+                    base.powf(r)
+                };
             }
         }
     }
+
+    let std_err = varmat
+        .map(|v| compute_expanded_std_err(curve, x2, risk2, v))
+        .transpose()?;
     Ok(CoxSurvCurve {
         n: curve.n,
         time: curve.time.clone(),
@@ -1571,5 +1968,68 @@ mod tests {
         assert!(message(&[1.0, 1.0], &[-1.0], 2).contains("weights contains negative"));
         assert!(message(&[1.0, 1.0], &[0.0], 2).contains("risk-set denominator must be positive"));
         assert!(message(&[1.0], &[1.0], 2).contains("y must have 2 or 3 columns"));
+    }
+
+    #[test]
+    fn kp_expansion_matches_powf_for_zero_unit_and_nan_risks() {
+        let curve = AgsurvCurve {
+            n: 3,
+            time: vec![1.0, 2.0, 3.0],
+            n_event: vec![0.0, 1.0, 1.0],
+            n_risk: vec![3.0, 2.0, 1.0],
+            n_censor: vec![1.0, 0.0, 0.0],
+            hazard: vec![0.0, 0.5, 1.0],
+            cumhaz: vec![0.0, 0.5, 1.5],
+            varhaz: vec![0.0, 0.25, 1.0],
+            ndeath: vec![0, 1, 1],
+            xbar: Array2::zeros((3, 1)),
+            surv: Some(vec![1.0, 0.5, 0.0]),
+        };
+        let base_surv = [1.0_f64, 0.5, 0.0];
+        let risks = [0.0, 1.0, f64::NAN, 2.0];
+        // Multi-row path (m > 1, uses log_base).
+        let x2_multi = Array2::zeros((risks.len(), 1));
+        let expanded_multi = expand_curve_validated(
+            &curve,
+            CoxSurvType::KalbfleischPrentice,
+            x2_multi.view(),
+            &risks,
+            None,
+        )
+        .unwrap();
+        for (g, &bs) in base_surv.iter().enumerate() {
+            for (i, &r) in risks.iter().enumerate() {
+                let expected = bs.powf(r);
+                let actual = expanded_multi.surv[(g, i)];
+                if expected.is_nan() {
+                    assert!(actual.is_nan(), "g={g}, i={i}: expected NaN, got {actual}");
+                } else if r == 0.0 || r == 1.0 || bs == 1.0 || bs == 0.0 {
+                    assert_eq!(actual.to_bits(), expected.to_bits());
+                } else {
+                    assert_close(actual, expected);
+                }
+            }
+        }
+        // Single-row path (m == 1) for each risk value.
+        let x2_single = Array2::zeros((1, 1));
+        for &r in &risks {
+            let expanded = expand_curve_validated(
+                &curve,
+                CoxSurvType::KalbfleischPrentice,
+                x2_single.view(),
+                &[r],
+                None,
+            )
+            .unwrap();
+            for (g, &bs) in base_surv.iter().enumerate() {
+                let expected = bs.powf(r);
+                let actual = expanded.surv[(g, 0)];
+                if expected.is_nan() {
+                    assert!(actual.is_nan(), "g={g}, r={r}: expected NaN, got {actual}");
+                } else {
+                    assert_eq!(actual.to_bits(), expected.to_bits());
+                }
+            }
+        }
     }
 }

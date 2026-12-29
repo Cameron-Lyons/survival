@@ -1,5 +1,5 @@
 use super::match_ratetable::align_us_year_axis_validated;
-use super::pystep::{PystepTable, pystep};
+use super::pystep::{PystepTable, pystep, pystep_cell};
 use super::ratetable::RateTable;
 use crate::error::{SurvivalError, SurvivalResult};
 #[cfg(feature = "python")]
@@ -7,6 +7,7 @@ use crate::internal::numpy_utils::{FloatMatrix, FloatVec};
 use crate::internal::validation::{validate_finite, validate_length, validate_non_negative};
 use ndarray::Array2;
 use pyo3::prelude::*;
+use rayon::prelude::*;
 
 const EPS_FRACTION: f64 = 1e-8;
 
@@ -208,37 +209,42 @@ struct PyearsCells {
 }
 
 impl PyearsCells {
-    fn zeros(n_cells: usize) -> Self {
+    fn new(n_cells: usize, has_event: bool, has_expected: bool) -> Self {
         Self {
             pyears: vec![0.0; n_cells],
             pn: vec![0.0; n_cells],
-            pcount: vec![0.0; n_cells],
-            pexpect: vec![0.0; n_cells],
+            pcount: if has_event {
+                vec![0.0; n_cells]
+            } else {
+                Vec::new()
+            },
+            pexpect: if has_expected {
+                vec![0.0; n_cells]
+            } else {
+                Vec::new()
+            },
             offtable: 0.0,
         }
     }
 
-    fn add_assign(&mut self, other: &Self) {
-        for (a, &b) in self.pyears.iter_mut().zip(&other.pyears) {
+    fn merge(&mut self, other: Self) {
+        for (a, b) in self.pyears.iter_mut().zip(other.pyears) {
             *a += b;
         }
-        for (a, &b) in self.pn.iter_mut().zip(&other.pn) {
+        for (a, b) in self.pn.iter_mut().zip(other.pn) {
             *a += b;
         }
-        for (a, &b) in self.pcount.iter_mut().zip(&other.pcount) {
+        for (a, b) in self.pcount.iter_mut().zip(other.pcount) {
             *a += b;
         }
-        for (a, &b) in self.pexpect.iter_mut().zip(&other.pexpect) {
+        for (a, b) in self.pexpect.iter_mut().zip(other.pexpect) {
             *a += b;
         }
         self.offtable += other.offtable;
     }
 }
 
-const PY_PARALLEL_THRESHOLD: usize = 8_192;
-const PY_PARALLEL_CHUNK: usize = 4_096;
-
-fn pyears1_range(
+fn accumulate_pyears_range(
     range: std::ops::Range<usize>,
     followup: &PyearsFollowup,
     weights: Option<&[f64]>,
@@ -246,47 +252,20 @@ fn pyears1_range(
     observed: &PystepTable<'_>,
     expected: Option<(&PystepTable<'_>, &[f64], &Array2<f64>)>,
     method: PyearsExpect,
-    n_cells: usize,
     eps: f64,
-) -> PyearsCells {
+    cells: &mut PyearsCells,
+) {
     let start = followup.start.as_deref();
-    let timeleft_of = |i: usize| start.map_or(followup.stop[i], |s| followup.stop[i] - s[i]);
-    let weight_of = |i: usize| weights.map_or(1.0, |w| w[i]);
+    let event = followup.event.as_deref();
     let odim = categories.factors.len();
     let edim = expected.map_or(0, |(table, _, _)| table.factors.len());
-    let mut cells = PyearsCells::zeros(n_cells);
-
-    if expected.is_none() && categories.factors.iter().all(|&factor| factor == 1) {
-        let mut strides = Vec::with_capacity(odim);
-        let mut stride = 1;
-        for &dim in &categories.dims {
-            strides.push(stride);
-            stride *= dim;
-        }
-        for i in range {
-            let cell: usize = strides
-                .iter()
-                .enumerate()
-                .map(|(j, &stride)| (categories.data[[i, j]] as usize - 1) * stride)
-                .sum();
-            let elapsed = timeleft_of(i);
-            let w = weight_of(i);
-            if elapsed > eps {
-                cells.pyears[cell] += elapsed * w;
-                cells.pn[cell] += 1.0;
-            }
-            if let Some(event) = &followup.event {
-                cells.pcount[cell] += event[i] * w;
-            }
-        }
-        return cells;
-    }
-
     let mut data = vec![0.0; odim];
     let mut data2 = vec![0.0; edim];
+    let mut limits2 = vec![0.0; edim];
+
     for i in range {
         let entry = start.map_or(0.0, |s| s[i]);
-        let w = weight_of(i);
+        let w = weights.map_or(1.0, |ws| ws[i]);
         for (j, value) in data.iter_mut().enumerate() {
             *value = categories.data[[i, j]];
             if categories.factors[j] != 1 {
@@ -301,11 +280,13 @@ fn pyears1_range(
                 }
             }
         }
-        let mut timeleft = timeleft_of(i);
+        let mut cell2_rate = 0.0;
+        let mut cell2_left = 0.0;
+        let mut timeleft = followup.stop[i] - entry;
         let mut cumhaz: f64 = 0.0;
         let mut index = None;
 
-        if timeleft <= eps && followup.event.is_some() {
+        if timeleft <= eps && event.is_some() {
             index = pystep(observed, &data, 1.0).index;
         }
 
@@ -322,9 +303,13 @@ fn pyears1_range(
                     let mut hazard: f64 = 0.0;
                     let mut temp = 0.0;
                     while etime > 0.0 {
-                        let expected_step = pystep(table, &data2, etime);
-                        let et2 = expected_step.time;
-                        let lambda = rates[expected_step.index.unwrap_or(0)];
+                        if cell2_left <= 0.0 {
+                            let expected_cell = pystep_cell(table, &data2, &mut limits2);
+                            cell2_rate = rates[expected_cell.index.unwrap_or(0)];
+                            cell2_left = expected_cell.time;
+                        }
+                        let et2 = etime.min(cell2_left);
+                        let lambda = cell2_rate;
                         if method == PyearsExpect::Pyears {
                             let survival_loss = if lambda == 0.0 {
                                 et2
@@ -334,7 +319,15 @@ fn pyears1_range(
                             temp += (-hazard).exp() * survival_loss;
                         }
                         hazard += lambda * et2;
-                        advance(&mut data2, table.factors, et2);
+                        cell2_left = f64::INFINITY;
+                        for ((value, &limit), &factor) in
+                            data2.iter_mut().zip(&limits2).zip(table.factors)
+                        {
+                            if factor != 1 {
+                                *value += et2;
+                                cell2_left = cell2_left.min(limit - *value);
+                            }
+                        }
                         etime -= et2;
                     }
                     cells.pexpect[cell] += match method {
@@ -347,15 +340,50 @@ fn pyears1_range(
                 cells.offtable += thiscell * w;
                 if let Some((table, _, _)) = expected {
                     advance(&mut data2, table.factors, thiscell);
+                    cell2_left = 0.0;
                 }
             }
             advance(&mut data, &categories.factors, thiscell);
             timeleft -= thiscell;
         }
-        if let (Some(cell), Some(event)) = (index, &followup.event) {
-            cells.pcount[cell] += event[i] * w;
+        if let (Some(cell), Some(ev)) = (index, event) {
+            cells.pcount[cell] += ev[i] * w;
         }
     }
+}
+
+fn run_pyears_chunks(
+    n: usize,
+    min_chunk: usize,
+    n_cells: usize,
+    has_event: bool,
+    has_expected: bool,
+    parallel: bool,
+    accumulate: impl Fn(std::ops::Range<usize>, &mut PyearsCells) + Sync,
+) -> PyearsCells {
+    if parallel {
+        let chunk = (n / (rayon::current_num_threads() * 4)).max(min_chunk);
+        let n_chunks = n.div_ceil(chunk);
+        return (0..n_chunks)
+            .into_par_iter()
+            .fold(
+                || PyearsCells::new(n_cells, has_event, has_expected),
+                |mut cells, c| {
+                    let lo = c * chunk;
+                    accumulate(lo..(lo + chunk).min(n), &mut cells);
+                    cells
+                },
+            )
+            .reduce(
+                || PyearsCells::new(n_cells, has_event, has_expected),
+                |mut a, b| {
+                    a.merge(b);
+                    a
+                },
+            );
+    }
+    let mut cells = PyearsCells::new(n_cells, has_event, has_expected);
+    accumulate(0..n, &mut cells);
     cells
 }
 
@@ -370,6 +398,8 @@ fn pyears1(
     let n = followup.stop.len();
     let start = followup.start.as_deref();
     let timeleft_of = |i: usize| start.map_or(followup.stop[i], |s| followup.stop[i] - s[i]);
+    let weight_of = |i: usize| weights.map_or(1.0, |w| w[i]);
+    let odim = categories.factors.len();
     let ocut_slices: Vec<&[f64]> = categories.cuts.iter().map(Vec::as_slice).collect();
     let observed = PystepTable {
         factors: &categories.factors,
@@ -384,44 +414,56 @@ fn pyears1(
         .fold(0.0, |acc: f64, t| if acc == 0.0 { t } else { acc.min(t) })
         * EPS_FRACTION;
 
-    if n >= PY_PARALLEL_THRESHOLD && n_cells <= 65_536 {
-        use rayon::prelude::*;
-        let n_chunks = n.div_ceil(PY_PARALLEL_CHUNK);
-        let chunks: Vec<PyearsCells> = (0..n_chunks)
-            .into_par_iter()
-            .map(|chunk_idx| {
-                let first = chunk_idx * PY_PARALLEL_CHUNK;
-                let last = (first + PY_PARALLEL_CHUNK).min(n);
-                pyears1_range(
-                    first..last,
-                    followup,
-                    weights,
-                    categories,
-                    &observed,
-                    expected,
-                    method,
-                    n_cells,
-                    eps,
-                )
-            })
-            .collect();
-        let mut total = PyearsCells::zeros(n_cells);
-        for chunk in &chunks {
-            total.add_assign(chunk);
+    let has_event = followup.event.is_some();
+    let has_expected = expected.is_some();
+
+    if expected.is_none() && categories.factors.iter().all(|&factor| factor == 1) {
+        let mut strides = Vec::with_capacity(odim);
+        let mut stride = 1;
+        for &dim in &categories.dims {
+            strides.push(stride);
+            stride *= dim;
         }
-        return total;
+        return run_pyears_chunks(
+            n,
+            4096,
+            n_cells,
+            has_event,
+            false,
+            n >= 32_768 && n_cells <= 65_536,
+            |range, cells| {
+                let event = followup.event.as_deref();
+                for i in range {
+                    let mut cell = 0usize;
+                    for (j, &s) in strides.iter().enumerate() {
+                        cell += (categories.data[[i, j]] as usize - 1) * s;
+                    }
+                    let elapsed = timeleft_of(i);
+                    let w = weight_of(i);
+                    if elapsed > eps {
+                        cells.pyears[cell] += elapsed * w;
+                        cells.pn[cell] += 1.0;
+                    }
+                    if let Some(ev) = event {
+                        cells.pcount[cell] += ev[i] * w;
+                    }
+                }
+            },
+        );
     }
 
-    pyears1_range(
-        0..n,
-        followup,
-        weights,
-        categories,
-        &observed,
-        expected,
-        method,
+    run_pyears_chunks(
+        n,
+        512,
         n_cells,
-        eps,
+        has_event,
+        has_expected,
+        n >= 4_096 && n_cells <= 65_536,
+        |range, cells| {
+            accumulate_pyears_range(
+                range, followup, weights, categories, &observed, expected, method, eps, cells,
+            );
+        },
     )
 }
 
@@ -446,7 +488,7 @@ pub fn pyears(
     }
     let n_cells = categories.validate(n)?;
 
-    let positions = match &ratetable {
+    let aligned_positions = match &ratetable {
         Some(rt) => {
             if rt.positions.nrows() != n {
                 return Err(SurvivalError::invalid_input(
@@ -454,14 +496,19 @@ pub fn pyears(
                 ));
             }
             rt.table.validate_positions(&rt.positions)?;
-            let mut positions = rt.positions.clone();
-            align_us_year_axis_validated(rt.table, &mut positions)?;
-            Some(positions)
+            if rt.table.us_year_dimension().is_some() {
+                let mut positions = rt.positions.clone();
+                align_us_year_axis_validated(rt.table, &mut positions)?;
+                Some(positions)
+            } else {
+                None
+            }
         }
         None => None,
     };
-    let cells = match (&ratetable, &positions) {
-        (Some(rt), Some(positions)) => {
+    let cells = match &ratetable {
+        Some(rt) => {
+            let pos_ref = aligned_positions.as_ref().unwrap_or(&rt.positions);
             let factors = rt.table.factor_flags();
             let cuts = rt.table.cut_slices();
             let table = PystepTable {
@@ -474,12 +521,12 @@ pub fn pyears(
                 followup,
                 weights,
                 categories,
-                Some((&table, &rt.table.rates, positions)),
+                Some((&table, &rt.table.rates, pos_ref)),
                 expect,
                 n_cells,
             )
         }
-        _ => pyears1(followup, weights, categories, None, expect, n_cells),
+        None => pyears1(followup, weights, categories, None, expect, n_cells),
     };
 
     let expected = ratetable.map(|_| {

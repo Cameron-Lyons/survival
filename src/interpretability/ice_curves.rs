@@ -59,24 +59,151 @@ impl DICEResult {
     }
 }
 
+fn select_sample_indices(n: usize, sample_size: Option<usize>) -> Vec<usize> {
+    if let Some(size) = sample_size
+        && size < n
+    {
+        let step = n / size;
+        (0..size).map(|i| i * step).collect()
+    } else {
+        (0..n).collect()
+    }
+}
+
 fn compute_grid(values: &[f64], n_points: usize) -> Vec<f64> {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
+    let mut min_val = values[0];
+    let mut max_val = values[0];
+    for &v in &values[1..] {
+        if v.total_cmp(&min_val) == std::cmp::Ordering::Less {
+            min_val = v;
+        }
+        if v.total_cmp(&max_val) == std::cmp::Ordering::Greater {
+            max_val = v;
+        }
+    }
 
-    let min_val = sorted[0];
-    let max_val = sorted[sorted.len() - 1];
-
+    let denom = (n_points - 1).max(1) as f64;
+    let span = max_val - min_val;
     (0..n_points)
-        .map(|i| min_val + (max_val - min_val) * i as f64 / (n_points - 1).max(1) as f64)
+        .map(|i| min_val + span * i as f64 / denom)
         .collect()
 }
 
-fn linear_prediction(cov: &[f64], weights: &[f64]) -> f64 {
-    cov.iter()
-        .zip(weights.iter())
-        .map(|(&c, &w)| c * w)
-        .sum::<f64>()
-        .tanh()
+fn compute_column_means_and_vars(
+    covariates: &[Vec<f64>],
+    n_features: usize,
+) -> (Vec<f64>, Vec<f64>) {
+    let n = covariates.len() as f64;
+    let mut means = vec![0.0; n_features];
+    for row in covariates {
+        for f in 0..n_features {
+            means[f] += row[f];
+        }
+    }
+    for m in &mut means {
+        *m /= n;
+    }
+
+    let mut vars = vec![0.0; n_features];
+    for row in covariates {
+        for f in 0..n_features {
+            let d = row[f] - means[f];
+            vars[f] += d * d;
+        }
+    }
+    (means, vars)
+}
+
+fn compute_ice_with_stats(
+    covariates: &[Vec<f64>],
+    predictions: &[f64],
+    col_means: &[f64],
+    col_vars: &[f64],
+    sample_indices: &[usize],
+    grid_values: &[f64],
+    feature_index: usize,
+    centered: bool,
+    parallel_samples: bool,
+) -> ICEResult {
+    let n_features = col_means.len();
+    let n_grid = grid_values.len();
+    let pred_mean: f64 = predictions.iter().sum::<f64>() / predictions.len() as f64;
+
+    let mut covs = vec![0.0; n_features];
+    for (row, &p) in covariates.iter().zip(predictions.iter()) {
+        let dp = p - pred_mean;
+        for f in 0..n_features {
+            covs[f] += (row[f] - col_means[f]) * dp;
+        }
+    }
+
+    let weights: Vec<f64> = (0..n_features)
+        .map(|f| {
+            if col_vars[f] > 1e-10 {
+                covs[f] / col_vars[f]
+            } else {
+                0.0
+            }
+        })
+        .collect();
+
+    let w_feat = weights[feature_index];
+    let grid_terms: Vec<f64> = grid_values.iter().map(|&g| g * w_feat).collect();
+
+    let build_curve = |&idx: &usize| -> Vec<f64> {
+        let original_cov = &covariates[idx];
+        let mut base_dot = 0.0;
+        for f in 0..n_features {
+            if f != feature_index {
+                base_dot += original_cov[f] * weights[f];
+            }
+        }
+        let mut curve = Vec::with_capacity(n_grid);
+        if centered {
+            let first = if n_grid > 0 {
+                (base_dot + grid_terms[0]).tanh()
+            } else {
+                0.0
+            };
+            for &gt in &grid_terms {
+                curve.push((base_dot + gt).tanh() - first);
+            }
+        } else {
+            for &gt in &grid_terms {
+                curve.push((base_dot + gt).tanh());
+            }
+        }
+        curve
+    };
+
+    let ice_curves: Vec<Vec<f64>> = if parallel_samples
+        && sample_indices.len() > 1
+        && sample_indices.len().saturating_mul(n_grid) >= 4_096
+    {
+        sample_indices.par_iter().map(build_curve).collect()
+    } else {
+        sample_indices.iter().map(build_curve).collect()
+    };
+
+    let n_curves = ice_curves.len();
+    let mut pdp_curve = vec![0.0; n_grid];
+    for curve in &ice_curves {
+        for j in 0..n_grid {
+            pdp_curve[j] += curve[j];
+        }
+    }
+    let inv_n_curves = 1.0 / n_curves as f64;
+    for v in &mut pdp_curve {
+        *v *= inv_n_curves;
+    }
+
+    ICEResult {
+        grid_values: grid_values.to_vec(),
+        ice_curves,
+        pdp_curve,
+        feature_index,
+        centered,
+    }
 }
 
 #[pyfunction]
@@ -115,70 +242,23 @@ pub fn compute_ice(
         ));
     }
 
-    let sample_indices: Vec<usize> = if let Some(size) = sample_size {
-        if size >= covariates.len() {
-            (0..covariates.len()).collect()
-        } else {
-            let step = covariates.len() / size;
-            (0..size).map(|i| i * step).collect()
-        }
-    } else {
-        (0..covariates.len()).collect()
-    };
+    crate::interpretability::detach_gil(move || {
+        let sample_indices = select_sample_indices(covariates.len(), sample_size);
+        let feature_values: Vec<f64> = covariates.iter().map(|c| c[feature_index]).collect();
+        let grid_values = compute_grid(&feature_values, n_grid);
+        let (col_means, col_vars) = compute_column_means_and_vars(&covariates, n_features);
 
-    let feature_values: Vec<f64> = covariates.iter().map(|c| c[feature_index]).collect();
-    let grid_values = compute_grid(&feature_values, n_grid);
-
-    let weights: Vec<f64> = (0..n_features)
-        .map(|f| {
-            let sum: f64 = covariates.iter().map(|c| c[f]).sum();
-            let mean = sum / covariates.len() as f64;
-            let pred_mean: f64 = predictions.iter().sum::<f64>() / predictions.len() as f64;
-            let cov: f64 = covariates
-                .iter()
-                .zip(predictions.iter())
-                .map(|(c, &p)| (c[f] - mean) * (p - pred_mean))
-                .sum();
-            let var: f64 = covariates.iter().map(|c| (c[f] - mean).powi(2)).sum();
-            if var > 1e-10 { cov / var } else { 0.0 }
-        })
-        .collect();
-
-    let mut ice_curves: Vec<Vec<f64>> = sample_indices
-        .par_iter()
-        .map(|&idx| {
-            let original_cov = &covariates[idx];
-            grid_values
-                .iter()
-                .map(|&grid_val| {
-                    let mut modified = original_cov.clone();
-                    modified[feature_index] = grid_val;
-                    linear_prediction(&modified, &weights)
-                })
-                .collect()
-        })
-        .collect();
-
-    if centered {
-        for curve in &mut ice_curves {
-            let first = curve[0];
-            for v in curve.iter_mut() {
-                *v -= first;
-            }
-        }
-    }
-
-    let n_curves = ice_curves.len();
-    let pdp_curve: Vec<f64> = (0..n_grid)
-        .map(|j| ice_curves.iter().map(|c| c[j]).sum::<f64>() / n_curves as f64)
-        .collect();
-
-    Ok(ICEResult {
-        grid_values,
-        ice_curves,
-        pdp_curve,
-        feature_index,
-        centered,
+        Ok(compute_ice_with_stats(
+            &covariates,
+            &predictions,
+            &col_means,
+            &col_vars,
+            &sample_indices,
+            &grid_values,
+            feature_index,
+            centered,
+            true,
+        ))
     })
 }
 
@@ -206,37 +286,48 @@ pub fn compute_dice(
         sample_size,
     )?;
 
-    let derivative_curves: Vec<Vec<f64>> = ice
-        .ice_curves
-        .par_iter()
-        .map(|curve| {
+    crate::interpretability::detach_gil(move || {
+        let grid_values = ice.grid_values;
+        let deriv_one = |curve: &Vec<f64>| {
             let mut deriv = vec![0.0; curve.len()];
             for i in 0..curve.len() {
                 if i == 0 {
-                    deriv[i] = (curve[1] - curve[0])
-                        / (ice.grid_values[1] - ice.grid_values[0]).max(1e-10);
+                    deriv[i] = (curve[1] - curve[0]) / (grid_values[1] - grid_values[0]).max(1e-10);
                 } else if i == curve.len() - 1 {
                     deriv[i] = (curve[i] - curve[i - 1])
-                        / (ice.grid_values[i] - ice.grid_values[i - 1]).max(1e-10);
+                        / (grid_values[i] - grid_values[i - 1]).max(1e-10);
                 } else {
                     deriv[i] = (curve[i + 1] - curve[i - 1])
-                        / (ice.grid_values[i + 1] - ice.grid_values[i - 1]).max(1e-10);
+                        / (grid_values[i + 1] - grid_values[i - 1]).max(1e-10);
                 }
             }
             deriv
+        };
+        let derivative_curves: Vec<Vec<f64>> =
+            if ice.ice_curves.len() > 1 && ice.ice_curves.len().saturating_mul(n_grid) >= 16_384 {
+                ice.ice_curves.par_iter().map(deriv_one).collect()
+            } else {
+                ice.ice_curves.iter().map(deriv_one).collect()
+            };
+
+        let n_curves = derivative_curves.len();
+        let mut mean_derivative = vec![0.0; n_grid];
+        for curve in &derivative_curves {
+            for j in 0..n_grid {
+                mean_derivative[j] += curve[j];
+            }
+        }
+        let inv_n_curves = 1.0 / n_curves as f64;
+        for v in &mut mean_derivative {
+            *v *= inv_n_curves;
+        }
+
+        Ok(DICEResult {
+            grid_values,
+            derivative_curves,
+            mean_derivative,
+            feature_index,
         })
-        .collect();
-
-    let n_curves = derivative_curves.len();
-    let mean_derivative: Vec<f64> = (0..n_grid)
-        .map(|j| derivative_curves.iter().map(|c| c[j]).sum::<f64>() / n_curves as f64)
-        .collect();
-
-    Ok(DICEResult {
-        grid_values: ice.grid_values,
-        derivative_curves,
-        mean_derivative,
-        feature_index,
     })
 }
 
@@ -263,6 +354,19 @@ pub fn compute_survival_ice(
         ));
     }
 
+    if covariates.len() != survival_predictions.len() {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "covariates and predictions must have same length",
+        ));
+    }
+
+    let n_features = covariates[0].len();
+    if feature_index >= n_features {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "feature_index out of bounds",
+        ));
+    }
+
     let n_times = time_points.len();
     if survival_predictions[0].len() != n_times {
         return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
@@ -270,21 +374,39 @@ pub fn compute_survival_ice(
         ));
     }
 
-    let mut results = Vec::with_capacity(n_times);
-    for t in 0..n_times {
-        let preds_at_t: Vec<f64> = survival_predictions.iter().map(|p| p[t]).collect();
-        let result = compute_ice(
-            covariates.clone(),
-            preds_at_t,
-            feature_index,
-            n_grid,
-            false,
-            sample_size,
-        )?;
-        results.push(result);
-    }
+    crate::interpretability::detach_gil(move || {
+        let sample_indices = select_sample_indices(covariates.len(), sample_size);
+        let feature_values: Vec<f64> = covariates.iter().map(|c| c[feature_index]).collect();
+        let grid_values = compute_grid(&feature_values, n_grid);
+        let (col_means, col_vars) = compute_column_means_and_vars(&covariates, n_features);
 
-    Ok(results)
+        let eval_t = |t: usize| {
+            let preds_at_t: Vec<f64> = survival_predictions.iter().map(|p| p[t]).collect();
+            compute_ice_with_stats(
+                &covariates,
+                &preds_at_t,
+                &col_means,
+                &col_vars,
+                &sample_indices,
+                &grid_values,
+                feature_index,
+                false,
+                false,
+            )
+        };
+        let results: Vec<ICEResult> = if n_times > 1
+            && n_times
+                .saturating_mul(sample_indices.len())
+                .saturating_mul(n_grid)
+                >= 16_384
+        {
+            (0..n_times).into_par_iter().map(eval_t).collect()
+        } else {
+            (0..n_times).map(eval_t).collect()
+        };
+
+        Ok(results)
+    })
 }
 
 #[pyfunction]
@@ -293,38 +415,43 @@ pub fn compute_survival_ice(
     threshold=0.1
 ))]
 pub fn detect_heterogeneity(ice_result: &ICEResult, threshold: f64) -> PyResult<Vec<usize>> {
-    let n_curves = ice_result.ice_curves.len();
+    let ice_curves = &ice_result.ice_curves;
+    let pdp_curve = &ice_result.pdp_curve;
+    let n_curves = ice_curves.len();
     let n_grid = ice_result.grid_values.len();
 
-    let deviations: Vec<f64> = ice_result
-        .ice_curves
-        .par_iter()
-        .map(|curve| {
+    crate::interpretability::detach_gil(|| {
+        let curve_dev = |curve: &Vec<f64>| {
             let mse: f64 = curve
                 .iter()
-                .zip(ice_result.pdp_curve.iter())
+                .zip(pdp_curve.iter())
                 .map(|(&c, &p)| (c - p).powi(2))
                 .sum();
             (mse / n_grid as f64).sqrt()
-        })
-        .collect();
+        };
+        let deviations: Vec<f64> = if n_curves > 1 && n_curves.saturating_mul(n_grid) >= 16_384 {
+            ice_curves.par_iter().map(curve_dev).collect()
+        } else {
+            ice_curves.iter().map(curve_dev).collect()
+        };
 
-    let mean_dev: f64 = deviations.iter().sum::<f64>() / n_curves as f64;
-    let std_dev: f64 = (deviations
-        .iter()
-        .map(|&d| (d - mean_dev).powi(2))
-        .sum::<f64>()
-        / n_curves as f64)
-        .sqrt();
+        let mean_dev: f64 = deviations.iter().sum::<f64>() / n_curves as f64;
+        let std_dev: f64 = (deviations
+            .iter()
+            .map(|&d| (d - mean_dev).powi(2))
+            .sum::<f64>()
+            / n_curves as f64)
+            .sqrt();
 
-    let heterogeneous_indices: Vec<usize> = deviations
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| **d > mean_dev + threshold * std_dev)
-        .map(|(i, _)| i)
-        .collect();
+        let heterogeneous_indices: Vec<usize> = deviations
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| **d > mean_dev + threshold * std_dev)
+            .map(|(i, _)| i)
+            .collect();
 
-    Ok(heterogeneous_indices)
+        Ok(heterogeneous_indices)
+    })
 }
 
 #[pyfunction]
@@ -333,20 +460,23 @@ pub fn detect_heterogeneity(ice_result: &ICEResult, threshold: f64) -> PyResult<
     n_clusters=3
 ))]
 pub fn cluster_ice_curves(ice_result: &ICEResult, n_clusters: usize) -> PyResult<Vec<usize>> {
-    let n_curves = ice_result.ice_curves.len();
+    let ice_curves = &ice_result.ice_curves;
+    let n_curves = ice_curves.len();
 
     if n_clusters >= n_curves {
         return Ok((0..n_curves).collect());
     }
 
-    let mut assignments = vec![0usize; n_curves];
-    for (i, curve) in ice_result.ice_curves.iter().enumerate() {
-        let sum: f64 = curve.iter().sum();
-        let bucket = ((sum * n_clusters as f64).abs() as usize) % n_clusters;
-        assignments[i] = bucket;
-    }
+    crate::interpretability::detach_gil(|| {
+        let mut assignments = vec![0usize; n_curves];
+        for (i, curve) in ice_curves.iter().enumerate() {
+            let sum: f64 = curve.iter().sum();
+            let bucket = ((sum * n_clusters as f64).abs() as usize) % n_clusters;
+            assignments[i] = bucket;
+        }
 
-    Ok(assignments)
+        Ok(assignments)
+    })
 }
 
 #[cfg(test)]

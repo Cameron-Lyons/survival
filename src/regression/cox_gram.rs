@@ -19,6 +19,7 @@
 use crate::regression::efron_steps::{EfronStepSums, scaled_first};
 use ndarray::linalg::general_mat_mul;
 use ndarray::{Array2, ArrayView2, ArrayViewMut1, s};
+use rayon::prelude::*;
 
 /// The fewest covariates for which the Gram evaluation replaces R's sweep;
 /// below it the scalar sweep is as fast.
@@ -135,24 +136,71 @@ pub(crate) fn add_weighted_gram(
     alpha: f64,
     scratch: &mut Array2<f64>,
 ) {
-    let n = covar.nrows();
+    let (n, nvar) = covar.dim();
+    if n == 0 || nvar == 0 {
+        return;
+    }
+    if n >= 4096 && nvar >= GRAM_MIN_VARIABLES && n.saturating_mul(nvar * nvar) >= 262_144 {
+        let block_rows = 2048usize;
+        let blocks = n.div_ceil(block_rows);
+        let partials: Vec<Array2<f64>> = (0..blocks)
+            .into_par_iter()
+            .map(|b| {
+                let first = b * block_rows;
+                let last = (first + block_rows).min(n);
+                let len = last - first;
+                let rows = covar.slice(s![first..last, ..]);
+                let mut weighted = Array2::<f64>::zeros((len, nvar));
+                scale_rows_into_view(rows, &weights[first..last], &mut weighted.view_mut());
+                let mut local = Array2::<f64>::zeros((nvar, nvar));
+                general_mat_mul(alpha, &rows.t(), &weighted, 0.0, &mut local);
+                local
+            })
+            .collect();
+        for partial in partials {
+            *gram += &partial;
+        }
+        return;
+    }
     let mut first = 0;
     while first < n {
         let last = (first + scratch.nrows()).min(n);
         let rows = covar.slice(s![first..last, ..]);
         let mut weighted = scratch.slice_mut(s![..last - first, ..]);
+        scale_rows_into_view(rows, &weights[first..last], &mut weighted);
+        general_mat_mul(alpha, &rows.t(), &weighted, 1.0, gram);
+        first = last;
+    }
+}
+
+#[inline]
+fn scale_rows_into_view(
+    rows: ArrayView2<'_, f64>,
+    weights: &[f64],
+    weighted: &mut ndarray::ArrayViewMut2<'_, f64>,
+) {
+    let nvar = rows.ncols();
+    if let (Some(src), Some(dst)) = (rows.as_slice(), weighted.as_slice_mut()) {
+        for ((dst_row, src_row), &w) in dst
+            .chunks_exact_mut(nvar)
+            .zip(src.chunks_exact(nvar))
+            .zip(weights)
+        {
+            for (d, &s) in dst_row.iter_mut().zip(src_row) {
+                *d = w * s;
+            }
+        }
+    } else {
         for ((mut target, source), &weight) in weighted
             .rows_mut()
             .into_iter()
             .zip(rows.rows())
-            .zip(&weights[first..last])
+            .zip(weights)
         {
             for (value, &x) in target.iter_mut().zip(source) {
                 *value = weight * x;
             }
         }
-        general_mat_mul(alpha, &rows.t(), &weighted, 1.0, gram);
-        first = last;
     }
 }
 

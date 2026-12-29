@@ -227,7 +227,7 @@ fn compute_variance_test(
             break;
         }
 
-        let window_vals: Vec<f64> = shap_values[start..end].to_vec();
+        let window_vals = &shap_values[start..end];
         let n = window_vals.len();
 
         if n == 0 {
@@ -285,26 +285,68 @@ fn compute_breakpoint_test(
     }
 
     let total_mean: f64 = shap_values.iter().sum::<f64>() / n_times as f64;
-    let total_ss: f64 = shap_values.iter().map(|&v| (v - total_mean).powi(2)).sum();
+    let mut total_ss = 0.0;
+    let mut total_sum_u = 0.0;
+    for &v in shap_values.iter().take(n_times) {
+        let u = v - total_mean;
+        total_sum_u += u;
+        total_ss += u * u;
+    }
 
     let mut min_ss = total_ss;
     let mut best_breakpoint = None;
 
-    for k in min_segment..(n_times - min_segment) {
-        let left = &shap_values[..k];
-        let right = &shap_values[k..];
+    if total_ss.is_finite()
+        && total_ss < 1e200
+        && shap_values.iter().take(n_times).all(|v| v.is_finite())
+    {
+        let mut left_sum_u = 0.0;
+        for &v in shap_values.iter().take(min_segment) {
+            left_sum_u += v - total_mean;
+        }
 
-        let left_mean = left.iter().sum::<f64>() / k as f64;
-        let right_mean = right.iter().sum::<f64>() / (n_times - k) as f64;
+        let mut best_k = None;
+        for k in min_segment..(n_times - min_segment) {
+            let right_sum_u = total_sum_u - left_sum_u;
+            let reduction = (left_sum_u * left_sum_u) / k as f64
+                + (right_sum_u * right_sum_u) / (n_times - k) as f64;
+            let combined_ss = (total_ss - reduction).max(0.0);
 
-        let left_ss: f64 = left.iter().map(|&v| (v - left_mean).powi(2)).sum();
-        let right_ss: f64 = right.iter().map(|&v| (v - right_mean).powi(2)).sum();
+            if combined_ss < min_ss {
+                min_ss = combined_ss;
+                best_k = Some(k);
+                best_breakpoint = Some(time_points[k]);
+            }
 
-        let combined_ss = left_ss + right_ss;
+            left_sum_u += shap_values[k] - total_mean;
+        }
 
-        if combined_ss < min_ss {
-            min_ss = combined_ss;
-            best_breakpoint = Some(time_points[k]);
+        if let Some(k) = best_k {
+            let left = &shap_values[..k];
+            let right = &shap_values[k..];
+            let left_mean = left.iter().sum::<f64>() / k as f64;
+            let right_mean = right.iter().sum::<f64>() / (n_times - k) as f64;
+            let left_ss: f64 = left.iter().map(|&v| (v - left_mean).powi(2)).sum();
+            let right_ss: f64 = right.iter().map(|&v| (v - right_mean).powi(2)).sum();
+            min_ss = left_ss + right_ss;
+        }
+    } else {
+        for k in min_segment..(n_times - min_segment) {
+            let left = &shap_values[..k];
+            let right = &shap_values[k..];
+
+            let left_mean = left.iter().sum::<f64>() / k as f64;
+            let right_mean = right.iter().sum::<f64>() / (n_times - k) as f64;
+
+            let left_ss: f64 = left.iter().map(|&v| (v - left_mean).powi(2)).sum();
+            let right_ss: f64 = right.iter().map(|&v| (v - right_mean).powi(2)).sum();
+
+            let combined_ss = left_ss + right_ss;
+
+            if combined_ss < min_ss {
+                min_ss = combined_ss;
+                best_breakpoint = Some(time_points[k]);
+            }
         }
     }
 
@@ -356,18 +398,21 @@ pub fn detect_time_varying_features(
         ));
     }
 
-    let results: Vec<TimeVaryingTestResult> = (0..n_features)
-        .into_par_iter()
-        .map(|f| {
-            let aggregated_shap: Vec<f64> = (0..n_times)
-                .map(|t| {
-                    shap_values
-                        .iter()
-                        .map(|sample| sample[f][t].abs())
-                        .sum::<f64>()
-                        / n_samples as f64
-                })
-                .collect();
+    let config = config.clone();
+
+    crate::interpretability::detach_gil(move || {
+        let inv_n_samples = 1.0 / n_samples as f64;
+        let eval_feature = |f: usize| {
+            let mut aggregated_shap = vec![0.0; n_times];
+            for sample in &shap_values {
+                let row = &sample[f];
+                for t in 0..n_times {
+                    aggregated_shap[t] += row[t].abs();
+                }
+            }
+            for v in &mut aggregated_shap {
+                *v *= inv_n_samples;
+            }
 
             match config.test_type {
                 TimeVaryingTestType::SlopeTest => {
@@ -447,32 +492,39 @@ pub fn detect_time_varying_features(
                     }
                 }
             }
+        };
+        let results: Vec<TimeVaryingTestResult> = if n_features > 1
+            && n_features.saturating_mul(n_samples).saturating_mul(n_times) >= 16_384
+        {
+            (0..n_features).into_par_iter().map(eval_feature).collect()
+        } else {
+            (0..n_features).map(eval_feature).collect()
+        };
+
+        let time_varying_features: Vec<usize> = results
+            .iter()
+            .filter(|r| r.is_time_varying)
+            .map(|r| r.feature_idx)
+            .collect();
+
+        let stable_features: Vec<usize> = results
+            .iter()
+            .filter(|r| !r.is_time_varying)
+            .map(|r| r.feature_idx)
+            .collect();
+
+        let mut feature_rankings: Vec<(usize, f64)> = results
+            .iter()
+            .map(|r| (r.feature_idx, r.effect_size))
+            .collect();
+        feature_rankings.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        Ok(TimeVaryingAnalysis {
+            results,
+            time_varying_features,
+            stable_features,
+            feature_rankings,
         })
-        .collect();
-
-    let time_varying_features: Vec<usize> = results
-        .iter()
-        .filter(|r| r.is_time_varying)
-        .map(|r| r.feature_idx)
-        .collect();
-
-    let stable_features: Vec<usize> = results
-        .iter()
-        .filter(|r| !r.is_time_varying)
-        .map(|r| r.feature_idx)
-        .collect();
-
-    let mut feature_rankings: Vec<(usize, f64)> = results
-        .iter()
-        .map(|r| (r.feature_idx, r.effect_size))
-        .collect();
-    feature_rankings.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-    Ok(TimeVaryingAnalysis {
-        results,
-        time_varying_features,
-        stable_features,
-        feature_rankings,
     })
 }
 

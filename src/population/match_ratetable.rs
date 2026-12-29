@@ -1,8 +1,12 @@
 use super::ratetable::{DimType, RateTable, start_of_year};
+use crate::data_prep::id_value::FxHashMap;
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
+use crate::internal::numpy_utils::FloatVec;
 use ndarray::Array2;
 use pyo3::prelude::*;
-use std::collections::{HashMap, HashSet};
+use rayon::prelude::*;
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "python", derive(pyo3::FromPyObject))]
@@ -11,6 +15,25 @@ pub enum RatetableColumn {
     Numeric(Vec<f64>),
     #[cfg_attr(feature = "python", pyo3(transparent))]
     Labels(Vec<String>),
+}
+
+#[cfg(feature = "python")]
+#[derive(pyo3::FromPyObject)]
+pub(crate) enum PyRatetableColumn {
+    #[pyo3(transparent)]
+    Numeric(FloatVec),
+    #[pyo3(transparent)]
+    Labels(Vec<String>),
+}
+
+#[cfg(feature = "python")]
+impl From<PyRatetableColumn> for RatetableColumn {
+    fn from(column: PyRatetableColumn) -> Self {
+        match column {
+            PyRatetableColumn::Numeric(values) => Self::Numeric(values.into_inner()),
+            PyRatetableColumn::Labels(labels) => Self::Labels(labels),
+        }
+    }
 }
 
 impl RatetableColumn {
@@ -36,14 +59,15 @@ pub struct MatchRatetableResult {
 }
 
 struct LevelMatcher {
-    exact: HashMap<String, usize>,
+    exact: FxHashMap<String, usize>,
     folded: Vec<String>,
 }
 
 impl LevelMatcher {
     fn new(levels: &[String]) -> Self {
         let folded: Vec<String> = levels.iter().map(|s| s.to_lowercase()).collect();
-        let mut exact = HashMap::with_capacity(levels.len());
+        let mut exact: FxHashMap<String, usize> =
+            FxHashMap::with_capacity_and_hasher(levels.len(), Default::default());
         for (i, label) in folded.iter().enumerate() {
             exact
                 .entry(label.clone())
@@ -53,14 +77,13 @@ impl LevelMatcher {
         Self { exact, folded }
     }
 
-    fn find(&self, value: &str) -> Option<usize> {
-        let value = value.to_lowercase();
-        if let Some(&code) = self.exact.get(&value) {
+    fn find_folded(&self, folded_value: &str) -> Option<usize> {
+        if let Some(&code) = self.exact.get(folded_value) {
             return Some(code);
         }
         let mut found = None;
         for (i, candidate) in self.folded.iter().enumerate() {
-            if candidate.starts_with(&value) {
+            if candidate.starts_with(folded_value) {
                 if found.is_some() {
                     return Some(0);
                 }
@@ -69,48 +92,72 @@ impl LevelMatcher {
         }
         found
     }
+
+    fn find(&self, value: &str) -> Option<usize> {
+        let bytes = value.as_bytes();
+        if bytes.len() <= 64 && bytes.is_ascii() {
+            let mut buf = [0u8; 64];
+            for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+                *dst = src.to_ascii_lowercase();
+            }
+            let folded =
+                std::str::from_utf8(&buf[..bytes.len()]).expect("ASCII bytes remain valid UTF-8");
+            self.find_folded(folded)
+        } else {
+            let folded = value.to_lowercase();
+            self.find_folded(&folded)
+        }
+    }
 }
 
-fn visit_labels(
+#[inline]
+fn resolve_new_label(dimid: &str, matcher: &LevelMatcher, label: &str) -> SurvivalResult<usize> {
+    match matcher.find(label) {
+        None => Err(SurvivalError::invalid_input(format!(
+            "Levels do not match for ratetable() variable {dimid}"
+        ))),
+        Some(0) => Err(SurvivalError::invalid_input(format!(
+            "Non-unique ratetable match for variable {dimid}"
+        ))),
+        Some(code) => Ok(code),
+    }
+}
+
+fn resolve_labels_serial<T>(
     dimid: &str,
-    levels: &[String],
+    matcher: &LevelMatcher,
     labels: &[String],
-    mut emit: impl FnMut(usize, usize),
+    mut emit: impl FnMut(usize, usize) -> T,
 ) -> SurvivalResult<()> {
-    let matcher = LevelMatcher::new(levels);
-    let mut small: Vec<(&str, usize)> = Vec::new();
-    let mut codes: HashMap<&str, usize> = HashMap::new();
+    let mut small: [(&str, usize); 4] = [("", 0); 4];
+    let mut small_len = 0usize;
+    let mut codes: FxHashMap<&str, usize> = FxHashMap::default();
+    let mut use_map = false;
     for (row, label) in labels.iter().enumerate() {
-        let cached = if codes.is_empty() {
-            small
+        let s = label.as_str();
+        let cached = if !use_map {
+            small[..small_len]
                 .iter()
-                .find_map(|&(seen, code)| (seen == label).then_some(code))
+                .find_map(|&(seen, code)| (seen == s).then_some(code))
         } else {
-            codes.get(label.as_str()).copied()
+            codes.get(s).copied()
         };
         let code = match cached {
             Some(code) => code,
             None => {
-                let code = match matcher.find(label) {
-                    None => {
-                        return Err(SurvivalError::invalid_input(format!(
-                            "Levels do not match for ratetable() variable {dimid}"
-                        )));
-                    }
-                    Some(0) => {
-                        return Err(SurvivalError::invalid_input(format!(
-                            "Non-unique ratetable match for variable {dimid}"
-                        )));
-                    }
-                    Some(code) => code,
-                };
-                if codes.is_empty() && small.len() < 4 {
-                    small.push((label.as_str(), code));
+                let code = resolve_new_label(dimid, matcher, s)?;
+                if !use_map && small_len < 4 {
+                    small[small_len] = (s, code);
+                    small_len += 1;
                 } else {
-                    if codes.is_empty() {
-                        codes.extend(small.drain(..));
+                    if !use_map {
+                        codes.reserve(32);
+                        for &(k, v) in &small[..small_len] {
+                            codes.insert(k, v);
+                        }
+                        use_map = true;
                     }
-                    codes.insert(label.as_str(), code);
+                    codes.insert(s, code);
                 }
                 code
             }
@@ -118,6 +165,67 @@ fn visit_labels(
         emit(row, code);
     }
     Ok(())
+}
+
+fn resolve_labels_into_f64_col(
+    dimid: &str,
+    levels: &[String],
+    labels: &[String],
+    r_flat: &mut [f64],
+    ndim: usize,
+    dim: usize,
+) -> SurvivalResult<()> {
+    const PAR_THRESHOLD: usize = 16_384;
+    const WARMUP: usize = 4_096;
+    const CHUNK_ROWS: usize = 4_096;
+
+    let matcher = LevelMatcher::new(levels);
+    if labels.len() < PAR_THRESHOLD {
+        return resolve_labels_serial(dimid, &matcher, labels, |row, code| {
+            r_flat[row * ndim + dim] = code as f64;
+        });
+    }
+
+    let warm_n = labels.len().min(levels.len().clamp(128, 2048).min(WARMUP));
+    let mut shared: FxHashMap<&str, usize> =
+        FxHashMap::with_capacity_and_hasher(levels.len().min(4096), Default::default());
+    for (row, label) in labels[..warm_n].iter().enumerate() {
+        let s = label.as_str();
+        let code = match shared.get(s) {
+            Some(&code) => code,
+            None => {
+                let code = resolve_new_label(dimid, &matcher, s)?;
+                shared.insert(s, code);
+                code
+            }
+        };
+        r_flat[row * ndim + dim] = code as f64;
+    }
+
+    let rest_labels = &labels[warm_n..];
+    let rest_out = &mut r_flat[warm_n * ndim..];
+    rest_labels
+        .par_chunks(CHUNK_ROWS)
+        .zip(rest_out.par_chunks_mut(CHUNK_ROWS * ndim))
+        .try_for_each_init(
+            FxHashMap::<&str, usize>::default,
+            |local, (chunk_labels, chunk_out)| -> SurvivalResult<()> {
+                for (i, label) in chunk_labels.iter().enumerate() {
+                    let s = label.as_str();
+                    let code = if let Some(&c) = shared.get(s) {
+                        c
+                    } else if let Some(&c) = local.get(s) {
+                        c
+                    } else {
+                        let c = resolve_new_label(dimid, &matcher, s)?;
+                        local.insert(s, c);
+                        c
+                    };
+                    chunk_out[i * ndim + dim] = code as f64;
+                }
+                Ok(())
+            },
+        )
 }
 
 pub fn match_levels(
@@ -137,10 +245,9 @@ pub fn match_levels(
             "for this ratetable, {name} must be a continuous variable"
         )));
     }
+    let matcher = LevelMatcher::new(&table.dimnames[dimension]);
     let mut codes = Vec::with_capacity(labels.len());
-    visit_labels(name, &table.dimnames[dimension], labels, |_, code| {
-        codes.push(code)
-    })?;
+    resolve_labels_serial(name, &matcher, labels, |_, code| codes.push(code))?;
     Ok(codes)
 }
 
@@ -161,7 +268,8 @@ pub fn match_ratetable(
             "all rmap variables must have the same length",
         ));
     }
-    let mut ord = Vec::with_capacity(table.ndim());
+    let ndim = table.ndim();
+    let mut ord = Vec::with_capacity(ndim);
     for id in &table.dimid {
         let positions: Vec<usize> = names
             .iter()
@@ -189,7 +297,9 @@ pub fn match_ratetable(
         ));
     }
 
-    let mut r = Array2::<f64>::zeros((n, table.ndim()));
+    let mut r = Array2::<f64>::zeros((n, ndim));
+    let r_flat = r.as_slice_mut().expect("zeros are row-major");
+    let mut has_numeric = false;
     for (dim, &column) in ord.iter().enumerate() {
         let dimid = &table.dimid[dim];
         let dim_type = table.types[dim];
@@ -201,18 +311,23 @@ pub fn match_ratetable(
                         "for this ratetable, {dimid} must be a continuous variable"
                     )));
                 }
-                visit_labels(dimid, levels, labels, |row, code| {
-                    r[[row, dim]] = code as f64;
-                })?;
+                resolve_labels_into_f64_col(dimid, levels, labels, r_flat, ndim, dim)?;
             }
             RatetableColumn::Numeric(values) => {
-                for (row, &value) in values.iter().enumerate() {
-                    r[[row, dim]] = value;
+                has_numeric = true;
+                if ndim == 1 {
+                    r_flat.copy_from_slice(values);
+                } else {
+                    for (row, &value) in values.iter().enumerate() {
+                        r_flat[row * ndim + dim] = value;
+                    }
                 }
             }
         }
     }
-    table.validate_positions_validated(&r)?;
+    if has_numeric {
+        table.validate_positions_validated(&r)?;
+    }
     Ok(r)
 }
 
@@ -257,8 +372,9 @@ pub(crate) fn match_ratetable_py(
     py: Python<'_>,
     ratetable: &RateTable,
     names: Vec<String>,
-    columns: Vec<RatetableColumn>,
+    columns: Vec<PyRatetableColumn>,
 ) -> PyResult<MatchRatetableResult> {
+    let columns: Vec<RatetableColumn> = columns.into_iter().map(Into::into).collect();
     let r = py.detach(|| match_ratetable(ratetable, &names, &columns))?;
     Ok(MatchRatetableResult {
         r: r.rows().into_iter().map(|row| row.to_vec()).collect(),

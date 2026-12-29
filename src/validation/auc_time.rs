@@ -1,7 +1,6 @@
 use crate::constants::{
-    DIVISION_FLOOR, IPCW_SURVIVAL_FLOOR, PARALLEL_THRESHOLD_LARGE, clamped_normal_ci_95, same_time,
+    DIVISION_FLOOR, IPCW_SURVIVAL_FLOOR, TIME_EPSILON, clamped_normal_ci_95, same_time,
 };
-use crate::internal::statistical::{compute_censoring_km, km_step_prob_at};
 use crate::internal::validation::{validate_binary_i32, validate_finite, validate_non_negative};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -10,11 +9,168 @@ use std::fmt;
 
 const TIED_MARKER_TOLERANCE: f64 = DIVISION_FLOOR;
 
+#[cfg(test)]
+use crate::constants::PARALLEL_THRESHOLD_LARGE;
+
+#[cfg(test)]
 fn control_marker_counts(control_markers: &[f64], marker_value: f64) -> (usize, usize) {
     let lower_count = control_markers.partition_point(|&value| value < marker_value);
     let tied_upper =
         control_markers.partition_point(|&value| value - marker_value < TIED_MARKER_TOLERANCE);
     (lower_count, tied_upper.saturating_sub(lower_count))
+}
+
+#[derive(Clone, Copy)]
+struct PreparedAucSubject {
+    marker: f64,
+    time: f64,
+    /// `1.0 / max(G(time), IPCW_SURVIVAL_FLOOR)` for events (`status == 1`), `0.0` for censored.
+    event_weight: f64,
+}
+
+fn prepare_auc_subjects(time: &[f64], status: &[i32], marker: &[f64]) -> Vec<PreparedAucSubject> {
+    let n = time.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    let mut by_time: Vec<(f64, usize)> = time.iter().enumerate().map(|(i, &t)| (t, i)).collect();
+    if n >= 8192 {
+        by_time.par_sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    } else {
+        by_time.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    }
+
+    let mut subjects = Vec::with_capacity(n);
+    let mut cum_surv = 1.0_f64;
+    let mut at_risk = n;
+    let mut i = 0usize;
+    while i < n {
+        let current_time = by_time[i].0;
+        let group_start = i;
+        let mut censored_count = 0usize;
+        while i < n && (by_time[i].0 - current_time).abs() < TIME_EPSILON {
+            if status[by_time[i].1] == 0 {
+                censored_count += 1;
+            }
+            i += 1;
+        }
+        if censored_count > 0 && at_risk > 0 {
+            cum_surv *= 1.0 - censored_count as f64 / at_risk as f64;
+        }
+        let inv_g = 1.0 / cum_surv.max(IPCW_SURVIVAL_FLOOR);
+        for &(t, orig_idx) in &by_time[group_start..i] {
+            subjects.push(PreparedAucSubject {
+                marker: marker[orig_idx],
+                time: t,
+                event_weight: if status[orig_idx] == 1 { inv_g } else { 0.0 },
+            });
+        }
+        at_risk -= i - group_start;
+    }
+
+    if n >= 8192 {
+        subjects.par_sort_unstable_by(|a, b| a.marker.total_cmp(&b.marker));
+    } else {
+        subjects.sort_unstable_by(|a, b| a.marker.total_cmp(&b.marker));
+    }
+    subjects
+}
+
+fn evaluate_auc_at_time(subjects_by_marker: &[PreparedAucSubject], t: f64) -> TimeDepAUCResult {
+    let n = subjects_by_marker.len();
+    if n == 0 {
+        return TimeDepAUCResult {
+            auc: 0.5,
+            time: t,
+            n_cases: 0,
+            n_controls: 0,
+            std_error: 0.0,
+            ci_lower: 0.5,
+            ci_upper: 0.5,
+        };
+    }
+
+    let mut lower_idx = 0usize;
+    let mut upper_idx = 0usize;
+    let mut lower_ctrl = 0usize;
+    let mut upper_ctrl = 0usize;
+    let mut n_cases = 0usize;
+    let mut weight_sum = 0.0_f64;
+    let mut numerator = 0.0_f64;
+
+    for subj in subjects_by_marker {
+        if subj.event_weight > 0.0 && (subj.time <= t || same_time(subj.time, t)) {
+            let m = subj.marker;
+            while lower_idx < n && subjects_by_marker[lower_idx].marker < m {
+                let c = subjects_by_marker[lower_idx];
+                if c.time > t && !same_time(c.time, t) {
+                    lower_ctrl += 1;
+                }
+                lower_idx += 1;
+            }
+            while upper_idx < n && subjects_by_marker[upper_idx].marker - m < TIED_MARKER_TOLERANCE
+            {
+                let c = subjects_by_marker[upper_idx];
+                if c.time > t && !same_time(c.time, t) {
+                    upper_ctrl += 1;
+                }
+                upper_idx += 1;
+            }
+            let tied = upper_ctrl - lower_ctrl;
+            let favorable = lower_ctrl as f64 + 0.5 * tied as f64;
+            numerator += favorable * subj.event_weight;
+            weight_sum += subj.event_weight;
+            n_cases += 1;
+        }
+    }
+
+    while upper_idx < n {
+        let c = subjects_by_marker[upper_idx];
+        if c.time > t && !same_time(c.time, t) {
+            upper_ctrl += 1;
+        }
+        upper_idx += 1;
+    }
+    let n_controls = upper_ctrl;
+
+    if n_cases == 0 || n_controls == 0 {
+        return TimeDepAUCResult {
+            auc: 0.5,
+            time: t,
+            n_cases,
+            n_controls,
+            std_error: 0.0,
+            ci_lower: 0.5,
+            ci_upper: 0.5,
+        };
+    }
+
+    let denominator = weight_sum * n_controls as f64;
+    let auc = if denominator > 0.0 {
+        numerator / denominator
+    } else {
+        0.5
+    };
+
+    let effective_n = (n_cases as f64 * n_controls as f64).sqrt();
+    let var_auc = if effective_n > 1.0 {
+        auc * (1.0 - auc) / effective_n
+    } else {
+        0.0
+    };
+    let std_error = var_auc.sqrt();
+    let (ci_lower, ci_upper) = clamped_normal_ci_95(auc, std_error, 0.0, 1.0);
+
+    TimeDepAUCResult {
+        auc,
+        time: t,
+        n_cases,
+        n_controls,
+        std_error,
+        ci_lower,
+        ci_upper,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -116,115 +272,8 @@ pub fn time_dependent_auc_core(
     marker: &[f64],
     t: f64,
 ) -> TimeDepAUCResult {
-    let (cens_times, cens_km) = compute_censoring_km(time, status);
-    time_dependent_auc_with_censoring(time, status, marker, t, &cens_times, &cens_km)
-}
-
-fn time_dependent_auc_with_censoring(
-    time: &[f64],
-    status: &[i32],
-    marker: &[f64],
-    t: f64,
-    cens_times: &[f64],
-    cens_km: &[f64],
-) -> TimeDepAUCResult {
-    let n = time.len();
-
-    if n == 0 {
-        return TimeDepAUCResult {
-            auc: 0.5,
-            time: t,
-            n_cases: 0,
-            n_controls: 0,
-            std_error: 0.0,
-            ci_lower: 0.5,
-            ci_upper: 0.5,
-        };
-    }
-
-    let min_g = IPCW_SURVIVAL_FLOOR;
-
-    let mut cases: Vec<(usize, f64)> = Vec::new();
-    let mut controls: Vec<usize> = Vec::new();
-
-    for i in 0..n {
-        let at_or_before_t = time[i] <= t || same_time(time[i], t);
-        if at_or_before_t && status[i] == 1 {
-            let g_ti = km_step_prob_at(time[i], cens_times, cens_km).max(min_g);
-            let weight = 1.0 / g_ti;
-            cases.push((i, weight));
-        } else if time[i] > t && !same_time(time[i], t) {
-            controls.push(i);
-        }
-    }
-
-    let n_cases = cases.len();
-    let n_controls = controls.len();
-
-    if n_cases == 0 || n_controls == 0 {
-        return TimeDepAUCResult {
-            auc: 0.5,
-            time: t,
-            n_cases,
-            n_controls,
-            std_error: 0.0,
-            ci_lower: 0.5,
-            ci_upper: 0.5,
-        };
-    }
-
-    let mut control_markers: Vec<f64> = controls
-        .iter()
-        .map(|&control_idx| marker[control_idx])
-        .collect();
-    control_markers.sort_by(f64::total_cmp);
-
-    let compute_case_contribution = |case_idx: usize, case_weight: f64| -> (f64, f64) {
-        let (lower_count, tied_count) = control_marker_counts(&control_markers, marker[case_idx]);
-        let favorable = lower_count as f64 + 0.5 * tied_count as f64;
-        (favorable * case_weight, n_controls as f64 * case_weight)
-    };
-
-    let (numerator, denominator) = if n_cases > PARALLEL_THRESHOLD_LARGE {
-        cases
-            .par_iter()
-            .map(|&(case_idx, case_weight)| compute_case_contribution(case_idx, case_weight))
-            .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1))
-    } else {
-        let mut num = 0.0;
-        let mut den = 0.0;
-        for &(case_idx, case_weight) in &cases {
-            let (n, d) = compute_case_contribution(case_idx, case_weight);
-            num += n;
-            den += d;
-        }
-        (num, den)
-    };
-
-    let auc = if denominator > 0.0 {
-        numerator / denominator
-    } else {
-        0.5
-    };
-
-    let effective_n = (n_cases as f64 * n_controls as f64).sqrt();
-    let var_auc = if effective_n > 1.0 {
-        auc * (1.0 - auc) / effective_n
-    } else {
-        0.0
-    };
-    let std_error = var_auc.sqrt();
-    let (ci_lower, ci_upper) = clamped_normal_ci_95(auc, std_error, 0.0, 1.0);
-
-    TimeDepAUCResult {
-        auc,
-        time: t,
-        n_cases,
-        n_controls,
-        std_error,
-        ci_lower,
-        ci_upper,
-    }
+    let subjects = prepare_auc_subjects(time, status, marker);
+    evaluate_auc_at_time(&subjects, t)
 }
 
 pub fn cumulative_dynamic_auc_core(
@@ -246,14 +295,19 @@ pub fn cumulative_dynamic_auc_core(
         };
     }
 
-    let (cens_times, cens_km) = compute_censoring_km(time, status);
-    let compute_at_time =
-        |t| time_dependent_auc_with_censoring(time, status, marker, t, &cens_times, &cens_km);
+    let subjects = prepare_auc_subjects(time, status, marker);
 
-    let results: Vec<TimeDepAUCResult> = if times.len() > 4 {
-        times.par_iter().map(|&t| compute_at_time(t)).collect()
+    let results: Vec<TimeDepAUCResult> = if times.len() > 2 && n.saturating_mul(times.len()) >= 4096
+    {
+        times
+            .par_iter()
+            .map(|&t| evaluate_auc_at_time(&subjects, t))
+            .collect()
     } else {
-        times.iter().map(|&t| compute_at_time(t)).collect()
+        times
+            .iter()
+            .map(|&t| evaluate_auc_at_time(&subjects, t))
+            .collect()
     };
 
     let auc_values: Vec<f64> = results.iter().map(|r| r.auc).collect();

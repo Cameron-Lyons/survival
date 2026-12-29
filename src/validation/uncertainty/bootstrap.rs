@@ -90,78 +90,102 @@ fn generate_dirichlet_weights(n: usize, rng: &mut crate::internal::rng::Rng) -> 
     weights
 }
 
+struct PresortedWeightedKm {
+    sorted_indices: Vec<usize>,
+    time_groups: Vec<(f64, usize, usize)>,
+    eval_order: Vec<usize>,
+}
+
+impl PresortedWeightedKm {
+    fn new(time: &[f64], eval_times: &[f64]) -> Self {
+        let mut sorted_indices: Vec<usize> = (0..time.len()).collect();
+        sorted_indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
+
+        let mut time_groups = Vec::new();
+        let mut group_start = 0usize;
+        while group_start < sorted_indices.len() {
+            let current_time = time[sorted_indices[group_start]];
+            let mut group_end = group_start + 1;
+            while group_end < sorted_indices.len()
+                && crate::constants::same_time(time[sorted_indices[group_end]], current_time)
+            {
+                group_end += 1;
+            }
+            time_groups.push((current_time, group_start, group_end));
+            group_start = group_end;
+        }
+
+        let mut eval_order: Vec<usize> = (0..eval_times.len()).collect();
+        eval_order.sort_by(|&a, &b| eval_times[a].total_cmp(&eval_times[b]));
+
+        Self {
+            sorted_indices,
+            time_groups,
+            eval_order,
+        }
+    }
+
+    fn evaluate(&self, event: &[i32], weights: &[f64], eval_times: &[f64]) -> Vec<f64> {
+        let mut survival = vec![1.0; eval_times.len()];
+        let mut surv_prob = 1.0;
+        let mut at_risk_weight: f64 = weights.iter().sum();
+        let mut eval_cursor = 0usize;
+
+        for &(current_time, group_start, group_end) in &self.time_groups {
+            while eval_cursor < self.eval_order.len() {
+                let eval_idx = self.eval_order[eval_cursor];
+                let eval_t = eval_times[eval_idx];
+                if eval_t < current_time && !crate::constants::same_time(eval_t, current_time) {
+                    survival[eval_idx] = surv_prob;
+                    eval_cursor += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let mut event_weight = 0.0;
+            let mut group_weight = 0.0;
+            for &idx in &self.sorted_indices[group_start..group_end] {
+                let w = weights[idx];
+                group_weight += w;
+                if event[idx] == 1 {
+                    event_weight += w;
+                }
+            }
+
+            if at_risk_weight > 0.0 && event_weight > 0.0 {
+                surv_prob *= 1.0 - (event_weight / at_risk_weight).min(1.0);
+            }
+
+            while eval_cursor < self.eval_order.len() {
+                let eval_idx = self.eval_order[eval_cursor];
+                if crate::constants::same_time(eval_times[eval_idx], current_time) {
+                    survival[eval_idx] = surv_prob;
+                    eval_cursor += 1;
+                } else {
+                    break;
+                }
+            }
+
+            at_risk_weight = (at_risk_weight - group_weight).max(0.0);
+        }
+
+        for &eval_idx in &self.eval_order[eval_cursor..] {
+            survival[eval_idx] = surv_prob;
+        }
+
+        survival
+    }
+}
+
+#[cfg(test)]
 fn weighted_kaplan_meier(
     time: &[f64],
     event: &[i32],
     weights: &[f64],
     eval_times: &[f64],
 ) -> Vec<f64> {
-    let mut indices: Vec<usize> = (0..time.len()).collect();
-    indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
-
-    let mut eval_order: Vec<usize> = (0..eval_times.len()).collect();
-    eval_order.sort_by(|&a, &b| eval_times[a].total_cmp(&eval_times[b]));
-
-    let mut survival = vec![1.0; eval_times.len()];
-    let mut surv_prob = 1.0;
-    let mut at_risk_weight: f64 = weights.iter().sum();
-    let mut eval_cursor = 0usize;
-    let mut group_start = 0usize;
-
-    while group_start < indices.len() {
-        let current_time = time[indices[group_start]];
-
-        while eval_cursor < eval_order.len() {
-            let eval_idx = eval_order[eval_cursor];
-            let eval_t = eval_times[eval_idx];
-            if eval_t < current_time && !crate::constants::same_time(eval_t, current_time) {
-                survival[eval_idx] = surv_prob;
-                eval_cursor += 1;
-            } else {
-                break;
-            }
-        }
-
-        let mut group_end = group_start + 1;
-        while group_end < indices.len()
-            && crate::constants::same_time(time[indices[group_end]], current_time)
-        {
-            group_end += 1;
-        }
-
-        let mut event_weight = 0.0;
-        let mut group_weight = 0.0;
-        for &idx in &indices[group_start..group_end] {
-            let w = weights[idx];
-            group_weight += w;
-            if event[idx] == 1 {
-                event_weight += w;
-            }
-        }
-
-        if at_risk_weight > 0.0 && event_weight > 0.0 {
-            surv_prob *= 1.0 - (event_weight / at_risk_weight).min(1.0);
-        }
-
-        while eval_cursor < eval_order.len() {
-            let eval_idx = eval_order[eval_cursor];
-            if crate::constants::same_time(eval_times[eval_idx], current_time) {
-                survival[eval_idx] = surv_prob;
-                eval_cursor += 1;
-            } else {
-                break;
-            }
-        }
-
-        at_risk_weight = (at_risk_weight - group_weight).max(0.0);
-        group_start = group_end;
-    }
-
-    for &eval_idx in &eval_order[eval_cursor..] {
-        survival[eval_idx] = surv_prob;
-    }
-
-    survival
+    PresortedWeightedKm::new(time, eval_times).evaluate(event, weights, eval_times)
 }
 
 fn validate_bayesian_bootstrap_inputs(
@@ -189,25 +213,6 @@ fn validate_bayesian_bootstrap_inputs(
     Ok(())
 }
 
-fn compute_quantile_posterior(samples: &[Vec<f64>], q: f64) -> Vec<f64> {
-    if samples.is_empty() || samples[0].is_empty() {
-        return vec![];
-    }
-
-    let n_times = samples[0].len();
-    let mut result = vec![0.0; n_times];
-
-    for t in 0..n_times {
-        let mut values: Vec<f64> = samples.iter().map(|s| s[t]).collect();
-        values.sort_by(f64::total_cmp);
-
-        let idx = (values.len() as f64 * q).floor() as usize;
-        result[t] = values[idx.min(values.len() - 1)];
-    }
-
-    result
-}
-
 #[pyfunction]
 #[pyo3(signature = (
     time,
@@ -230,50 +235,90 @@ pub fn bayesian_bootstrap_survival(
     };
 
     let n_times = eval_times.len();
-    let mut posterior_samples: Vec<Vec<f64>> = vec![vec![0.0; n_times]; config.n_bootstrap];
+    let n_boot = config.n_bootstrap;
+    let presorted = PresortedWeightedKm::new(&time, &eval_times);
 
-    for sample in posterior_samples.iter_mut() {
-        let weights = generate_dirichlet_weights(time.len(), &mut rng);
-        let survival = weighted_kaplan_meier(&time, &event, &weights, &eval_times);
-        *sample = survival;
-    }
+    let weights_batch: Vec<Vec<f64>> = (0..n_boot)
+        .map(|_| generate_dirichlet_weights(time.len(), &mut rng))
+        .collect();
 
-    let mean_survival = (0..n_times)
-        .map(|t| posterior_samples.iter().map(|s| s[t]).sum::<f64>() / config.n_bootstrap as f64)
-        .collect::<Vec<_>>();
+    let posterior_samples: Vec<Vec<f64>> = if n_boot * time.len() >= 16_384 {
+        weights_batch
+            .par_iter()
+            .map(|weights| presorted.evaluate(&event, weights, &eval_times))
+            .collect()
+    } else {
+        weights_batch
+            .iter()
+            .map(|weights| presorted.evaluate(&event, weights, &eval_times))
+            .collect()
+    };
 
     let alpha = 1.0 - config.confidence_level;
-    let lower_idx = (config.n_bootstrap as f64 * (alpha / 2.0)).floor() as usize;
-    let upper_idx = (config.n_bootstrap as f64 * (1.0 - alpha / 2.0)).ceil() as usize;
+    let max_idx = n_boot - 1;
+    let lower_idx = ((n_boot as f64 * (alpha / 2.0)).floor() as usize).min(max_idx);
+    let upper_idx = ((n_boot as f64 * (1.0 - alpha / 2.0)).ceil() as usize).min(max_idx);
+    let q05_idx = ((n_boot as f64 * 0.05).floor() as usize).min(max_idx);
+    let q25_idx = ((n_boot as f64 * 0.25).floor() as usize).min(max_idx);
+    let q75_idx = ((n_boot as f64 * 0.75).floor() as usize).min(max_idx);
+    let q95_idx = ((n_boot as f64 * 0.95).floor() as usize).min(max_idx);
+    let inv_boot = 1.0 / n_boot as f64;
 
-    let mut lower_ci = vec![0.0; n_times];
-    let mut upper_ci = vec![0.0; n_times];
+    let summarize_time = |t: usize, values: &mut Vec<f64>| -> [f64; 7] {
+        values.clear();
+        let mut sum = 0.0;
+        for s in &posterior_samples {
+            let v = s[t];
+            sum += v;
+            values.push(v);
+        }
+        values.sort_unstable_by(f64::total_cmp);
+        [
+            sum * inv_boot,
+            values[lower_idx],
+            values[upper_idx],
+            values[q25_idx],
+            values[q75_idx],
+            values[q05_idx],
+            values[q95_idx],
+        ]
+    };
 
-    for t in 0..n_times {
-        let mut values: Vec<f64> = posterior_samples.iter().map(|s| s[t]).collect();
-        values.sort_by(f64::total_cmp);
+    let summaries: Vec<[f64; 7]> = if n_times * n_boot >= 8192 {
+        (0..n_times)
+            .into_par_iter()
+            .map_init(
+                || Vec::with_capacity(n_boot),
+                |buf, t| summarize_time(t, buf),
+            )
+            .collect()
+    } else {
+        let mut buf = Vec::with_capacity(n_boot);
+        (0..n_times).map(|t| summarize_time(t, &mut buf)).collect()
+    };
 
-        lower_ci[t] = values[lower_idx.min(values.len() - 1)];
-        upper_ci[t] = values[upper_idx.min(values.len() - 1)];
+    let mut mean_survival = Vec::with_capacity(n_times);
+    let mut lower_ci = Vec::with_capacity(n_times);
+    let mut upper_ci = Vec::with_capacity(n_times);
+    let mut b50_lo = Vec::with_capacity(n_times);
+    let mut b50_hi = Vec::with_capacity(n_times);
+    let mut b90_lo = Vec::with_capacity(n_times);
+    let mut b90_hi = Vec::with_capacity(n_times);
+    for row in summaries {
+        mean_survival.push(row[0]);
+        lower_ci.push(row[1]);
+        upper_ci.push(row[2]);
+        b50_lo.push(row[3]);
+        b50_hi.push(row[4]);
+        b90_lo.push(row[5]);
+        b90_hi.push(row[6]);
     }
 
-    let mut credible_bands = HashMap::new();
-    credible_bands.insert(
-        "50%_lower".to_string(),
-        compute_quantile_posterior(&posterior_samples, 0.25),
-    );
-    credible_bands.insert(
-        "50%_upper".to_string(),
-        compute_quantile_posterior(&posterior_samples, 0.75),
-    );
-    credible_bands.insert(
-        "90%_lower".to_string(),
-        compute_quantile_posterior(&posterior_samples, 0.05),
-    );
-    credible_bands.insert(
-        "90%_upper".to_string(),
-        compute_quantile_posterior(&posterior_samples, 0.95),
-    );
+    let mut credible_bands = HashMap::with_capacity(4);
+    credible_bands.insert("50%_lower".to_string(), b50_lo);
+    credible_bands.insert("50%_upper".to_string(), b50_hi);
+    credible_bands.insert("90%_lower".to_string(), b90_lo);
+    credible_bands.insert("90%_upper".to_string(), b90_hi);
 
     Ok(BayesianBootstrapResult {
         mean_survival,
@@ -285,78 +330,99 @@ pub fn bayesian_bootstrap_survival(
     })
 }
 
-fn simple_cox_predictions(time: &[f64], event: &[i32], covariates: &[Vec<f64>]) -> Vec<f64> {
-    if time.is_empty() {
+fn simple_cox_predictions_presorted(
+    time: &[f64],
+    event: &[i32],
+    covariates: &[Vec<f64>],
+    sorted_indices: &[usize],
+    skip_idx: Option<usize>,
+) -> Vec<f64> {
+    let n_active = time.len() - usize::from(skip_idx.is_some());
+    if n_active == 0 {
         return vec![];
     }
 
-    let n = time.len();
-    let p = if !covariates.is_empty() && !covariates[0].is_empty() {
-        covariates[0].len()
-    } else {
-        0
-    };
-
+    let p = covariates.first().map_or(0, Vec::len);
     if p == 0 {
-        let mean_time: f64 = time.iter().sum::<f64>() / n as f64;
-        return vec![mean_time; n];
+        let mut sum_time = 0.0;
+        for (i, &t) in time.iter().enumerate() {
+            if skip_idx != Some(i) {
+                sum_time += t;
+            }
+        }
+        return vec![sum_time / n_active as f64; n_active];
     }
 
-    let beta = estimate_cox_coefficients(time, event, covariates);
+    let beta = estimate_cox_coefficients_presorted(event, covariates, sorted_indices, skip_idx);
 
-    let linear_pred: Vec<f64> = covariates
-        .iter()
-        .map(|cov| cov.iter().zip(beta.iter()).map(|(x, b)| x * b).sum::<f64>())
-        .collect();
+    let mut linear_pred = Vec::with_capacity(n_active);
+    let mut lp_sum = 0.0;
+    let mut event_time_sum = 0.0;
+    let mut event_count = 0usize;
+    for i in 0..time.len() {
+        if skip_idx == Some(i) {
+            continue;
+        }
+        let cov = &covariates[i];
+        let mut lp = 0.0;
+        for k in 0..p {
+            lp += cov[k] * beta[k];
+        }
+        lp_sum += lp;
+        linear_pred.push(lp);
+        if event[i] == 1 {
+            event_time_sum += time[i];
+            event_count += 1;
+        }
+    }
 
-    let mean_lp = linear_pred.iter().sum::<f64>() / n as f64;
-    let baseline_mean = time
-        .iter()
-        .zip(event.iter())
-        .filter(|(_, e)| **e == 1)
-        .map(|(t, _)| t)
-        .sum::<f64>()
-        / event.iter().filter(|&&e| e == 1).count().max(1) as f64;
+    let mean_lp = lp_sum / n_active as f64;
+    let baseline_mean = event_time_sum / event_count.max(1) as f64;
 
+    for lp in &mut linear_pred {
+        *lp = baseline_mean * (mean_lp - *lp).exp();
+    }
     linear_pred
-        .iter()
-        .map(|lp| baseline_mean * (-lp + mean_lp).exp())
-        .collect()
 }
 
-fn estimate_cox_coefficients(time: &[f64], event: &[i32], covariates: &[Vec<f64>]) -> Vec<f64> {
-    let n = time.len();
+fn estimate_cox_coefficients_presorted(
+    event: &[i32],
+    covariates: &[Vec<f64>],
+    sorted_indices: &[usize],
+    skip_idx: Option<usize>,
+) -> Vec<f64> {
     let p = covariates[0].len();
     let mut beta: Vec<f64> = vec![0.0; p];
+    let mut gradient: Vec<f64> = vec![0.0; p];
+    let mut weighted_cov_sum: Vec<f64> = vec![0.0; p];
 
     let learning_rate = 0.01;
     let max_iter = 100;
 
-    let mut indices: Vec<usize> = (0..n).collect();
-    indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
-
     for _ in 0..max_iter {
-        let mut gradient: Vec<f64> = vec![0.0; p];
-
-        let linear_pred: Vec<f64> = covariates
-            .iter()
-            .map(|cov| cov.iter().zip(beta.iter()).map(|(x, b)| x * b).sum::<f64>())
-            .collect();
-
-        let exp_lp: Vec<f64> = linear_pred.iter().map(|lp| lp.exp()).collect();
-
+        gradient.fill(0.0);
+        weighted_cov_sum.fill(0.0);
         let mut risk_sum = 0.0;
-        let mut weighted_cov_sum: Vec<f64> = vec![0.0; p];
 
-        for &i in indices.iter() {
-            risk_sum += exp_lp[i];
+        for &i in sorted_indices {
+            if skip_idx == Some(i) {
+                continue;
+            }
+            let cov = &covariates[i];
+            let mut lp = 0.0;
             for k in 0..p {
-                weighted_cov_sum[k] += covariates[i][k] * exp_lp[i];
+                lp += cov[k] * beta[k];
+            }
+            let exp_lp = lp.exp();
+            risk_sum += exp_lp;
+            for k in 0..p {
+                weighted_cov_sum[k] += cov[k] * exp_lp;
             }
 
             if event[i] == 1 {
+                let inv_risk = 1.0 / risk_sum;
                 for k in 0..p {
-                    gradient[k] += covariates[i][k] - weighted_cov_sum[k] / risk_sum;
+                    gradient[k] += cov[k] - weighted_cov_sum[k] * inv_risk;
                 }
             }
         }
@@ -380,14 +446,24 @@ fn compute_kernel_weight(target: &[f64], reference: &[f64]) -> f64 {
     (-dist_sq / (2.0 * bandwidth * bandwidth)).exp()
 }
 
-fn kernel_weighted_prediction(target: &[f64], reference: &[Vec<f64>], predictions: &[f64]) -> f64 {
+fn kernel_weighted_prediction_skip(
+    target: &[f64],
+    reference: &[Vec<f64>],
+    predictions: &[f64],
+    skip_idx: usize,
+) -> f64 {
     let mut weighted_sum = 0.0;
     let mut weight_sum = 0.0;
+    let mut pred_idx = 0usize;
 
-    for (pred, ref_cov) in predictions.iter().zip(reference.iter()) {
+    for (src, ref_cov) in reference.iter().enumerate() {
+        if src == skip_idx {
+            continue;
+        }
         let weight = compute_kernel_weight(target, ref_cov);
-        weighted_sum += pred * weight;
+        weighted_sum += predictions[pred_idx] * weight;
         weight_sum += weight;
+        pred_idx += 1;
     }
 
     if weight_sum > 0.0 {

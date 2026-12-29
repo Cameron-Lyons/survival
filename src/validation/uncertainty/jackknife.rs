@@ -67,39 +67,27 @@ pub fn jackknife_plus_survival(
     let n = time.len();
     validate_jackknife_plus_inputs(&time, &event, &covariates, &config)?;
 
-    let full_predictions = simple_cox_predictions(&time, &event, &covariates);
+    let mut sorted_indices: Vec<usize> = (0..n).collect();
+    sorted_indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
 
-    let mut loo_residuals = vec![0.0; n];
-    let p = covariates.first().map_or(0, |row| row.len());
+    let full_predictions =
+        simple_cox_predictions_presorted(&time, &event, &covariates, &sorted_indices, None);
 
-    let mut loo_time = vec![0.0; n - 1];
-    let mut loo_event = vec![0; n - 1];
-    let mut loo_cov = vec![vec![0.0; p]; n - 1];
-
-    for i in 0..n {
-        let mut dst = 0;
-        for src in 0..n {
-            if src == i {
-                continue;
-            }
-            loo_time[dst] = time[src];
-            loo_event[dst] = event[src];
-            if p > 0 {
-                loo_cov[dst].copy_from_slice(&covariates[src]);
-            }
-            dst += 1;
-        }
-
-        let loo_predictions = simple_cox_predictions(&loo_time, &loo_event, &loo_cov);
-
+    let loo_residual = |i: usize| {
+        let loo_predictions =
+            simple_cox_predictions_presorted(&time, &event, &covariates, &sorted_indices, Some(i));
         let pred_i = if !loo_predictions.is_empty() {
-            kernel_weighted_prediction(&covariates[i], &loo_cov, &loo_predictions)
+            kernel_weighted_prediction_skip(&covariates[i], &covariates, &loo_predictions, i)
         } else {
             full_predictions[i]
         };
-
-        loo_residuals[i] = (time[i] - pred_i).abs();
-    }
+        (time[i] - pred_i).abs()
+    };
+    let loo_residuals: Vec<f64> = if n >= 32 {
+        (0..n).into_par_iter().map(loo_residual).collect()
+    } else {
+        (0..n).map(loo_residual).collect()
+    };
 
     let quantile_idx = if config.plus_variant {
         ((n as f64 + 1.0) * (1.0 - config.alpha)).ceil() as usize

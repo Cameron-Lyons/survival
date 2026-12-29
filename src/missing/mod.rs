@@ -1,6 +1,8 @@
 pub(crate) mod multiple_imputation;
 pub(crate) mod pattern_mixture;
 
+pub(crate) use crate::causal::detach_gil as detach_if_python;
+
 pub use multiple_imputation::{
     ImputationMethod, MultipleImputationResult, analyze_missing_pattern,
     multiple_imputation_survival,

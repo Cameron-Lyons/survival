@@ -1,5 +1,6 @@
 use crate::internal::cox_risk::{
-    cox_risk_shift, precompute_cox_risk_set_cumsum, shifted_exp_eta, shifted_exp_eta_with_shift,
+    CoxRiskOrder, CoxRiskWorkspace, compute_cox_deviance_ordered,
+    compute_cox_gradient_hessian_packed_sorted, compute_cox_gradient_ordered, cox_risk_shift,
 };
 use crate::internal::matrix::{
     standardize_or_borrow_row_major_matrix, standardize_row_major_matrix,
@@ -8,6 +9,22 @@ use crate::internal::statistical::soft_threshold;
 use crate::internal::typed_inputs::{CovariateMatrix, CoxRegressionInput, SurvivalData, Weights};
 use pyo3::prelude::*;
 use rayon::prelude::*;
+
+#[cfg(feature = "python")]
+#[inline]
+fn detach_elastic_net<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    let mut f = Some(f);
+    match pyo3::Python::try_attach(|py| py.detach(|| (f.take().unwrap())())) {
+        Some(result) => result,
+        None => (f.take().unwrap())(),
+    }
+}
+
+#[cfg(all(test, not(feature = "python")))]
+#[inline]
+fn detach_elastic_net<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[pyclass(module = "survival._survival", from_py_object)]
@@ -256,124 +273,247 @@ struct ElasticNetDescentConfig<'a> {
     beta_init: Option<&'a [f64]>,
 }
 
-#[allow(clippy::needless_range_loop)]
-fn linear_predictors(data: &ElasticNetData, beta: &[f64]) -> Vec<f64> {
-    (0..data.n)
-        .map(|i| {
-            let mut eta = data.offset[i];
-            for j in 0..data.p {
-                eta += data.x[i * data.p + j] * beta[j];
+struct ElasticNetSortedData {
+    order: CoxRiskOrder,
+    x_sorted: Vec<f64>,
+    status_sorted: Vec<i32>,
+    weights_sorted: Vec<f64>,
+    offset_sorted: Vec<f64>,
+    n: usize,
+    p: usize,
+}
+
+impl ElasticNetSortedData {
+    fn from_data(data: &ElasticNetData) -> Self {
+        let order = CoxRiskOrder::from_times(data.time);
+        let n = data.n;
+        let p = data.p;
+        let mut x_sorted = Vec::with_capacity(n * p);
+        let mut status_sorted = Vec::with_capacity(n);
+        let mut weights_sorted = Vec::with_capacity(n);
+        let mut offset_sorted = Vec::with_capacity(n);
+        for &idx in &order.sorted_indices {
+            x_sorted.extend_from_slice(&data.x[idx * p..(idx + 1) * p]);
+            status_sorted.push(data.status[idx]);
+            weights_sorted.push(data.weights[idx]);
+            offset_sorted.push(data.offset[idx]);
+        }
+        Self {
+            order,
+            x_sorted,
+            status_sorted,
+            weights_sorted,
+            offset_sorted,
+            n,
+            p,
+        }
+    }
+}
+
+struct ElasticNetWorkspace {
+    risk: CoxRiskWorkspace,
+    eta: Vec<f64>,
+    exp_eta: Vec<f64>,
+    gradient: Vec<f64>,
+    hessian_diag: Vec<f64>,
+    changed: Vec<(usize, f64)>,
+}
+
+impl ElasticNetWorkspace {
+    fn new(n: usize, p: usize) -> Self {
+        Self {
+            risk: CoxRiskWorkspace::with_capacity(n, p),
+            eta: vec![0.0; n],
+            exp_eta: vec![0.0; n],
+            gradient: vec![0.0; p],
+            hessian_diag: vec![0.0; p],
+            changed: Vec::with_capacity(p),
+        }
+    }
+}
+
+fn fill_shifted_exp(eta: &[f64], weights: &[f64], exp_eta: &mut [f64]) -> f64 {
+    let shift = cox_risk_shift(eta, weights);
+    for ((dst, &e), &w) in exp_eta.iter_mut().zip(eta.iter()).zip(weights.iter()) {
+        *dst = if w > 0.0 { (e - shift).exp() } else { 0.0 };
+    }
+    shift
+}
+
+fn compute_linear_predictors_into(
+    x: &[f64],
+    offset: &[f64],
+    p: usize,
+    beta: &[f64],
+    eta: &mut [f64],
+) {
+    eta.copy_from_slice(offset);
+    let mut nonzeros = 0usize;
+    for &b in beta {
+        if b != 0.0 {
+            nonzeros += 1;
+        }
+    }
+    if nonzeros == 0 {
+        return;
+    }
+    if nonzeros * 4 <= p {
+        for (j, &b) in beta.iter().enumerate() {
+            if b == 0.0 {
+                continue;
             }
-            eta
-        })
-        .collect()
+            for (i, eta_i) in eta.iter_mut().enumerate() {
+                *eta_i += x[i * p + j] * b;
+            }
+        }
+    } else {
+        for (eta_i, row) in eta.iter_mut().zip(x.chunks_exact(p)) {
+            let mut acc = *eta_i;
+            for (&xv, &b) in row.iter().zip(beta.iter()) {
+                acc += xv * b;
+            }
+            *eta_i = acc;
+        }
+    }
 }
 
+#[cfg(test)]
 fn compute_cox_gradient_hessian(data: &ElasticNetData, beta: &[f64]) -> (Vec<f64>, Vec<f64>) {
-    let mut gradient = vec![0.0; data.p];
-    let mut hessian_diag = vec![0.0; data.p];
-    let eta = linear_predictors(data, beta);
-    let exp_eta = shifted_exp_eta(&eta, data.weights);
-    let risk_data =
-        precompute_cox_risk_set_cumsum(data.x, data.n, data.p, data.time, data.weights, &exp_eta);
-
-    for i in 0..data.n {
-        if data.status[i] != 1 {
-            continue;
-        }
-
-        let pos = risk_data.risk_set_pos[i];
-        let risk_sum = risk_data.cumsum_exp_eta[pos];
-        if risk_sum <= 0.0 {
-            continue;
-        }
-
-        for j in 0..data.p {
-            let xij = data.x[i * data.p + j];
-            let cumsum_idx = pos * data.p + j;
-            let x_bar = risk_data.cumsum_weighted_x[cumsum_idx] / risk_sum;
-            let x_sq_bar = risk_data.cumsum_weighted_x_sq[cumsum_idx] / risk_sum;
-
-            gradient[j] += data.weights[i] * (xij - x_bar);
-            hessian_diag[j] += data.weights[i] * (x_sq_bar - x_bar * x_bar);
-        }
-    }
-
-    (gradient, hessian_diag)
+    let sorted = ElasticNetSortedData::from_data(data);
+    let mut ws = ElasticNetWorkspace::new(data.n, data.p);
+    compute_linear_predictors_into(
+        &sorted.x_sorted,
+        &sorted.offset_sorted,
+        data.p,
+        beta,
+        &mut ws.eta,
+    );
+    fill_shifted_exp(&ws.eta, &sorted.weights_sorted, &mut ws.exp_eta);
+    compute_cox_gradient_hessian_packed_sorted(
+        &sorted.order.block_ends,
+        &sorted.x_sorted,
+        data.p,
+        &sorted.status_sorted,
+        &sorted.weights_sorted,
+        &ws.exp_eta,
+        &mut ws.gradient,
+        &mut ws.hessian_diag,
+        &mut ws.risk,
+    );
+    (ws.gradient, ws.hessian_diag)
 }
 
-#[allow(clippy::needless_range_loop)]
-fn compute_cox_deviance(data: &ElasticNetData, beta: &[f64]) -> f64 {
-    let eta = linear_predictors(data, beta);
-    let shift = cox_risk_shift(&eta, data.weights);
-    let exp_eta = shifted_exp_eta_with_shift(&eta, data.weights, shift);
-    let risk_data =
-        precompute_cox_risk_set_cumsum(data.x, data.n, data.p, data.time, data.weights, &exp_eta);
-
-    let mut loglik = 0.0;
-
-    for i in 0..data.n {
-        let risk_sum = risk_data.cumsum_exp_eta[risk_data.risk_set_pos[i]];
-        if data.status[i] == 1 && risk_sum > 0.0 {
-            loglik += data.weights[i] * (eta[i] - shift - risk_sum.ln());
-        }
-    }
-
-    -2.0 * loglik
-}
-
-fn coordinate_descent_cox(
+fn compute_cox_deviance_ordered_ws(
+    order: &CoxRiskOrder,
     data: &ElasticNetData,
+    beta: &[f64],
+    eta: &mut [f64],
+    exp_eta: &mut [f64],
+) -> f64 {
+    compute_linear_predictors_into(data.x, data.offset, data.p, beta, eta);
+    let shift = fill_shifted_exp(eta, data.weights, exp_eta);
+    compute_cox_deviance_ordered(order, data.status, data.weights, eta, shift, exp_eta)
+}
+
+#[cfg(test)]
+fn compute_cox_deviance(data: &ElasticNetData, beta: &[f64]) -> f64 {
+    let order = CoxRiskOrder::from_times(data.time);
+    let mut eta = vec![0.0; data.n];
+    let mut exp_eta = vec![0.0; data.n];
+    compute_cox_deviance_ordered_ws(&order, data, beta, &mut eta, &mut exp_eta)
+}
+
+fn coordinate_descent_cox_prepared(
+    sorted: &ElasticNetSortedData,
     config: ElasticNetDescentConfig,
+    ws: &mut ElasticNetWorkspace,
 ) -> (Vec<f64>, usize, bool) {
+    let n = sorted.n;
+    let p = sorted.p;
     let mut beta = config
         .beta_init
         .map(|b| b.to_vec())
-        .unwrap_or_else(|| vec![0.0; data.p]);
+        .unwrap_or_else(|| vec![0.0; p]);
 
     let l1_penalty = config.lambda * config.l1_ratio;
     let l2_penalty = config.lambda * (1.0 - config.l1_ratio);
+
+    compute_linear_predictors_into(
+        &sorted.x_sorted,
+        &sorted.offset_sorted,
+        p,
+        &beta,
+        &mut ws.eta,
+    );
 
     let mut converged = false;
     let mut n_iter = 0;
 
     for iter in 0..config.max_iter {
         n_iter = iter + 1;
-        let beta_old = beta.clone();
 
-        let (gradient, hessian_diag) = compute_cox_gradient_hessian(data, &beta);
+        fill_shifted_exp(&ws.eta, &sorted.weights_sorted, &mut ws.exp_eta);
+        compute_cox_gradient_hessian_packed_sorted(
+            &sorted.order.block_ends,
+            &sorted.x_sorted,
+            p,
+            &sorted.status_sorted,
+            &sorted.weights_sorted,
+            &ws.exp_eta,
+            &mut ws.gradient,
+            &mut ws.hessian_diag,
+            &mut ws.risk,
+        );
 
-        for j in 0..data.p {
-            let h_jj = hessian_diag[j] + l2_penalty;
+        let mut max_change = 0.0f64;
+        ws.changed.clear();
+        for (j, b_slot) in beta.iter_mut().enumerate().take(p) {
+            let h_jj = ws.hessian_diag[j] + l2_penalty;
             if h_jj.abs() < crate::constants::DIVISION_FLOOR {
                 continue;
             }
 
-            let z = gradient[j] + hessian_diag[j] * beta[j];
-            beta[j] = soft_threshold(z, l1_penalty) / h_jj;
+            let old_b = *b_slot;
+            let z = ws.gradient[j] + ws.hessian_diag[j] * old_b;
+            let new_b = soft_threshold(z, l1_penalty) / h_jj;
+            let delta = new_b - old_b;
+            if delta != 0.0 {
+                *b_slot = new_b;
+                max_change = max_change.max(delta.abs());
+                ws.changed.push((j, delta));
+            }
         }
-
-        let max_change: f64 = beta
-            .iter()
-            .zip(beta_old.iter())
-            .map(|(&b, &b_old)| (b - b_old).abs())
-            .fold(0.0, f64::max);
 
         if max_change < config.tol {
             converged = true;
             break;
+        }
+
+        // Update sorted linear predictors incrementally; refresh periodically to avoid drift.
+        if iter % 64 == 63 || ws.changed.len() * 4 > p {
+            compute_linear_predictors_into(
+                &sorted.x_sorted,
+                &sorted.offset_sorted,
+                p,
+                &beta,
+                &mut ws.eta,
+            );
+        } else {
+            for &(j, delta) in &ws.changed {
+                for r in 0..n {
+                    ws.eta[r] += sorted.x_sorted[r * p + j] * delta;
+                }
+            }
         }
     }
 
     (beta, n_iter, converged)
 }
 
-#[pyfunction(name = "elastic_net_cox")]
-#[pyo3(signature = (input, config))]
-pub fn elastic_net_cox_typed(
+fn elastic_net_cox_inner(
     input: &CoxRegressionInput,
     config: &ElasticNetConfig,
-) -> PyResult<ElasticNetCoxResult> {
+) -> ElasticNetCoxResult {
     let x = &input.covariates.values;
     let n_obs = input.covariates.n_obs;
     let n_vars = input.covariates.n_vars;
@@ -394,8 +534,11 @@ pub fn elastic_net_cox_typed(
         weights: wt.as_ref(),
         offset: off.as_ref(),
     };
-    let (beta_std, n_iter, converged) = coordinate_descent_cox(
-        &fit_data,
+    let sorted = ElasticNetSortedData::from_data(&fit_data);
+    let mut ws = ElasticNetWorkspace::new(n_obs, n_vars);
+
+    let (beta_std, n_iter, converged) = coordinate_descent_cox_prepared(
+        &sorted,
         ElasticNetDescentConfig {
             lambda: config.alpha,
             l1_ratio: config.l1_ratio,
@@ -403,6 +546,7 @@ pub fn elastic_net_cox_typed(
             tol: config.tol,
             beta_init: None,
         },
+        &mut ws,
     );
 
     let coefficients: Vec<f64> = if config.standardize {
@@ -432,9 +576,15 @@ pub fn elastic_net_cox_typed(
         weights: wt.as_ref(),
         offset: off.as_ref(),
     };
-    let deviance = compute_cox_deviance(&deviance_data, &coefficients);
+    let deviance = compute_cox_deviance_ordered_ws(
+        &sorted.order,
+        &deviance_data,
+        &coefficients,
+        &mut ws.eta,
+        &mut ws.exp_eta,
+    );
 
-    Ok(ElasticNetCoxResult {
+    ElasticNetCoxResult {
         coefficients,
         nonzero_indices,
         lambda_used: config.alpha,
@@ -445,9 +595,164 @@ pub fn elastic_net_cox_typed(
         df,
         scale_factors: if config.standardize { Some(sds) } else { None },
         intercept: 0.0,
-    })
+    }
 }
 
+#[cfg(any(test, feature = "python"))]
+#[pyfunction(name = "elastic_net_cox")]
+#[pyo3(signature = (input, config))]
+pub fn elastic_net_cox_typed(
+    input: &CoxRegressionInput,
+    config: &ElasticNetConfig,
+) -> PyResult<ElasticNetCoxResult> {
+    Ok(detach_elastic_net(|| elastic_net_cox_inner(input, config)))
+}
+
+fn compute_elastic_net_lambdas(
+    order: &CoxRiskOrder,
+    x_std: &[f64],
+    n_obs: usize,
+    n_vars: usize,
+    status: &[i32],
+    weights: &[f64],
+    offset: &[f64],
+    l1_ratio: f64,
+    n_lambda: usize,
+    lambda_min_ratio: Option<f64>,
+    ws: &mut ElasticNetWorkspace,
+) -> Vec<f64> {
+    ws.eta.copy_from_slice(offset);
+    fill_shifted_exp(&ws.eta, weights, &mut ws.exp_eta);
+    compute_cox_gradient_ordered(
+        order,
+        x_std,
+        n_obs,
+        n_vars,
+        status,
+        weights,
+        &ws.exp_eta,
+        &mut ws.gradient,
+        &mut ws.risk,
+    );
+
+    let lambda_max = ws.gradient.iter().map(|g| g.abs()).fold(0.0, f64::max)
+        / (n_obs as f64 * l1_ratio.max(0.001));
+
+    let min_ratio = lambda_min_ratio.unwrap_or(if n_obs < n_vars { 0.01 } else { 0.0001 });
+    let lambda_min = lambda_max * min_ratio;
+
+    (0..n_lambda)
+        .map(|i| {
+            let frac = i as f64 / (n_lambda - 1) as f64;
+            lambda_max * (lambda_min / lambda_max).powf(frac)
+        })
+        .collect()
+}
+
+fn elastic_net_cox_path_inner(
+    input: &CoxRegressionInput,
+    config: &ElasticNetPathConfig,
+) -> ElasticNetCoxPath {
+    let x = &input.covariates.values;
+    let n_obs = input.covariates.n_obs;
+    let n_vars = input.covariates.n_vars;
+    let time = &input.survival.time;
+    let status = &input.survival.status;
+    let wt = input.weights_or_unit_cow();
+    let off = input.offset_or_zero_cow();
+
+    let (x_std, _means, sds) = standardize_row_major_matrix(x, n_obs, n_vars);
+
+    let fit_data = ElasticNetData {
+        x: &x_std,
+        n: n_obs,
+        p: n_vars,
+        time,
+        status,
+        weights: wt.as_ref(),
+        offset: off.as_ref(),
+    };
+    let sorted = ElasticNetSortedData::from_data(&fit_data);
+    let mut ws = ElasticNetWorkspace::new(n_obs, n_vars);
+
+    let lambdas = compute_elastic_net_lambdas(
+        &sorted.order,
+        &x_std,
+        n_obs,
+        n_vars,
+        status,
+        wt.as_ref(),
+        off.as_ref(),
+        config.l1_ratio,
+        config.n_lambda,
+        config.lambda_min_ratio,
+        &mut ws,
+    );
+
+    let mut all_coefficients = Vec::with_capacity(config.n_lambda);
+    let mut all_deviances = Vec::with_capacity(config.n_lambda);
+    let mut all_df = Vec::with_capacity(config.n_lambda);
+    let mut all_n_iters = Vec::with_capacity(config.n_lambda);
+
+    let mut beta_warm = vec![0.0; n_vars];
+    let deviance_data = ElasticNetData {
+        x,
+        n: n_obs,
+        p: n_vars,
+        time,
+        status,
+        weights: wt.as_ref(),
+        offset: off.as_ref(),
+    };
+
+    for &lambda in &lambdas {
+        let (beta_std, n_iter, _converged) = coordinate_descent_cox_prepared(
+            &sorted,
+            ElasticNetDescentConfig {
+                lambda,
+                l1_ratio: config.l1_ratio,
+                max_iter: config.max_iter,
+                tol: config.tol,
+                beta_init: Some(&beta_warm),
+            },
+            &mut ws,
+        );
+
+        let coefficients: Vec<f64> = beta_std
+            .iter()
+            .zip(sds.iter())
+            .map(|(&b, &s)| if s > 0.0 { b / s } else { b })
+            .collect();
+        beta_warm = beta_std;
+
+        let df = coefficients
+            .iter()
+            .filter(|&&c| c.abs() > crate::constants::DIVISION_FLOOR)
+            .count() as f64;
+        let deviance = compute_cox_deviance_ordered_ws(
+            &sorted.order,
+            &deviance_data,
+            &coefficients,
+            &mut ws.eta,
+            &mut ws.exp_eta,
+        );
+
+        all_coefficients.push(coefficients);
+        all_deviances.push(deviance);
+        all_df.push(df);
+        all_n_iters.push(n_iter);
+    }
+
+    ElasticNetCoxPath {
+        lambdas,
+        coefficients: all_coefficients,
+        deviances: all_deviances,
+        df: all_df,
+        n_iters: all_n_iters,
+    }
+}
+
+#[cfg(any(test, feature = "python"))]
 #[pyfunction(name = "elastic_net_cox_path")]
 #[pyo3(signature = (input, config=None))]
 pub fn elastic_net_cox_path_typed(
@@ -469,127 +774,15 @@ pub fn elastic_net_cox_path_typed(
         }
     };
 
-    let x = &input.covariates.values;
-    let n_obs = input.covariates.n_obs;
-    let n_vars = input.covariates.n_vars;
-    let time = &input.survival.time;
-    let status = &input.survival.status;
-    let wt = input.weights_or_unit_cow();
-    let off = input.offset_or_zero_cow();
-
-    let (x_std, _means, sds) = standardize_row_major_matrix(x, n_obs, n_vars);
-
-    let beta_zero = vec![0.0; n_vars];
-    let fit_data = ElasticNetData {
-        x: &x_std,
-        n: n_obs,
-        p: n_vars,
-        time,
-        status,
-        weights: wt.as_ref(),
-        offset: off.as_ref(),
-    };
-    let (gradient, _) = compute_cox_gradient_hessian(&fit_data, &beta_zero);
-
-    let lambda_max = gradient.iter().map(|g| g.abs()).fold(0.0, f64::max)
-        / (n_obs as f64 * config.l1_ratio.max(0.001));
-
-    let min_ratio = config
-        .lambda_min_ratio
-        .unwrap_or(if n_obs < n_vars { 0.01 } else { 0.0001 });
-    let lambda_min = lambda_max * min_ratio;
-
-    let lambdas: Vec<f64> = (0..config.n_lambda)
-        .map(|i| {
-            let frac = i as f64 / (config.n_lambda - 1) as f64;
-            lambda_max * (lambda_min / lambda_max).powf(frac)
-        })
-        .collect();
-
-    let mut all_coefficients = Vec::with_capacity(config.n_lambda);
-    let mut all_deviances = Vec::with_capacity(config.n_lambda);
-    let mut all_df = Vec::with_capacity(config.n_lambda);
-    let mut all_n_iters = Vec::with_capacity(config.n_lambda);
-
-    let mut beta_warm = vec![0.0; n_vars];
-
-    for &lambda in &lambdas {
-        let (beta_std, n_iter, _converged) = coordinate_descent_cox(
-            &fit_data,
-            ElasticNetDescentConfig {
-                lambda,
-                l1_ratio: config.l1_ratio,
-                max_iter: config.max_iter,
-                tol: config.tol,
-                beta_init: Some(&beta_warm),
-            },
-        );
-
-        let coefficients: Vec<f64> = beta_std
-            .iter()
-            .zip(sds.iter())
-            .map(|(&b, &s)| if s > 0.0 { b / s } else { b })
-            .collect();
-        beta_warm = beta_std;
-
-        let df = coefficients
-            .iter()
-            .filter(|&&c| c.abs() > crate::constants::DIVISION_FLOOR)
-            .count() as f64;
-        let deviance_data = ElasticNetData {
-            x,
-            n: n_obs,
-            p: n_vars,
-            time,
-            status,
-            weights: wt.as_ref(),
-            offset: off.as_ref(),
-        };
-        let deviance = compute_cox_deviance(&deviance_data, &coefficients);
-
-        all_coefficients.push(coefficients);
-        all_deviances.push(deviance);
-        all_df.push(df);
-        all_n_iters.push(n_iter);
-    }
-
-    Ok(ElasticNetCoxPath {
-        lambdas,
-        coefficients: all_coefficients,
-        deviances: all_deviances,
-        df: all_df,
-        n_iters: all_n_iters,
-    })
+    Ok(detach_elastic_net(|| {
+        elastic_net_cox_path_inner(input, config)
+    }))
 }
 
-#[pyfunction(name = "elastic_net_cox_cv")]
-#[pyo3(signature = (input, config=None))]
-pub fn elastic_net_cox_cv_typed(
+fn elastic_net_cox_cv_inner(
     input: &CoxRegressionInput,
-    config: Option<&ElasticNetCVConfig>,
-) -> PyResult<(f64, f64, Vec<f64>, Vec<f64>)> {
-    let default_config;
-    let config = match config {
-        Some(config) => config,
-        None => {
-            default_config = ElasticNetCVConfig {
-                l1_ratio: 0.5,
-                n_lambda: 100,
-                n_folds: 10,
-            };
-            &default_config
-        }
-    };
-
-    let path_config = ElasticNetPathConfig {
-        l1_ratio: config.l1_ratio,
-        n_lambda: config.n_lambda,
-        lambda_min_ratio: None,
-        max_iter: 1000,
-        tol: 1e-7,
-    };
-    let path = elastic_net_cox_path_typed(input, Some(&path_config))?;
-
+    config: &ElasticNetCVConfig,
+) -> (f64, f64, Vec<f64>, Vec<f64>) {
     let x = &input.covariates.values;
     let n_obs = input.covariates.n_obs;
     let n_vars = input.covariates.n_vars;
@@ -597,105 +790,140 @@ pub fn elastic_net_cox_cv_typed(
     let status = &input.survival.status;
     let wt = input.weights_or_unit_cow();
     let offset = input.offset_or_zero_cow();
-
-    let fold_assign: Vec<usize> = (0..n_obs).map(|i| i % config.n_folds).collect();
-    let fold_indices: Vec<(Vec<usize>, Vec<usize>)> = (0..config.n_folds)
-        .map(|fold| {
-            let train_idx: Vec<usize> = (0..n_obs).filter(|&i| fold_assign[i] != fold).collect();
-            let test_idx: Vec<usize> = (0..n_obs).filter(|&i| fold_assign[i] == fold).collect();
-            (train_idx, test_idx)
-        })
-        .collect();
-
-    let x_ref = x;
-    let time_ref = time;
-    let status_ref = status;
     let wt_ref = wt.as_ref();
     let offset_ref = offset.as_ref();
-    let cv_deviances: Vec<Vec<f64>> = path
-        .lambdas
-        .par_iter()
-        .map(|&lambda| {
-            let fold_devs_by_fold: Vec<Option<f64>> = fold_indices
-                .par_iter()
-                .map(|(train_idx, test_idx)| {
-                    if train_idx.is_empty() || test_idx.is_empty() {
-                        return None;
-                    }
 
-                    let train_x: Vec<f64> = {
-                        let mut result = Vec::with_capacity(train_idx.len() * n_vars);
-                        for &i in train_idx {
-                            for j in 0..n_vars {
-                                result.push(x_ref[i * n_vars + j]);
-                            }
-                        }
-                        result
-                    };
-                    let train_time: Vec<f64> = train_idx.iter().map(|&i| time_ref[i]).collect();
-                    let train_status: Vec<i32> = train_idx.iter().map(|&i| status_ref[i]).collect();
-                    let train_wt: Vec<f64> = train_idx.iter().map(|&i| wt_ref[i]).collect();
-                    let train_offset: Vec<f64> = train_idx.iter().map(|&i| offset_ref[i]).collect();
+    // Compute only the lambda grid (gradient at beta=0) without fitting a discarded full-data path.
+    let (x_std_full, _, _) = standardize_row_major_matrix(x, n_obs, n_vars);
+    let full_order = CoxRiskOrder::from_times(time);
+    let mut full_ws = ElasticNetWorkspace::new(n_obs, n_vars);
+    let lambdas = compute_elastic_net_lambdas(
+        &full_order,
+        &x_std_full,
+        n_obs,
+        n_vars,
+        status,
+        wt_ref,
+        offset_ref,
+        config.l1_ratio,
+        config.n_lambda,
+        None,
+        &mut full_ws,
+    );
+    let n_lambdas = lambdas.len();
 
-                    let Ok(config) =
-                        ElasticNetConfig::new(lambda, config.l1_ratio, 1000, 1e-7, true, false)
-                    else {
-                        return None;
-                    };
-                    let Ok(train_input) = CoxRegressionInput::try_new(
-                        match CovariateMatrix::try_new(train_x, train_idx.len(), n_vars) {
-                            Ok(covariates) => covariates,
-                            Err(_) => return None,
-                        },
-                        match SurvivalData::try_new(train_time, train_status) {
-                            Ok(survival) => survival,
-                            Err(_) => return None,
-                        },
-                        match Weights::try_new(train_wt) {
-                            Ok(weights) => Some(weights),
-                            Err(_) => return None,
-                        },
-                        Some(train_offset),
-                    ) else {
-                        return None;
-                    };
+    // Parallelize across folds: each fold standardizes and sorts once and warm-starts along lambdas.
+    let per_fold_devs: Vec<Option<Vec<f64>>> = (0..config.n_folds)
+        .into_par_iter()
+        .map(|fold| {
+            let mut train_idx = Vec::with_capacity(n_obs);
+            let mut test_idx = Vec::with_capacity(n_obs / config.n_folds + 1);
+            for i in 0..n_obs {
+                if i % config.n_folds == fold {
+                    test_idx.push(i);
+                } else {
+                    train_idx.push(i);
+                }
+            }
+            if train_idx.is_empty() || test_idx.is_empty() {
+                return None;
+            }
 
-                    if let Ok(result) = elastic_net_cox_typed(&train_input, &config) {
-                        let test_x: Vec<f64> = {
-                            let mut result = Vec::with_capacity(test_idx.len() * n_vars);
-                            for &i in test_idx {
-                                for j in 0..n_vars {
-                                    result.push(x_ref[i * n_vars + j]);
-                                }
-                            }
-                            result
-                        };
-                        let test_time: Vec<f64> = test_idx.iter().map(|&i| time_ref[i]).collect();
-                        let test_status: Vec<i32> =
-                            test_idx.iter().map(|&i| status_ref[i]).collect();
-                        let test_wt: Vec<f64> = test_idx.iter().map(|&i| wt_ref[i]).collect();
-                        let test_off: Vec<f64> = test_idx.iter().map(|&i| offset_ref[i]).collect();
+            let gather_subset = |indices: &[usize]| {
+                let m = indices.len();
+                let mut sub_x = Vec::with_capacity(m * n_vars);
+                let mut sub_time = Vec::with_capacity(m);
+                let mut sub_status = Vec::with_capacity(m);
+                let mut sub_wt = Vec::with_capacity(m);
+                let mut sub_offset = Vec::with_capacity(m);
+                for &i in indices {
+                    sub_x.extend_from_slice(&x[i * n_vars..(i + 1) * n_vars]);
+                    sub_time.push(time[i]);
+                    sub_status.push(status[i]);
+                    sub_wt.push(wt_ref[i]);
+                    sub_offset.push(offset_ref[i]);
+                }
+                (sub_x, sub_time, sub_status, sub_wt, sub_offset)
+            };
 
-                        let test_data = ElasticNetData {
-                            x: &test_x,
-                            n: test_idx.len(),
-                            p: n_vars,
-                            time: &test_time,
-                            status: &test_status,
-                            weights: &test_wt,
-                            offset: &test_off,
-                        };
-                        let dev = compute_cox_deviance(&test_data, &result.coefficients);
-                        Some(dev)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            let train_n = train_idx.len();
+            let (train_x, train_time, train_status, train_wt, train_offset) =
+                gather_subset(&train_idx);
+            let test_n = test_idx.len();
+            let (test_x, test_time, test_status, test_wt, test_offset) = gather_subset(&test_idx);
 
-            fold_devs_by_fold.into_iter().flatten().collect()
+            let (train_x_std, _means, train_sds) =
+                standardize_row_major_matrix(&train_x, train_n, n_vars);
+            let train_data = ElasticNetData {
+                x: &train_x_std,
+                n: train_n,
+                p: n_vars,
+                time: &train_time,
+                status: &train_status,
+                weights: &train_wt,
+                offset: &train_offset,
+            };
+            let train_sorted = ElasticNetSortedData::from_data(&train_data);
+            let mut train_ws = ElasticNetWorkspace::new(train_n, n_vars);
+
+            let test_order = CoxRiskOrder::from_times(&test_time);
+            let test_data = ElasticNetData {
+                x: &test_x,
+                n: test_n,
+                p: n_vars,
+                time: &test_time,
+                status: &test_status,
+                weights: &test_wt,
+                offset: &test_offset,
+            };
+            let mut test_eta = vec![0.0; test_n];
+            let mut test_exp_eta = vec![0.0; test_n];
+
+            let mut beta_warm = vec![0.0; n_vars];
+            let mut coefficients = vec![0.0; n_vars];
+            let mut fold_devs = Vec::with_capacity(n_lambdas);
+
+            for &lambda in &lambdas {
+                let (beta_std, _n_iter, _converged) = coordinate_descent_cox_prepared(
+                    &train_sorted,
+                    ElasticNetDescentConfig {
+                        lambda,
+                        l1_ratio: config.l1_ratio,
+                        max_iter: 1000,
+                        tol: 1e-7,
+                        beta_init: Some(&beta_warm),
+                    },
+                    &mut train_ws,
+                );
+                for ((dst, &b), &s) in coefficients
+                    .iter_mut()
+                    .zip(beta_std.iter())
+                    .zip(train_sds.iter())
+                {
+                    *dst = if s > 0.0 { b / s } else { b };
+                }
+                beta_warm = beta_std;
+
+                let dev = compute_cox_deviance_ordered_ws(
+                    &test_order,
+                    &test_data,
+                    &coefficients,
+                    &mut test_eta,
+                    &mut test_exp_eta,
+                );
+                fold_devs.push(dev);
+            }
+
+            Some(fold_devs)
         })
         .collect();
+
+    let mut cv_deviances: Vec<Vec<f64>> = vec![Vec::with_capacity(config.n_folds); n_lambdas];
+    for fold_devs in per_fold_devs.into_iter().flatten() {
+        for (l, dev) in fold_devs.into_iter().enumerate() {
+            cv_deviances[l].push(dev);
+        }
+    }
 
     let mean_deviances: Vec<f64> = cv_deviances
         .iter()
@@ -728,18 +956,43 @@ pub fn elastic_net_cox_cv_typed(
         .min_by(|(_, a), (_, b)| a.total_cmp(b))
         .unwrap_or((0, &f64::INFINITY));
 
-    let lambda_min = path.lambdas[min_idx];
+    let lambda_min = lambdas[min_idx];
 
     let threshold = min_dev + se_deviances[min_idx];
     let lambda_1se = mean_deviances
         .iter()
         .enumerate()
         .filter(|(_, d)| **d <= threshold)
-        .map(|(i, _)| path.lambdas[i])
+        .map(|(i, _)| lambdas[i])
         .next()
         .unwrap_or(lambda_min);
 
-    Ok((lambda_min, lambda_1se, mean_deviances, se_deviances))
+    (lambda_min, lambda_1se, mean_deviances, se_deviances)
+}
+
+#[cfg(any(test, feature = "python"))]
+#[pyfunction(name = "elastic_net_cox_cv")]
+#[pyo3(signature = (input, config=None))]
+pub fn elastic_net_cox_cv_typed(
+    input: &CoxRegressionInput,
+    config: Option<&ElasticNetCVConfig>,
+) -> PyResult<(f64, f64, Vec<f64>, Vec<f64>)> {
+    let default_config;
+    let config = match config {
+        Some(config) => config,
+        None => {
+            default_config = ElasticNetCVConfig {
+                l1_ratio: 0.5,
+                n_lambda: 100,
+                n_folds: 10,
+            };
+            &default_config
+        }
+    };
+
+    Ok(detach_elastic_net(|| {
+        elastic_net_cox_cv_inner(input, config)
+    }))
 }
 
 pub fn elastic_net_cox(
@@ -758,7 +1011,7 @@ pub fn elastic_net_cox(
         weights.map(Weights::try_new).transpose()?,
         offset,
     )?;
-    elastic_net_cox_typed(&input, config)
+    Ok(elastic_net_cox_inner(&input, config))
 }
 
 pub fn elastic_net_cox_path(
@@ -781,7 +1034,7 @@ pub fn elastic_net_cox_path(
         None,
     )?;
     let config = ElasticNetPathConfig::new(l1_ratio, n_lambda, lambda_min_ratio, max_iter, tol)?;
-    elastic_net_cox_path_typed(&input, Some(&config))
+    Ok(elastic_net_cox_path_inner(&input, &config))
 }
 
 pub fn elastic_net_cox_cv(
@@ -802,7 +1055,7 @@ pub fn elastic_net_cox_cv(
         None,
     )?;
     let config = ElasticNetCVConfig::new(l1_ratio, n_lambda, n_folds)?;
-    elastic_net_cox_cv_typed(&input, Some(&config))
+    Ok(elastic_net_cox_cv_inner(&input, &config))
 }
 
 #[cfg(test)]
@@ -898,5 +1151,31 @@ mod tests {
 
         let (gradient, _) = compute_cox_gradient_hessian(&data, &[0.0]);
         assert!((gradient[0] + 4.0 / 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_elastic_net_path_and_cv_smoke() {
+        let mut rng = crate::internal::rng::Rng::with_seed(1111);
+        let (n, p) = (40, 6);
+        let x: Vec<f64> = (0..n * p).map(|_| rng.f64() * 2.0 - 1.0).collect();
+        let time: Vec<f64> = (0..n).map(|_| (rng.usize(1..=20) as f64) * 0.5).collect();
+        let status: Vec<i32> = (0..n).map(|_| i32::from(rng.f64() < 0.7)).collect();
+        let input = CoxRegressionInput::try_new(
+            CovariateMatrix::try_new(x, n, p).unwrap(),
+            SurvivalData::try_new(time, status).unwrap(),
+            None,
+            None,
+        )
+        .unwrap();
+        let path_cfg = ElasticNetPathConfig::new(0.5, 6, None, 100, 1e-6).unwrap();
+        let path = elastic_net_cox_path_typed(&input, Some(&path_cfg)).unwrap();
+        assert_eq!(path.lambdas.len(), 6);
+        assert!(path.deviances.iter().all(|d| d.is_finite()));
+
+        let cv_cfg = ElasticNetCVConfig::new(0.5, 6, 4).unwrap();
+        let (lmin, l1se, means, ses) = elastic_net_cox_cv_typed(&input, Some(&cv_cfg)).unwrap();
+        assert!(lmin.is_finite() && l1se.is_finite());
+        assert_eq!(means.len(), 6);
+        assert_eq!(ses.len(), 6);
     }
 }

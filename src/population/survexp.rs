@@ -2,7 +2,7 @@ use super::ratetable::RateTable;
 use super::survexp_fit::survexp_fit;
 use crate::error::{SurvivalError, SurvivalResult};
 #[cfg(feature = "python")]
-use crate::internal::numpy_utils::{FloatMatrix, FloatVec};
+use crate::internal::numpy_utils::{FloatMatrix, FloatVec, IntVec};
 use crate::internal::step::sort_unique;
 use crate::internal::validation::{validate_finite, validate_length, validate_non_negative};
 use ndarray::Array2;
@@ -184,6 +184,15 @@ pub fn survexp(ratetable: &RateTable, input: SurvexpInput<'_>) -> SurvivalResult
         });
     }
 
+    let dedup_sorted = |values: &[f64]| {
+        let mut unique = Vec::with_capacity(values.len());
+        for &t in values {
+            if unique.last() != Some(&t) {
+                unique.push(t);
+            }
+        }
+        unique
+    };
     let (newtime, y) = match (input.y, input.times) {
         (None, None) => {
             return Err(SurvivalError::invalid_input(
@@ -191,14 +200,39 @@ pub fn survexp(ratetable: &RateTable, input: SurvexpInput<'_>) -> SurvivalResult
             ));
         }
         (None, Some(times)) => {
-            let max_time = times.iter().copied().fold(0.0, f64::max);
-            (sort_unique(times.iter().copied()), vec![max_time; n])
+            let max_time = times.last().copied().unwrap_or(0.0).max(0.0);
+            (dedup_sorted(times), vec![max_time; n])
         }
         (Some(y), None) => (sort_unique(y.iter().copied()), y.to_vec()),
         (Some(y), Some(times)) => {
-            let max_time = times.iter().copied().fold(0.0, f64::max);
-            let early = y.iter().copied().filter(|&t| t < max_time);
-            (sort_unique(times.iter().copied().chain(early)), y.to_vec())
+            let max_time = times.last().copied().unwrap_or(0.0).max(0.0);
+            let mut early: Vec<f64> = y.iter().copied().filter(|&t| t < max_time).collect();
+            if early.is_empty() {
+                (dedup_sorted(times), y.to_vec())
+            } else {
+                early.sort_unstable_by(f64::total_cmp);
+                early.dedup();
+                let mut merged = Vec::with_capacity(times.len() + early.len());
+                let (mut i, mut j) = (0, 0);
+                while i < times.len() && j < early.len() {
+                    let val = if times[i] <= early[j] {
+                        i += 1;
+                        times[i - 1]
+                    } else {
+                        j += 1;
+                        early[j - 1]
+                    };
+                    if merged.last() != Some(&val) {
+                        merged.push(val);
+                    }
+                }
+                for &v in times[i..].iter().chain(&early[j..]) {
+                    if merged.last() != Some(&v) {
+                        merged.push(v);
+                    }
+                }
+                (merged, y.to_vec())
+            }
         }
     };
     let fit = survexp_fit(
@@ -210,17 +244,29 @@ pub fn survexp(ratetable: &RateTable, input: SurvexpInput<'_>) -> SurvivalResult
         ratetable,
     )?;
     let n_groups = fit.surv.ncols();
+    let sf = fit
+        .surv
+        .as_slice()
+        .expect("survexp_fit output is row-major");
+    let nf = fit.n.as_slice().expect("survexp_fit output is row-major");
 
     let (time, surv, n_risk) = match input.times {
-        None => (
-            fit.times.clone(),
-            fit.surv.rows().into_iter().map(|r| r.to_vec()).collect(),
-            fit.n
-                .rows()
-                .into_iter()
-                .map(|r| r.iter().map(|&v| v as f64).collect())
-                .collect(),
-        ),
+        None => {
+            let (surv, n_risk) = if n_groups == 1 {
+                (
+                    sf.iter().map(|&v| vec![v]).collect(),
+                    nf.iter().map(|&v| vec![v as f64]).collect(),
+                )
+            } else {
+                (
+                    sf.chunks_exact(n_groups).map(<[f64]>::to_vec).collect(),
+                    nf.chunks_exact(n_groups)
+                        .map(|r| r.iter().map(|&v| v as f64).collect())
+                        .collect(),
+                )
+            };
+            (fit.times, surv, n_risk)
+        }
         Some(times) => {
             let mut surv = Vec::with_capacity(times.len());
             let mut n_risk = Vec::with_capacity(times.len());
@@ -234,8 +280,19 @@ pub fn survexp(ratetable: &RateTable, input: SurvexpInput<'_>) -> SurvivalResult
                         "requested time missing from fit",
                     ));
                 }
-                surv.push(fit.surv.row(keep).to_vec());
-                n_risk.push(fit.n.row(keep).iter().map(|&v| v as f64).collect());
+                if n_groups == 1 {
+                    surv.push(vec![sf[keep]]);
+                    n_risk.push(vec![nf[keep] as f64]);
+                } else {
+                    let base = keep * n_groups;
+                    surv.push(sf[base..base + n_groups].to_vec());
+                    n_risk.push(
+                        nf[base..base + n_groups]
+                            .iter()
+                            .map(|&v| v as f64)
+                            .collect(),
+                    );
+                }
             }
             (times.to_vec(), surv, n_risk)
         }
@@ -248,8 +305,13 @@ pub fn survexp(ratetable: &RateTable, input: SurvexpInput<'_>) -> SurvivalResult
     } else {
         "cohort"
     };
+    let scaled_time = if input.scale == 1.0 {
+        time
+    } else {
+        time.into_iter().map(|t| t / input.scale).collect()
+    };
     Ok(SurvExpResult {
-        time: time.iter().map(|t| t / input.scale).collect(),
+        time: scaled_time,
         surv,
         n_risk,
         method: label.to_string(),
@@ -267,8 +329,8 @@ pub(crate) fn survexp_py(
     ratetable: &RateTable,
     positions: FloatMatrix,
     y: Option<FloatVec>,
-    group: Option<Vec<usize>>,
-    times: Option<Vec<f64>>,
+    group: Option<IntVec>,
+    times: Option<FloatVec>,
     method: Option<&str>,
     cohort: bool,
     conditional: bool,
@@ -277,6 +339,18 @@ pub(crate) fn survexp_py(
     let n = positions.nrow();
     let positions = positions.into_shape(n, ratetable.ndim(), "positions")?;
     let method = method.map(SurvexpMethod::parse).transpose()?;
+    let group: Option<Vec<usize>> = group
+        .map(|values| {
+            values
+                .iter()
+                .map(|&v| {
+                    usize::try_from(v).map_err(|_| {
+                        SurvivalError::invalid_input("group codes must be nonnegative")
+                    })
+                })
+                .collect::<SurvivalResult<Vec<usize>>>()
+        })
+        .transpose()?;
     let input = SurvexpInput {
         positions: &positions,
         y: y.as_deref(),

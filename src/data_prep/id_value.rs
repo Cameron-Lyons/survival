@@ -1,5 +1,95 @@
 use std::cmp::Ordering;
-use std::hash::{Hash, Hasher};
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+
+#[derive(Default)]
+pub(crate) struct FxHasher(u64);
+
+impl FxHasher {
+    const K: u64 = 0x517cc1b727220a95;
+
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            self.add(u64::from_ne_bytes(bytes[..8].try_into().unwrap()));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            self.add(u64::from(u32::from_ne_bytes(
+                bytes[..4].try_into().unwrap(),
+            )));
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            self.add(u64::from(u16::from_ne_bytes(
+                bytes[..2].try_into().unwrap(),
+            )));
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum FastKey<'a, K> {
+    Int(i64),
+    Str(&'a str),
+    Other(K),
+}
+
+impl<'a, K> FastKey<'a, K> {
+    #[inline]
+    pub(crate) fn of<I: SubjectId<Key = K>>(value: &'a I) -> Self {
+        if let Some(i) = value.integer_key() {
+            Self::Int(i)
+        } else if let Some(s) = value.str_key() {
+            Self::Str(s)
+        } else {
+            Self::Other(value.key())
+        }
+    }
+}
 
 pub trait SubjectId: Clone {
     type Key: Clone + Eq + Hash + Ord;
@@ -12,6 +102,12 @@ pub trait SubjectId: Clone {
     /// when these integers are equal.  Ids that are all integers in a narrow range (the
     /// codes callers usually pass) are numbered through a table instead of a hash map.
     fn integer_key(&self) -> Option<i64> {
+        None
+    }
+
+    /// Borrowed string representation when the key is purely a string, allowing
+    /// zero-allocation hashing and comparison without cloning `String` keys.
+    fn str_key(&self) -> Option<&str> {
         None
     }
 }
@@ -58,6 +154,10 @@ impl SubjectId for String {
     fn label(&self) -> String {
         self.clone()
     }
+
+    fn str_key(&self) -> Option<&str> {
+        Some(self.as_str())
+    }
 }
 
 impl SubjectId for &str {
@@ -69,6 +169,10 @@ impl SubjectId for &str {
 
     fn label(&self) -> String {
         (*self).to_string()
+    }
+
+    fn str_key(&self) -> Option<&str> {
+        Some(*self)
     }
 }
 
@@ -194,11 +298,20 @@ impl SubjectId for IdValue {
 
     fn integer_key(&self) -> Option<i64> {
         match self {
-            Self::Str(_) => None,
-            number => match number.key() {
-                IdKey::Int(v) => Some(v),
-                _ => None,
-            },
+            Self::Int(v) => Some(*v),
+            Self::Float(v)
+                if v.fract() == 0.0 && (i64::MIN as f64..-(i64::MIN as f64)).contains(v) =>
+            {
+                Some(*v as i64)
+            }
+            _ => None,
+        }
+    }
+
+    fn str_key(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_str()),
+            _ => None,
         }
     }
 }
@@ -209,14 +322,7 @@ impl Hash for IdValue {
     }
 }
 
-/// R's `match(x, unique(x))` as 0-based codes, with the first id of each code.
-pub fn first_appearance_codes<I: SubjectId>(values: &[I]) -> (Vec<usize>, Vec<I>) {
-    dense_first_appearance_codes(values).unwrap_or_else(|| hashed_first_appearance_codes(values))
-}
-
-/// [`first_appearance_codes`] through a table indexed by the integer keys, for ids whose
-/// keys span fewer than twice as many integers as there are ids; `None` otherwise.
-fn dense_first_appearance_codes<I: SubjectId>(values: &[I]) -> Option<(Vec<usize>, Vec<I>)> {
+fn dense_int_bounds<I: SubjectId>(values: &[I]) -> Option<(i64, usize)> {
     let (mut low, mut high) = (i64::MAX, i64::MIN);
     for value in values {
         let key = value.integer_key()?;
@@ -224,18 +330,22 @@ fn dense_first_appearance_codes<I: SubjectId>(values: &[I]) -> Option<(Vec<usize
         high = high.max(key);
     }
     let span = usize::try_from(high.checked_sub(low)?).ok()?;
-    if span >= values.len().saturating_mul(2) {
-        return None;
-    }
-    let mut table = vec![usize::MAX; span + 1];
+    (span < values.len().saturating_mul(2)).then_some((low, span + 1))
+}
+
+/// R's `match(x, unique(x))` as 0-based codes, with the first id of each code.
+pub fn first_appearance_codes<I: SubjectId>(values: &[I]) -> (Vec<usize>, Vec<I>) {
+    dense_first_appearance_codes(values).unwrap_or_else(|| hashed_first_appearance_codes(values))
+}
+
+fn dense_first_appearance_codes<I: SubjectId>(values: &[I]) -> Option<(Vec<usize>, Vec<I>)> {
+    let (low, len) = dense_int_bounds(values)?;
+    let mut table = vec![usize::MAX; len];
     let mut representatives = Vec::new();
     let codes = values
         .iter()
         .map(|value| {
-            let key = value
-                .integer_key()
-                .expect("every key was checked to be an integer");
-            let code = &mut table[(key - low) as usize];
+            let code = &mut table[(value.integer_key().unwrap() - low) as usize];
             if *code == usize::MAX {
                 *code = representatives.len();
                 representatives.push(value.clone());
@@ -246,23 +356,74 @@ fn dense_first_appearance_codes<I: SubjectId>(values: &[I]) -> Option<(Vec<usize
     Some((codes, representatives))
 }
 
-/// [`first_appearance_codes`] through a hash map.  The map starts with room for at most
-/// 65536 ids and grows from there: room for every row would allocate many times what it
-/// holds when the ids repeat, as they do over the rows of a subject's intervals.
 fn hashed_first_appearance_codes<I: SubjectId>(values: &[I]) -> (Vec<usize>, Vec<I>) {
-    let mut seen: std::collections::HashMap<I::Key, usize> =
-        std::collections::HashMap::with_capacity(values.len().min(1 << 16));
+    let mut seen: FxHashMap<FastKey<'_, I::Key>, usize> =
+        FxHashMap::with_capacity_and_hasher(values.len().min(1 << 16), Default::default());
     let mut representatives = Vec::new();
     let codes = values
         .iter()
         .map(|value| {
-            *seen.entry(value.key()).or_insert_with(|| {
+            *seen.entry(FastKey::of(value)).or_insert_with(|| {
                 representatives.push(value.clone());
                 representatives.len() - 1
             })
         })
         .collect();
     (codes, representatives)
+}
+
+/// Reusable first-appearance numbering + O(1) lookup index without rebuilding a HashMap.
+pub(crate) enum SubjectLookup<'a, K> {
+    Dense { low: i64, table: Vec<usize> },
+    Hashed(FxHashMap<FastKey<'a, K>, usize>),
+}
+
+impl<'a, K: Eq + Hash> SubjectLookup<'a, K> {
+    pub(crate) fn build<I: SubjectId<Key = K>>(values: &'a [I]) -> (Vec<usize>, usize, Self) {
+        if let Some((low, len)) = dense_int_bounds(values) {
+            let mut table = vec![usize::MAX; len];
+            let mut count = 0usize;
+            let codes = values
+                .iter()
+                .map(|value| {
+                    let slot = &mut table[(value.integer_key().unwrap() - low) as usize];
+                    if *slot == usize::MAX {
+                        *slot = count;
+                        count += 1;
+                    }
+                    *slot
+                })
+                .collect();
+            return (codes, count, Self::Dense { low, table });
+        }
+        let mut seen: FxHashMap<FastKey<'_, K>, usize> =
+            FxHashMap::with_capacity_and_hasher(values.len().min(1 << 16), Default::default());
+        let mut count = 0usize;
+        let codes = values
+            .iter()
+            .map(|value| {
+                *seen.entry(FastKey::of(value)).or_insert_with(|| {
+                    let c = count;
+                    count += 1;
+                    c
+                })
+            })
+            .collect();
+        (codes, count, Self::Hashed(seen))
+    }
+
+    #[inline]
+    pub(crate) fn get<I: SubjectId<Key = K>>(&self, value: &I) -> Option<usize> {
+        match self {
+            Self::Dense { low, table } => {
+                let key = value.integer_key()?;
+                let offset = usize::try_from(key.checked_sub(*low)?).ok()?;
+                let code = *table.get(offset)?;
+                (code != usize::MAX).then_some(code)
+            }
+            Self::Hashed(map) => map.get(&FastKey::of(value)).copied(),
+        }
+    }
 }
 
 /// [`first_appearance_codes`] of several subsets of the codes `0..levels`, one subset at a

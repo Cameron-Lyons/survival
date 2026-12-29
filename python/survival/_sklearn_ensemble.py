@@ -103,7 +103,7 @@ class GradientBoostSurvivalEstimator(
             seed=self.seed,
         )
 
-        x_flat = X.flatten().tolist()
+        x_flat = X.ravel(order="C").tolist()
         self.model_ = _surv.GradientBoostSurvival.fit(
             x_flat, n_obs, self.n_features_in_, time.tolist(), status.tolist(), config
         )
@@ -196,7 +196,7 @@ class SurvivalForestEstimator(
             oob_error=self.oob_error,
         )
 
-        x_flat = X.flatten().tolist()
+        x_flat = X.ravel(order="C").tolist()
         self.model_ = _surv.SurvivalForest.fit(
             x_flat, n_obs, self.n_features_in_, time.tolist(), status.tolist(), config
         )

@@ -32,7 +32,12 @@ fn fit_tracer_inner(
     let train_indices = split.train_indices;
     let val_indices = split.val_indices;
 
-    let mut train_loss_history = Vec::new();
+    let x_f32: Vec<f32> = x.iter().map(|&v| v as f32).collect();
+    let mask_f32: Vec<f32> = mask.iter().map(|&v| v as f32).collect();
+    let time_delta_f32: Vec<f32> = time_delta.iter().map(|&v| v as f32).collect();
+    let stride = max_seq_len * n_features;
+
+    let mut train_loss_history = Vec::with_capacity(config.n_epochs);
     let mut val_loss_history = Vec::new();
     let mut early_stopping = EarlyStopping::new(config.early_stopping_patience);
 
@@ -44,40 +49,42 @@ fn fit_tracer_inner(
 
         for batch_start in (0..n_train).step_by(config.batch_size) {
             let batch_end = (batch_start + config.batch_size).min(n_train);
-            let batch_indices: Vec<usize> = epoch_indices[batch_start..batch_end].to_vec();
+            let batch_indices = &epoch_indices[batch_start..batch_end];
             let batch_size = batch_indices.len();
 
-            let stride = max_seq_len * n_features;
-            let (x_batch, mask_batch, time_delta_batch): (Vec<f32>, Vec<f32>, Vec<f32>) =
-                batch_indices
-                    .par_iter()
-                    .map(|&i| {
-                        let start = i * stride;
-                        let x_slice: Vec<f32> = (0..stride)
-                            .map(|j| x.get(start + j).copied().unwrap_or(0.0) as f32)
-                            .collect();
-                        let mask_slice: Vec<f32> = (0..stride)
-                            .map(|j| mask.get(start + j).copied().unwrap_or(1.0) as f32)
-                            .collect();
-                        let time_delta_slice: Vec<f32> = (0..stride)
-                            .map(|j| time_delta.get(start + j).copied().unwrap_or(0.0) as f32)
-                            .collect();
-                        (x_slice, mask_slice, time_delta_slice)
-                    })
-                    .reduce(
-                        || (Vec::new(), Vec::new(), Vec::new()),
-                        |(mut x_acc, mut m_acc, mut t_acc), (x_i, m_i, t_i)| {
-                            x_acc.extend(x_i);
-                            m_acc.extend(m_i);
-                            t_acc.extend(t_i);
-                            (x_acc, m_acc, t_acc)
-                        },
-                    );
+            let total_elems = batch_size * stride;
+            let mut x_batch = Vec::with_capacity(total_elems);
+            let mut mask_batch = Vec::with_capacity(total_elems);
+            let mut time_delta_batch = Vec::with_capacity(total_elems);
+            let mut seq_lengths_batch = Vec::with_capacity(batch_size);
 
-            let seq_lengths_batch: Vec<usize> = batch_indices
-                .iter()
-                .map(|&i| seq_lengths.get(i).copied().unwrap_or(max_seq_len))
-                .collect();
+            for &i in batch_indices {
+                let start = i * stride;
+                let end = start + stride;
+                if end <= x_f32.len() {
+                    x_batch.extend_from_slice(&x_f32[start..end]);
+                } else {
+                    for j in 0..stride {
+                        x_batch.push(x_f32.get(start + j).copied().unwrap_or(0.0));
+                    }
+                }
+                if end <= mask_f32.len() {
+                    mask_batch.extend_from_slice(&mask_f32[start..end]);
+                } else {
+                    for j in 0..stride {
+                        mask_batch.push(mask_f32.get(start + j).copied().unwrap_or(1.0));
+                    }
+                }
+                if end <= time_delta_f32.len() {
+                    time_delta_batch.extend_from_slice(&time_delta_f32[start..end]);
+                } else {
+                    for j in 0..stride {
+                        time_delta_batch
+                            .push(time_delta_f32.get(start + j).copied().unwrap_or(0.0));
+                    }
+                }
+                seq_lengths_batch.push(seq_lengths.get(i).copied().unwrap_or(max_seq_len));
+            }
 
             let x_data =
                 burn::tensor::TensorData::new(x_batch, [batch_size, max_seq_len, n_features]);
@@ -101,7 +108,7 @@ fn fit_tracer_inner(
                 true,
             );
 
-            let mut all_logits = Vec::new();
+            let mut all_logits = Vec::with_capacity(outputs.len());
             for logits_tensor in &outputs {
                 let logits_vec: Vec<f32> =
                     tensor_to_vec_f32(logits_tensor.clone().without_autodiff());
@@ -112,6 +119,13 @@ fn fit_tracer_inner(
                 Vec::with_capacity(batch_size * config.num_events * config.num_durations);
             for i in 0..batch_size {
                 for k in 0..config.num_events {
+                    if let Some(v) = all_logits.get(k) {
+                        let s = i * config.num_durations;
+                        if s + config.num_durations <= v.len() {
+                            combined_logits.extend_from_slice(&v[s..s + config.num_durations]);
+                            continue;
+                        }
+                    }
                     for t in 0..config.num_durations {
                         let val = all_logits
                             .get(k)
@@ -136,27 +150,24 @@ fn fit_tracer_inner(
                 event,
                 config.num_events,
                 config.num_durations,
-                &batch_indices,
+                batch_indices,
                 &event_weights,
             );
             epoch_loss += loss;
             n_batches += 1;
 
-            let gradients = compute_competing_risk_gradient(
-                &hazards,
-                &duration_bins,
-                event,
-                config.num_events,
-                config.num_durations,
-                &batch_indices,
-                &event_weights,
-            );
-
-            if !gradients.is_empty() && !outputs.is_empty() {
-                let grad_data = burn::tensor::TensorData::new(
-                    gradients[0].clone(),
-                    [batch_size, config.num_durations],
+            if !outputs.is_empty() {
+                let grad0 = compute_competing_risk_gradient_head0(
+                    &hazards,
+                    &duration_bins,
+                    event,
+                    config.num_events,
+                    config.num_durations,
+                    batch_indices,
+                    &event_weights,
                 );
+                let grad_data =
+                    burn::tensor::TensorData::new(grad0, [batch_size, config.num_durations]);
                 let grad_tensor: Tensor<2> = Tensor::from_data(grad_data, &device);
 
                 let pseudo_loss = (outputs[0].clone() * grad_tensor).mean();
@@ -174,37 +185,18 @@ fn fit_tracer_inner(
         train_loss_history.push(avg_train_loss);
 
         if !val_indices.is_empty() {
-            let val_outputs = predict_with_weights(
+            let current_weights = extract_weights(&model, config);
+            let val_hazards = predict_hazards_flat(
                 x,
                 mask,
                 time_delta,
                 seq_lengths,
                 n_val,
                 max_seq_len,
-                &extract_weights(&model, config),
-                config.layer_norm_eps,
-            );
-
-            let mut combined_val_logits: Vec<f32> =
-                Vec::with_capacity(n_val * config.num_events * config.num_durations);
-            for i in 0..n_val {
-                for k in 0..config.num_events {
-                    for t in 0..config.num_durations {
-                        let val = val_outputs
-                            .get(k)
-                            .and_then(|v| v.get(i * config.num_durations + t))
-                            .copied()
-                            .unwrap_or(0.0) as f32;
-                        combined_val_logits.push(val);
-                    }
-                }
-            }
-
-            let val_hazards = multinomial_hazard_normalization(
-                &combined_val_logits,
+                &current_weights,
                 config.num_events,
                 config.num_durations,
-                n_val,
+                config.layer_norm_eps,
             );
 
             let val_loss = compute_weighted_competing_risk_loss(
@@ -218,7 +210,7 @@ fn fit_tracer_inner(
             );
             val_loss_history.push(val_loss);
 
-            early_stopping.record(val_loss, || extract_weights(&model, config));
+            early_stopping.record(val_loss, move || current_weights);
             if early_stopping.should_stop() {
                 break;
             }
@@ -237,6 +229,44 @@ fn fit_tracer_inner(
         val_loss: val_loss_history,
         max_seq_len,
     }
+}
+
+fn predict_hazards_flat(
+    x: &[f64],
+    mask: &[f64],
+    time_delta: &[f64],
+    seq_lengths: &[usize],
+    n: usize,
+    max_seq_len: usize,
+    weights: &StoredWeights,
+    num_events: usize,
+    num_durations: usize,
+    eps: f32,
+) -> Vec<f32> {
+    let outputs = predict_with_weights(
+        x,
+        mask,
+        time_delta,
+        seq_lengths,
+        n,
+        max_seq_len,
+        weights,
+        eps,
+    );
+    let mut combined_logits = Vec::with_capacity(n * num_events * num_durations);
+    for i in 0..n {
+        for k in 0..num_events {
+            for t in 0..num_durations {
+                let val = outputs
+                    .get(k)
+                    .and_then(|v| v.get(i * num_durations + t))
+                    .copied()
+                    .unwrap_or(0.0) as f32;
+                combined_logits.push(val);
+            }
+        }
+    }
+    multinomial_hazard_normalization(&combined_logits, num_events, num_durations, n)
 }
 
 #[derive(Debug, Clone)]
@@ -328,18 +358,7 @@ impl Tracer {
         max_seq_len: usize,
         event_idx: usize,
     ) -> PyResult<Vec<Vec<f64>>> {
-        let outputs = predict_with_weights(
-            &x,
-            &mask,
-            &time_delta,
-            &seq_lengths,
-            n_new,
-            max_seq_len,
-            &self.weights,
-            self.config.layer_norm_eps,
-        );
-
-        if event_idx >= outputs.len() {
+        if event_idx >= self.weights.num_events {
             return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
                 "event_idx out of range",
             ));
@@ -347,35 +366,32 @@ impl Tracer {
 
         let num_durations = self.config.num_durations;
         let num_events = self.config.num_events;
+        let eps = self.config.layer_norm_eps;
 
-        let mut combined_logits: Vec<f32> = Vec::with_capacity(n_new * num_events * num_durations);
-        for i in 0..n_new {
-            for k in 0..num_events {
-                for t in 0..num_durations {
-                    let val = outputs
-                        .get(k)
-                        .and_then(|v| v.get(i * num_durations + t))
-                        .copied()
-                        .unwrap_or(0.0) as f32;
-                    combined_logits.push(val);
-                }
-            }
-        }
-
-        let hazards =
-            multinomial_hazard_normalization(&combined_logits, num_events, num_durations, n_new);
-
-        let mut result: Vec<Vec<f64>> = Vec::with_capacity(n_new);
-        for i in 0..n_new {
-            let mut row = Vec::with_capacity(num_durations);
-            for t in 0..num_durations {
-                let idx = i * num_events * num_durations + event_idx * num_durations + t;
-                row.push(hazards[idx] as f64);
-            }
-            result.push(row);
-        }
-
-        Ok(result)
+        Ok(detach_gil(|| {
+            let hazards = predict_hazards_flat(
+                &x,
+                &mask,
+                &time_delta,
+                &seq_lengths,
+                n_new,
+                max_seq_len,
+                &self.weights,
+                num_events,
+                num_durations,
+                eps,
+            );
+            (0..n_new)
+                .into_par_iter()
+                .map(|i| {
+                    let start = i * num_events * num_durations + event_idx * num_durations;
+                    hazards[start..start + num_durations]
+                        .iter()
+                        .map(|&h| h as f64)
+                        .collect()
+                })
+                .collect()
+        }))
     }
 
     #[pyo3(signature = (x, mask, time_delta, seq_lengths, n_new, max_seq_len))]
@@ -388,56 +404,41 @@ impl Tracer {
         n_new: usize,
         max_seq_len: usize,
     ) -> PyResult<Vec<Vec<f64>>> {
-        let outputs = predict_with_weights(
-            &x,
-            &mask,
-            &time_delta,
-            &seq_lengths,
-            n_new,
-            max_seq_len,
-            &self.weights,
-            self.config.layer_norm_eps,
-        );
-
         let num_durations = self.config.num_durations;
         let num_events = self.config.num_events;
+        let eps = self.config.layer_norm_eps;
 
-        let mut combined_logits: Vec<f32> = Vec::with_capacity(n_new * num_events * num_durations);
-        for i in 0..n_new {
-            for k in 0..num_events {
-                for t in 0..num_durations {
-                    let val = outputs
-                        .get(k)
-                        .and_then(|v| v.get(i * num_durations + t))
-                        .copied()
-                        .unwrap_or(0.0) as f32;
-                    combined_logits.push(val);
-                }
-            }
-        }
-
-        let hazards =
-            multinomial_hazard_normalization(&combined_logits, num_events, num_durations, n_new);
-
-        let survival: Vec<Vec<f64>> = (0..n_new)
-            .into_par_iter()
-            .map(|i| {
-                let mut surv = Vec::with_capacity(num_durations);
-                let mut cum_surv = 1.0;
-                for t in 0..num_durations {
-                    let mut total_haz = 0.0;
-                    for k in 0..num_events {
-                        let idx = i * num_events * num_durations + k * num_durations + t;
-                        total_haz += hazards[idx] as f64;
+        Ok(detach_gil(|| {
+            let hazards = predict_hazards_flat(
+                &x,
+                &mask,
+                &time_delta,
+                &seq_lengths,
+                n_new,
+                max_seq_len,
+                &self.weights,
+                num_events,
+                num_durations,
+                eps,
+            );
+            (0..n_new)
+                .into_par_iter()
+                .map(|i| {
+                    let mut surv = Vec::with_capacity(num_durations);
+                    let mut cum_surv = 1.0;
+                    let base = i * num_events * num_durations;
+                    for t in 0..num_durations {
+                        let mut total_haz = 0.0;
+                        for k in 0..num_events {
+                            total_haz += hazards[base + k * num_durations + t] as f64;
+                        }
+                        cum_surv *= 1.0 - total_haz.min(1.0);
+                        surv.push(cum_surv.max(0.0));
                     }
-                    cum_surv *= 1.0 - total_haz.min(1.0);
-                    surv.push(cum_surv.max(0.0));
-                }
-                surv
-            })
-            .collect();
-
-        Ok(survival)
+                    surv
+                })
+                .collect()
+        }))
     }
 
     #[pyo3(signature = (x, mask, time_delta, seq_lengths, n_new, max_seq_len, event_idx=0))]
@@ -451,17 +452,6 @@ impl Tracer {
         max_seq_len: usize,
         event_idx: usize,
     ) -> PyResult<Vec<Vec<f64>>> {
-        let outputs = predict_with_weights(
-            &x,
-            &mask,
-            &time_delta,
-            &seq_lengths,
-            n_new,
-            max_seq_len,
-            &self.weights,
-            self.config.layer_norm_eps,
-        );
-
         if event_idx >= self.weights.num_events {
             return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
                 "event_idx out of range",
@@ -470,50 +460,42 @@ impl Tracer {
 
         let num_durations = self.config.num_durations;
         let num_events = self.config.num_events;
+        let eps = self.config.layer_norm_eps;
 
-        let mut combined_logits: Vec<f32> = Vec::with_capacity(n_new * num_events * num_durations);
-        for i in 0..n_new {
-            for k in 0..num_events {
-                for t in 0..num_durations {
-                    let val = outputs
-                        .get(k)
-                        .and_then(|v| v.get(i * num_durations + t))
-                        .copied()
-                        .unwrap_or(0.0) as f32;
-                    combined_logits.push(val);
-                }
-            }
-        }
-
-        let hazards =
-            multinomial_hazard_normalization(&combined_logits, num_events, num_durations, n_new);
-
-        let cif: Vec<Vec<f64>> = (0..n_new)
-            .into_par_iter()
-            .map(|i| {
-                let mut overall_surv = vec![1.0; num_durations + 1];
-                for t in 0..num_durations {
-                    let mut total_haz = 0.0;
-                    for k in 0..num_events {
-                        let idx = i * num_events * num_durations + k * num_durations + t;
-                        total_haz += hazards[idx] as f64;
+        Ok(detach_gil(|| {
+            let hazards = predict_hazards_flat(
+                &x,
+                &mask,
+                &time_delta,
+                &seq_lengths,
+                n_new,
+                max_seq_len,
+                &self.weights,
+                num_events,
+                num_durations,
+                eps,
+            );
+            (0..n_new)
+                .into_par_iter()
+                .map(|i| {
+                    let base = i * num_events * num_durations;
+                    let mut overall_surv = 1.0;
+                    let mut cif_vec = Vec::with_capacity(num_durations);
+                    let mut cum_inc = 0.0;
+                    let hazard_start = base + event_idx * num_durations;
+                    for t in 0..num_durations {
+                        cum_inc += overall_surv * hazards[hazard_start + t] as f64;
+                        cif_vec.push(cum_inc);
+                        let mut total_haz = 0.0;
+                        for k in 0..num_events {
+                            total_haz += hazards[base + k * num_durations + t] as f64;
+                        }
+                        overall_surv *= 1.0 - total_haz.min(1.0);
                     }
-                    overall_surv[t + 1] = overall_surv[t] * (1.0 - total_haz.min(1.0));
-                }
-
-                let mut cif_vec = Vec::with_capacity(num_durations);
-                let mut cum_inc = 0.0;
-                let hazard_start = i * num_events * num_durations + event_idx * num_durations;
-                let hazard_end = hazard_start + num_durations;
-                for (t, &hazard) in hazards[hazard_start..hazard_end].iter().enumerate() {
-                    cum_inc += overall_surv[t] * hazard as f64;
-                    cif_vec.push(cum_inc);
-                }
-                cif_vec
-            })
-            .collect();
-
-        Ok(cif)
+                    cif_vec
+                })
+                .collect()
+        }))
     }
 
     #[pyo3(signature = (x, mask, time_delta, seq_lengths, n_new, max_seq_len))]
@@ -529,12 +511,12 @@ impl Tracer {
         let survival =
             self.predict_survival(x, mask, time_delta, seq_lengths, n_new, max_seq_len)?;
 
-        let risks: Vec<f64> = survival
-            .par_iter()
-            .map(|s| 1.0 - s.last().copied().unwrap_or(1.0))
-            .collect();
-
-        Ok(risks)
+        Ok(detach_gil(|| {
+            survival
+                .par_iter()
+                .map(|s| 1.0 - s.last().copied().unwrap_or(1.0))
+                .collect()
+        }))
     }
 
     #[getter]

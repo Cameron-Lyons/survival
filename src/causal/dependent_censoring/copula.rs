@@ -1,5 +1,3 @@
-
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[pyclass(module = "survival._survival", from_py_object)]
 
@@ -293,170 +291,218 @@ pub fn copula_censoring_model(
         ));
     }
 
-    let max_time = time.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let eval_times: Vec<f64> = (0..config.n_grid)
-        .map(|i| (i as f64 + 1.0) / config.n_grid as f64 * max_time)
-        .collect();
+    let config = config.clone();
 
-    let mut sorted_indices: Vec<usize> = (0..n).collect();
-    sorted_indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
+    Ok(crate::causal::detach_gil(move || {
+        let max_time = time.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let n_grid = config.n_grid;
+        let eval_times: Vec<f64> = (0..n_grid)
+            .map(|i| (i as f64 + 1.0) / n_grid as f64 * max_time)
+            .collect();
 
-    let marginal_survival_t = estimate_km(&time, &event, &eval_times);
-    let marginal_survival_c = estimate_km(&time, &censoring_indicator, &eval_times);
+        let mut sorted_indices: Vec<usize> = (0..n).collect();
+        sorted_indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
 
-    let mut theta = config.theta.unwrap_or(1.0);
-    let mut converged = false;
-    let mut n_iter = 0;
-    let mut prev_loglik = f64::NEG_INFINITY;
+        let marginal_survival_t =
+            estimate_km_presorted(&time, &event, &sorted_indices, &eval_times);
+        let marginal_survival_c =
+            estimate_km_presorted(&time, &censoring_indicator, &sorted_indices, &eval_times);
 
-    for iter in 0..config.max_iter {
-        n_iter = iter + 1;
-
-        let mut loglik = 0.0;
-        let mut gradient = 0.0;
-        let mut hessian = 0.0;
+        // Bin observations by eval_times grid cell once (O(n log n_grid)), collapsing the inner
+        // MLE loop from O(max_iter * n * n_grid) to O(max_iter * n_grid).
+        let mut cnt_ev = vec![0usize; n_grid];
+        let mut cnt_cens = vec![0usize; n_grid];
+        let mut cnt_other = vec![0usize; n_grid];
 
         for i in 0..n {
-            let t_i = time[i];
+            let idx = eval_times
+                .partition_point(|&t| t < time[i])
+                .min(n_grid.saturating_sub(1));
+            if event[i] == 1 && censoring_indicator[i] == 0 {
+                cnt_ev[idx] += 1;
+            } else if event[i] == 0 && censoring_indicator[i] == 1 {
+                cnt_cens[idx] += 1;
+            } else {
+                cnt_other[idx] += 1;
+            }
+        }
 
-            let idx_t = eval_times
-                .iter()
-                .position(|&t| t >= t_i)
-                .unwrap_or(config.n_grid - 1);
-            let idx_c = idx_t;
+        struct GridBin {
+            u: f64,
+            v: f64,
+            f_t: f64,
+            f_c: f64,
+            cnt_ev: f64,
+            cnt_cens: f64,
+            cnt_other: f64,
+            cnt_tot: f64,
+        }
 
-            let s_t = marginal_survival_t[idx_t].clamp(
+        let mut bins = Vec::with_capacity(n_grid);
+        for g in 0..n_grid {
+            let tot = cnt_ev[g] + cnt_cens[g] + cnt_other[g];
+            if tot == 0 {
+                continue;
+            }
+            let s_t = marginal_survival_t[g].clamp(
                 crate::constants::DIVISION_FLOOR,
                 1.0 - crate::constants::DIVISION_FLOOR,
             );
-            let s_c = marginal_survival_c[idx_c].clamp(
+            let s_c = marginal_survival_c[g].clamp(
                 crate::constants::DIVISION_FLOOR,
                 1.0 - crate::constants::DIVISION_FLOOR,
             );
-
-            let f_t = if idx_t > 0 {
-                (marginal_survival_t[idx_t - 1] - s_t).max(crate::constants::DIVISION_FLOOR)
+            let f_t = if g > 0 {
+                (marginal_survival_t[g - 1] - s_t).max(crate::constants::DIVISION_FLOOR)
             } else {
                 (1.0 - s_t).max(crate::constants::DIVISION_FLOOR)
             };
-
-            let f_c = if idx_c > 0 {
-                (marginal_survival_c[idx_c - 1] - s_c).max(crate::constants::DIVISION_FLOOR)
+            let f_c = if g > 0 {
+                (marginal_survival_c[g - 1] - s_c).max(crate::constants::DIVISION_FLOOR)
             } else {
                 (1.0 - s_c).max(crate::constants::DIVISION_FLOOR)
             };
+            bins.push(GridBin {
+                u: 1.0 - s_t,
+                v: 1.0 - s_c,
+                f_t,
+                f_c,
+                cnt_ev: cnt_ev[g] as f64,
+                cnt_cens: cnt_cens[g] as f64,
+                cnt_other: cnt_other[g] as f64,
+                cnt_tot: tot as f64,
+            });
+        }
 
-            let u = 1.0 - s_t;
-            let v = 1.0 - s_c;
+        let mut theta = config.theta.unwrap_or(1.0);
+        let mut converged = false;
+        let mut n_iter = 0;
+        let mut prev_loglik = f64::NEG_INFINITY;
+        let eps = 0.01;
+        let inv_2eps = 1.0 / (2.0 * eps);
+        let inv_eps2 = 1.0 / (eps * eps);
 
-            if event[i] == 1 && censoring_indicator[i] == 0 {
-                let c_density = copula_density(u, v, theta, &config.copula_type);
-                loglik += (f_t * c_density).max(1e-300).ln();
-            } else if event[i] == 0 && censoring_indicator[i] == 1 {
-                let c_density = copula_density(u, v, theta, &config.copula_type);
-                loglik += (f_c * c_density).max(1e-300).ln();
-            } else {
-                let c_cdf = copula_cdf(u, v, theta, &config.copula_type);
-                let joint_surv = 1.0 - u - v + c_cdf;
-                loglik += joint_surv.max(1e-300).ln();
+        for iter in 0..config.max_iter {
+            n_iter = iter + 1;
+
+            let mut loglik = 0.0;
+            let mut gradient = 0.0;
+            let mut hessian = 0.0;
+
+            for bin in &bins {
+                let c_curr = copula_density(bin.u, bin.v, theta, &config.copula_type);
+                if bin.cnt_ev > 0.0 {
+                    loglik += bin.cnt_ev * (bin.f_t * c_curr).max(1e-300).ln();
+                }
+                if bin.cnt_cens > 0.0 {
+                    loglik += bin.cnt_cens * (bin.f_c * c_curr).max(1e-300).ln();
+                }
+                if bin.cnt_other > 0.0 {
+                    let c_cdf = copula_cdf(bin.u, bin.v, theta, &config.copula_type);
+                    let joint_surv = 1.0 - bin.u - bin.v + c_cdf;
+                    loglik += bin.cnt_other * joint_surv.max(1e-300).ln();
+                }
+
+                if c_curr > crate::constants::DIVISION_FLOOR {
+                    let c_plus = copula_density(bin.u, bin.v, theta + eps, &config.copula_type);
+                    let c_minus = copula_density(bin.u, bin.v, theta - eps, &config.copula_type);
+                    let d1 = (c_plus - c_minus) * inv_2eps / c_curr;
+                    let d2 = ((c_plus - 2.0 * c_curr + c_minus) * inv_eps2) / c_curr - d1 * d1;
+                    gradient += bin.cnt_tot * d1;
+                    hessian += bin.cnt_tot * d2;
+                }
             }
 
-            let eps = 0.01;
-            let c_plus = copula_density(u, v, theta + eps, &config.copula_type);
-            let c_minus = copula_density(u, v, theta - eps, &config.copula_type);
-            let c_curr = copula_density(u, v, theta, &config.copula_type);
-
-            if c_curr > crate::constants::DIVISION_FLOOR {
-                gradient += (c_plus - c_minus) / (2.0 * eps * c_curr);
-                hessian += ((c_plus - 2.0 * c_curr + c_minus) / (eps * eps)) / c_curr
-                    - ((c_plus - c_minus) / (2.0 * eps * c_curr)).powi(2);
+            if hessian.abs() > crate::constants::DIVISION_FLOOR {
+                let update = gradient / (-hessian).max(crate::constants::DIVISION_FLOOR);
+                theta += 0.5 * update;
+                theta = match config.copula_type {
+                    CopulaType::Clayton => theta.clamp(0.01, 50.0),
+                    CopulaType::Frank => theta.clamp(-50.0, 50.0),
+                    CopulaType::Gumbel => theta.clamp(1.01, 50.0),
+                    CopulaType::Gaussian => theta.clamp(-0.99, 0.99),
+                    CopulaType::Independent => 0.0,
+                };
             }
+
+            if (loglik - prev_loglik).abs() < config.tol {
+                converged = true;
+                break;
+            }
+            prev_loglik = loglik;
         }
 
-        if hessian.abs() > crate::constants::DIVISION_FLOOR {
-            let update = gradient / (-hessian).max(crate::constants::DIVISION_FLOOR);
-            theta += 0.5 * update;
-            theta = match config.copula_type {
-                CopulaType::Clayton => theta.clamp(0.01, 50.0),
-                CopulaType::Frank => theta.clamp(-50.0, 50.0),
-                CopulaType::Gumbel => theta.clamp(1.01, 50.0),
-                CopulaType::Gaussian => theta.clamp(-0.99, 0.99),
-                CopulaType::Independent => 0.0,
-            };
-        }
+        let kendall_tau = kendall_tau_from_theta(theta, &config.copula_type);
 
-        if (loglik - prev_loglik).abs() < config.tol {
-            converged = true;
-            break;
-        }
-        prev_loglik = loglik;
-    }
-
-    let kendall_tau = kendall_tau_from_theta(theta, &config.copula_type);
-
-    let joint_survival: Vec<Vec<f64>> = eval_times
-        .iter()
-        .enumerate()
-        .map(|(i, _)| {
-            eval_times
-                .iter()
-                .enumerate()
-                .map(|(j, _)| {
-                    let u = 1.0 - marginal_survival_t[i];
+        let eval_row = |i: usize| {
+            let u = 1.0 - marginal_survival_t[i];
+            (0..n_grid)
+                .map(|j| {
                     let v = 1.0 - marginal_survival_c[j];
                     let c_cdf = copula_cdf(u, v, theta, &config.copula_type);
                     (1.0 - u - v + c_cdf).clamp(0.0, 1.0)
                 })
                 .collect()
-        })
-        .collect();
+        };
+        let joint_survival: Vec<Vec<f64>> = if n_grid >= 64 {
+            (0..n_grid).into_par_iter().map(eval_row).collect()
+        } else {
+            (0..n_grid).map(eval_row).collect()
+        };
 
-    let theta_se = 0.1;
-    let n_params = 1;
-    let aic = -2.0 * prev_loglik + 2.0 * n_params as f64;
+        let theta_se = 0.1;
+        let n_params = 1;
+        let aic = -2.0 * prev_loglik + 2.0 * n_params as f64;
 
-    Ok(CopulaCensoringResult {
-        theta,
-        theta_se,
-        kendall_tau,
-        marginal_survival_t,
-        marginal_survival_c,
-        joint_survival,
-        eval_times,
-        log_likelihood: prev_loglik,
-        aic,
-        n_iter,
-        converged,
-    })
+        CopulaCensoringResult {
+            theta,
+            theta_se,
+            kendall_tau,
+            marginal_survival_t,
+            marginal_survival_c,
+            joint_survival,
+            eval_times,
+            log_likelihood: prev_loglik,
+            aic,
+            n_iter,
+            converged,
+        }
+    }))
+}
+
+fn estimate_km_presorted(
+    time: &[f64],
+    event: &[i32],
+    sorted_indices: &[usize],
+    eval_times: &[f64],
+) -> Vec<f64> {
+    let n = sorted_indices.len();
+    let mut survival = 1.0;
+    let mut at_risk = n as f64;
+    let mut pos = 0usize;
+    let mut out = Vec::with_capacity(eval_times.len());
+
+    for &t in eval_times {
+        while pos < n {
+            let idx = sorted_indices[pos];
+            if time[idx] > t {
+                break;
+            }
+            if event[idx] == 1 {
+                survival *= 1.0 - 1.0 / at_risk;
+            }
+            at_risk -= 1.0;
+            pos += 1;
+        }
+        out.push(survival);
+    }
+
+    out
 }
 
 fn estimate_km(time: &[f64], event: &[i32], eval_times: &[f64]) -> Vec<f64> {
     let n = time.len();
     let mut sorted_indices: Vec<usize> = (0..n).collect();
     sorted_indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
-
-    let mut survival = 1.0;
-    let mut at_risk = n as f64;
-    let mut km_times = Vec::new();
-    let mut km_values = Vec::new();
-
-    km_times.push(0.0);
-    km_values.push(1.0);
-
-    for &i in &sorted_indices {
-        if event[i] == 1 {
-            survival *= 1.0 - 1.0 / at_risk;
-            km_times.push(time[i]);
-            km_values.push(survival);
-        }
-        at_risk -= 1.0;
-    }
-
-    eval_times
-        .iter()
-        .map(|&t| {
-            let idx = km_times.iter().rposition(|&kt| kt <= t).unwrap_or(0);
-            km_values[idx]
-        })
-        .collect()
+    estimate_km_presorted(time, event, &sorted_indices, eval_times)
 }

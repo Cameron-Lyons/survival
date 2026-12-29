@@ -206,6 +206,12 @@ pub(super) fn survreg7(
     shape: PenaltyShape,
     callback: &mut impl PenaltyCallback,
 ) -> SurvivalResult<Survreg7Fit> {
+    let owned_design = kernel.covariates.as_standard_layout();
+    let kernel = SurvregKernel {
+        covariates: owned_design.view(),
+        ..*kernel
+    };
+    let kernel = &kernel;
     let nf = frailty.map_or(0, |f| f.nf);
     let nvar = kernel.nvar();
     let nstrat = kernel.nstrat;

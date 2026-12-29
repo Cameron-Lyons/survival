@@ -1,6 +1,10 @@
+use std::collections::BTreeMap;
+
 use pyo3::prelude::*;
+use rayon::prelude::*;
 
 use crate::constants::normal_ci_bounds_95;
+use crate::missing::detach_if_python;
 
 type CoxEstimate = (Vec<f64>, Vec<f64>);
 type SensitivityResult = (f64, Vec<f64>, Vec<f64>);
@@ -89,147 +93,155 @@ pub fn pattern_mixture_model(
         ));
     }
 
-    let unique_patterns: Vec<i32> = {
-        let mut p: Vec<i32> = dropout_pattern.clone();
-        p.sort();
-        p.dedup();
-        p
-    };
-
-    let n_patterns = unique_patterns.len();
-    let mut pattern_coefficients = Vec::with_capacity(n_patterns);
-    let mut pattern_se = Vec::with_capacity(n_patterns);
-    let mut pattern_weights = Vec::with_capacity(n_patterns);
-    let mut pattern_sizes = Vec::with_capacity(n_patterns);
-
-    for &pattern in &unique_patterns {
-        let pattern_idx: Vec<usize> = (0..n_obs)
-            .filter(|&i| dropout_pattern[i] == pattern)
-            .collect();
-
-        let n_pattern = pattern_idx.len();
-        pattern_sizes.push(n_pattern);
-        pattern_weights.push(n_pattern as f64 / n_obs as f64);
-
-        if n_pattern < n_vars + 1 {
-            pattern_coefficients.push(vec![0.0; n_vars]);
-            pattern_se.push(vec![f64::INFINITY; n_vars]);
-            continue;
+    Ok(detach_if_python(move || {
+        let mut pattern_groups: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
+        for (i, &p) in dropout_pattern.iter().enumerate() {
+            pattern_groups.entry(p).or_default().push(i);
         }
 
-        let pattern_time: Vec<f64> = pattern_idx.iter().map(|&i| time[i]).collect();
-        let pattern_status: Vec<i32> = pattern_idx.iter().map(|&i| status[i]).collect();
-        let pattern_x: Vec<f64> = {
-            let mut result = Vec::with_capacity(pattern_idx.len() * n_vars);
-            for &i in &pattern_idx {
-                for j in 0..n_vars {
-                    result.push(x[i * n_vars + j]);
-                }
+        let groups: Vec<Vec<usize>> = pattern_groups.into_values().collect();
+        let n_patterns = groups.len();
+
+        let fit_group = |pattern_idx: &Vec<usize>| -> (usize, f64, Vec<f64>, Vec<f64>) {
+            let n_pattern = pattern_idx.len();
+            let weight = n_pattern as f64 / n_obs as f64;
+            if n_pattern < n_vars + 1 {
+                return (
+                    n_pattern,
+                    weight,
+                    vec![0.0; n_vars],
+                    vec![f64::INFINITY; n_vars],
+                );
             }
-            result
+
+            let pattern_time: Vec<f64> = pattern_idx.iter().map(|&i| time[i]).collect();
+            let pattern_status: Vec<i32> = pattern_idx.iter().map(|&i| status[i]).collect();
+            let mut pattern_x = Vec::with_capacity(n_pattern * n_vars);
+            for &i in pattern_idx {
+                pattern_x.extend_from_slice(&x[i * n_vars..(i + 1) * n_vars]);
+            }
+
+            let mut indices: Vec<usize> = (0..n_pattern).collect();
+            indices.sort_by(|&a, &b| pattern_time[b].total_cmp(&pattern_time[a]));
+
+            let (coef, se) =
+                fit_cox_pattern_indexed(&pattern_status, &pattern_x, &indices, n_pattern, n_vars);
+            (n_pattern, weight, coef, se)
         };
 
-        let (coef, se) = fit_cox_pattern(
-            &pattern_time,
-            &pattern_status,
-            &pattern_x,
-            n_pattern,
-            n_vars,
-        );
-        pattern_coefficients.push(coef);
-        pattern_se.push(se);
-    }
+        let fitted: Vec<(usize, f64, Vec<f64>, Vec<f64>)> = if n_patterns > 1 && n_obs >= 200 {
+            groups.par_iter().map(fit_group).collect()
+        } else {
+            groups.iter().map(fit_group).collect()
+        };
 
-    let mut averaged_coef = vec![0.0; n_vars];
-    for (coef, &weight) in pattern_coefficients.iter().zip(pattern_weights.iter()) {
-        for j in 0..n_vars {
-            averaged_coef[j] += coef[j] * weight;
+        let mut pattern_coefficients = Vec::with_capacity(n_patterns);
+        let mut pattern_se = Vec::with_capacity(n_patterns);
+        let mut pattern_weights = Vec::with_capacity(n_patterns);
+        let mut pattern_sizes = Vec::with_capacity(n_patterns);
+
+        for (size, weight, coef, se) in fitted {
+            pattern_sizes.push(size);
+            pattern_weights.push(weight);
+            pattern_coefficients.push(coef);
+            pattern_se.push(se);
         }
-    }
 
-    let mut averaged_var = vec![0.0; n_vars];
-    for (i, (coef, se)) in pattern_coefficients
-        .iter()
-        .zip(pattern_se.iter())
-        .enumerate()
-    {
-        let weight = pattern_weights[i];
-        for j in 0..n_vars {
-            let within_var = se[j].powi(2);
-            let between_var = (coef[j] - averaged_coef[j]).powi(2);
-            averaged_var[j] += weight * (within_var + between_var);
+        let mut averaged_coef = vec![0.0; n_vars];
+        for (coef, &weight) in pattern_coefficients.iter().zip(pattern_weights.iter()) {
+            for j in 0..n_vars {
+                averaged_coef[j] += coef[j] * weight;
+            }
         }
-    }
 
-    let averaged_se: Vec<f64> = averaged_var.iter().map(|&v| v.sqrt()).collect();
+        let mut averaged_var = vec![0.0; n_vars];
+        for (i, (coef, se)) in pattern_coefficients
+            .iter()
+            .zip(pattern_se.iter())
+            .enumerate()
+        {
+            let weight = pattern_weights[i];
+            for j in 0..n_vars {
+                let within_var = se[j] * se[j];
+                let diff = coef[j] - averaged_coef[j];
+                let between_var = diff * diff;
+                averaged_var[j] += weight * (within_var + between_var);
+            }
+        }
 
-    let (averaged_ci_lower, averaged_ci_upper) = normal_ci_bounds_95(&averaged_coef, &averaged_se);
+        let averaged_se: Vec<f64> = averaged_var.iter().map(|&v| v.sqrt()).collect();
+        let (averaged_ci_lower, averaged_ci_upper) =
+            normal_ci_bounds_95(&averaged_coef, &averaged_se);
 
-    Ok(PatternMixtureResult {
-        pattern_coefficients,
-        pattern_se,
-        pattern_weights,
-        averaged_coefficients: averaged_coef,
-        averaged_se,
-        averaged_ci_lower,
-        averaged_ci_upper,
-        n_patterns,
-        pattern_sizes,
-    })
+        PatternMixtureResult {
+            pattern_coefficients,
+            pattern_se,
+            pattern_weights,
+            averaged_coefficients: averaged_coef,
+            averaged_se,
+            averaged_ci_lower,
+            averaged_ci_upper,
+            n_patterns,
+            pattern_sizes,
+        }
+    }))
 }
 
-fn fit_cox_pattern(
-    time: &[f64],
+fn fit_cox_pattern_indexed(
     status: &[i32],
     x: &[f64],
+    indices: &[usize],
     n_obs: usize,
     n_vars: usize,
 ) -> CoxEstimate {
+    if !status.contains(&1) {
+        return (vec![0.0; n_vars], vec![f64::INFINITY; n_vars]);
+    }
+
     let mut beta = vec![0.0; n_vars];
     let max_iter = 25;
     let tol = 1e-6;
 
-    let mut indices: Vec<usize> = (0..n_obs).collect();
-    indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
-
-    let n_events: usize = status.iter().filter(|&&s| s == 1).count();
-    if n_events == 0 {
-        return (vec![0.0; n_vars], vec![f64::INFINITY; n_vars]);
-    }
+    let mut exp_eta = vec![0.0; n_obs];
+    let mut gradient = vec![0.0; n_vars];
+    let mut hessian_diag = vec![0.0; n_vars];
+    let mut weighted_x = vec![0.0; n_vars];
+    let mut weighted_x_sq = vec![0.0; n_vars];
 
     for _ in 0..max_iter {
-        let eta: Vec<f64> = (0..n_obs)
-            .map(|i| {
-                let mut e = 0.0;
-                for j in 0..n_vars {
-                    e += x[i * n_vars + j] * beta[j];
-                }
-                e.clamp(-500.0, 500.0)
-            })
-            .collect();
-
-        let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
-
-        let mut gradient = vec![0.0; n_vars];
-        let mut hessian_diag = vec![0.0; n_vars];
-
-        let mut risk_sum = 0.0;
-        let mut weighted_x = vec![0.0; n_vars];
-        let mut weighted_x_sq = vec![0.0; n_vars];
-
-        for &i in &indices {
-            risk_sum += exp_eta[i];
+        for i in 0..n_obs {
+            let row = &x[i * n_vars..(i + 1) * n_vars];
+            let mut e = 0.0;
             for j in 0..n_vars {
-                weighted_x[j] += exp_eta[i] * x[i * n_vars + j];
-                weighted_x_sq[j] += exp_eta[i] * x[i * n_vars + j].powi(2);
+                e += row[j] * beta[j];
+            }
+            exp_eta[i] = e.clamp(-500.0, 500.0).exp();
+        }
+
+        gradient.fill(0.0);
+        hessian_diag.fill(0.0);
+        weighted_x.fill(0.0);
+        weighted_x_sq.fill(0.0);
+        let mut risk_sum = 0.0;
+
+        for &i in indices {
+            let row = &x[i * n_vars..(i + 1) * n_vars];
+            let w = exp_eta[i];
+            risk_sum += w;
+            for j in 0..n_vars {
+                let xij = row[j];
+                let wx = w * xij;
+                weighted_x[j] += wx;
+                weighted_x_sq[j] += wx * xij;
             }
 
             if status[i] == 1 && risk_sum > 0.0 {
+                let inv_risk = 1.0 / risk_sum;
                 for j in 0..n_vars {
-                    let x_bar = weighted_x[j] / risk_sum;
-                    let x_sq_bar = weighted_x_sq[j] / risk_sum;
-                    gradient[j] += x[i * n_vars + j] - x_bar;
-                    hessian_diag[j] += x_sq_bar - x_bar.powi(2);
+                    let x_bar = weighted_x[j] * inv_risk;
+                    let x_sq_bar = weighted_x_sq[j] * inv_risk;
+                    gradient[j] += row[j] - x_bar;
+                    hessian_diag[j] += x_sq_bar - x_bar * x_bar;
                 }
             }
         }
@@ -248,56 +260,42 @@ fn fit_cox_pattern(
         }
     }
 
-    let se = compute_se(time, status, x, &beta, n_obs, n_vars);
-
-    (beta, se)
-}
-
-fn compute_se(
-    time: &[f64],
-    status: &[i32],
-    x: &[f64],
-    beta: &[f64],
-    n_obs: usize,
-    n_vars: usize,
-) -> Vec<f64> {
-    let mut indices: Vec<usize> = (0..n_obs).collect();
-    indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
-
-    let eta: Vec<f64> = (0..n_obs)
-        .map(|i| {
-            let mut e = 0.0;
-            for j in 0..n_vars {
-                e += x[i * n_vars + j] * beta[j];
-            }
-            e.clamp(-500.0, 500.0)
-        })
-        .collect();
-
-    let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
-
-    let mut info_diag = vec![0.0; n_vars];
-    let mut risk_sum = 0.0;
-    let mut weighted_x = vec![0.0; n_vars];
-    let mut weighted_x_sq = vec![0.0; n_vars];
-
-    for &i in &indices {
-        risk_sum += exp_eta[i];
+    for i in 0..n_obs {
+        let row = &x[i * n_vars..(i + 1) * n_vars];
+        let mut e = 0.0;
         for j in 0..n_vars {
-            weighted_x[j] += exp_eta[i] * x[i * n_vars + j];
-            weighted_x_sq[j] += exp_eta[i] * x[i * n_vars + j].powi(2);
+            e += row[j] * beta[j];
+        }
+        exp_eta[i] = e.clamp(-500.0, 500.0).exp();
+    }
+
+    hessian_diag.fill(0.0);
+    weighted_x.fill(0.0);
+    weighted_x_sq.fill(0.0);
+    let mut risk_sum = 0.0;
+
+    for &i in indices {
+        let row = &x[i * n_vars..(i + 1) * n_vars];
+        let w = exp_eta[i];
+        risk_sum += w;
+        for j in 0..n_vars {
+            let xij = row[j];
+            let wx = w * xij;
+            weighted_x[j] += wx;
+            weighted_x_sq[j] += wx * xij;
         }
 
         if status[i] == 1 && risk_sum > 0.0 {
+            let inv_risk = 1.0 / risk_sum;
             for j in 0..n_vars {
-                let x_bar = weighted_x[j] / risk_sum;
-                let x_sq_bar = weighted_x_sq[j] / risk_sum;
-                info_diag[j] += x_sq_bar - x_bar.powi(2);
+                let x_bar = weighted_x[j] * inv_risk;
+                let x_sq_bar = weighted_x_sq[j] * inv_risk;
+                hessian_diag[j] += x_sq_bar - x_bar * x_bar;
             }
         }
     }
 
-    info_diag
+    let se = hessian_diag
         .iter()
         .map(|&info| {
             if info > 1e-10 {
@@ -306,7 +304,9 @@ fn compute_se(
                 f64::INFINITY
             }
         })
-        .collect()
+        .collect();
+
+    (beta, se)
 }
 
 #[pyfunction]
@@ -330,53 +330,77 @@ pub fn sensitivity_analysis(
     delta_values: Vec<f64>,
     analysis_type: SensitivityAnalysisType,
 ) -> PyResult<Vec<SensitivityResult>> {
-    let mut results = Vec::with_capacity(delta_values.len());
+    Ok(detach_if_python(move || {
+        let mut indices: Vec<usize> = (0..n_obs).collect();
+        indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
 
-    for &delta in &delta_values {
-        let adjusted_result = match analysis_type {
-            SensitivityAnalysisType::DeltaAdjustment => {
-                delta_adjustment_model(&time, &status, &x, n_obs, n_vars, &dropout_pattern, delta)
-            }
-            SensitivityAnalysisType::TiltingModel => {
-                tilting_model(&time, &status, &x, n_obs, n_vars, &dropout_pattern, delta)
-            }
-            SensitivityAnalysisType::SelectionModel => {
-                selection_model(&time, &status, &x, n_obs, n_vars, &dropout_pattern, delta)
-            }
+        let eval_delta = |&delta: &f64| -> SensitivityResult {
+            let adjusted_result = match analysis_type {
+                SensitivityAnalysisType::DeltaAdjustment => delta_adjustment_model_indexed(
+                    &status,
+                    &x,
+                    &indices,
+                    n_obs,
+                    n_vars,
+                    &dropout_pattern,
+                    delta,
+                ),
+                SensitivityAnalysisType::TiltingModel => tilting_model_indexed(
+                    &status,
+                    &x,
+                    &indices,
+                    n_obs,
+                    n_vars,
+                    &dropout_pattern,
+                    delta,
+                ),
+                SensitivityAnalysisType::SelectionModel => selection_model_indexed(
+                    &status,
+                    &x,
+                    &indices,
+                    n_obs,
+                    n_vars,
+                    &dropout_pattern,
+                    delta,
+                ),
+            };
+            (delta, adjusted_result.0, adjusted_result.1)
         };
 
-        results.push((delta, adjusted_result.0, adjusted_result.1));
-    }
-
-    Ok(results)
+        if delta_values.len() > 1 && n_obs >= 200 {
+            delta_values.par_iter().map(eval_delta).collect()
+        } else {
+            delta_values.iter().map(eval_delta).collect()
+        }
+    }))
 }
 
-fn delta_adjustment_model(
-    time: &[f64],
+fn delta_adjustment_model_indexed(
     status: &[i32],
     x: &[f64],
+    indices: &[usize],
     n_obs: usize,
     n_vars: usize,
     dropout_pattern: &[i32],
     delta: f64,
 ) -> CoxEstimate {
     let mut adjusted_x = x.to_vec();
-
     for i in 0..n_obs {
         if dropout_pattern[i] > 0 {
-            for j in 0..n_vars {
-                adjusted_x[i * n_vars + j] += delta * dropout_pattern[i] as f64;
+            let shift = delta * dropout_pattern[i] as f64;
+            let row = &mut adjusted_x[i * n_vars..(i + 1) * n_vars];
+            for val in row.iter_mut() {
+                *val += shift;
             }
         }
     }
-
-    fit_cox_pattern(time, status, &adjusted_x, n_obs, n_vars)
+    fit_cox_pattern_indexed(status, &adjusted_x, indices, n_obs, n_vars)
 }
 
-fn tilting_model(
-    time: &[f64],
+fn tilting_model_indexed(
     status: &[i32],
     x: &[f64],
+    indices: &[usize],
     n_obs: usize,
     n_vars: usize,
     dropout_pattern: &[i32],
@@ -388,85 +412,86 @@ fn tilting_model(
         .collect();
 
     let total_weight: f64 = weights.iter().sum();
-    let normalized_weights: Vec<f64> = weights
-        .iter()
-        .map(|&w| w / total_weight * n_obs as f64)
-        .collect();
+    let scale = n_obs as f64 / total_weight;
+    let normalized_weights: Vec<f64> = weights.iter().map(|&w| w * scale).collect();
 
-    fit_weighted_cox(time, status, x, &normalized_weights, n_obs, n_vars)
+    fit_weighted_cox_indexed(status, x, &normalized_weights, indices, n_obs, n_vars)
 }
 
-fn selection_model(
-    time: &[f64],
+fn selection_model_indexed(
     status: &[i32],
     x: &[f64],
+    indices: &[usize],
     n_obs: usize,
     n_vars: usize,
     dropout_pattern: &[i32],
     selection_param: f64,
 ) -> CoxEstimate {
     let mut ipw_weights = vec![1.0; n_obs];
-
     for i in 0..n_obs {
         if dropout_pattern[i] > 0 {
-            let linear_pred: f64 = (0..n_vars).map(|j| x[i * n_vars + j]).sum();
+            let linear_pred: f64 = x[i * n_vars..(i + 1) * n_vars].iter().sum();
             let dropout_prob = 1.0 / (1.0 + (-selection_param * linear_pred).exp());
             ipw_weights[i] = 1.0 / dropout_prob.max(0.01);
         }
     }
 
-    fit_weighted_cox(time, status, x, &ipw_weights, n_obs, n_vars)
+    fit_weighted_cox_indexed(status, x, &ipw_weights, indices, n_obs, n_vars)
 }
 
-fn fit_weighted_cox(
-    time: &[f64],
+fn fit_weighted_cox_indexed(
     status: &[i32],
     x: &[f64],
     weights: &[f64],
+    indices: &[usize],
     n_obs: usize,
     n_vars: usize,
 ) -> CoxEstimate {
     let mut beta = vec![0.0; n_vars];
     let max_iter = 25;
     let tol = 1e-6;
-    let mut hessian_diag = vec![0.0; n_vars];
 
-    let mut indices: Vec<usize> = (0..n_obs).collect();
-    indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
+    let mut exp_eta = vec![0.0; n_obs];
+    let mut gradient = vec![0.0; n_vars];
+    let mut hessian_diag = vec![0.0; n_vars];
+    let mut weighted_x = vec![0.0; n_vars];
+    let mut weighted_x_sq = vec![0.0; n_vars];
 
     for _ in 0..max_iter {
-        let eta: Vec<f64> = (0..n_obs)
-            .map(|i| {
-                let mut e = 0.0;
-                for j in 0..n_vars {
-                    e += x[i * n_vars + j] * beta[j];
-                }
-                e.clamp(-500.0, 500.0)
-            })
-            .collect();
-
-        let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
-
-        let mut gradient = vec![0.0; n_vars];
-        hessian_diag = vec![0.0; n_vars];
-
-        let mut risk_sum = 0.0;
-        let mut weighted_x = vec![0.0; n_vars];
-        let mut weighted_x_sq = vec![0.0; n_vars];
-
-        for &i in &indices {
-            risk_sum += weights[i] * exp_eta[i];
+        for i in 0..n_obs {
+            let row = &x[i * n_vars..(i + 1) * n_vars];
+            let mut e = 0.0;
             for j in 0..n_vars {
-                weighted_x[j] += weights[i] * exp_eta[i] * x[i * n_vars + j];
-                weighted_x_sq[j] += weights[i] * exp_eta[i] * x[i * n_vars + j].powi(2);
+                e += row[j] * beta[j];
+            }
+            exp_eta[i] = e.clamp(-500.0, 500.0).exp();
+        }
+
+        gradient.fill(0.0);
+        hessian_diag.fill(0.0);
+        weighted_x.fill(0.0);
+        weighted_x_sq.fill(0.0);
+        let mut risk_sum = 0.0;
+
+        for &i in indices {
+            let row = &x[i * n_vars..(i + 1) * n_vars];
+            let wi = weights[i];
+            let we = wi * exp_eta[i];
+            risk_sum += we;
+            for j in 0..n_vars {
+                let xij = row[j];
+                let wex = we * xij;
+                weighted_x[j] += wex;
+                weighted_x_sq[j] += wex * xij;
             }
 
             if status[i] == 1 && risk_sum > 0.0 {
+                let inv_risk = 1.0 / risk_sum;
                 for j in 0..n_vars {
-                    let x_bar = weighted_x[j] / risk_sum;
-                    let x_sq_bar = weighted_x_sq[j] / risk_sum;
-                    gradient[j] += weights[i] * (x[i * n_vars + j] - x_bar);
-                    hessian_diag[j] += weights[i] * (x_sq_bar - x_bar.powi(2));
+                    let x_bar = weighted_x[j] * inv_risk;
+                    let x_sq_bar = weighted_x_sq[j] * inv_risk;
+                    gradient[j] += wi * (row[j] - x_bar);
+                    hessian_diag[j] += wi * (x_sq_bar - x_bar * x_bar);
                 }
             }
         }
@@ -518,35 +543,48 @@ pub fn tipping_point_analysis(
         ));
     }
 
-    let delta_step = (delta_range.1 - delta_range.0) / n_steps as f64;
+    Ok(detach_if_python(move || {
+        let mut indices: Vec<usize> = (0..n_obs).collect();
+        indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
 
-    let mut prev_coef = None;
-    let mut prev_delta = None;
+        let delta_step = (delta_range.1 - delta_range.0) / n_steps as f64;
+        let mut adjusted_x = vec![0.0; x.len()];
+        let mut prev_coef = None;
+        let mut prev_delta = None;
 
-    for i in 0..=n_steps {
-        let delta = delta_range.0 + i as f64 * delta_step;
-
-        let (coef, _) =
-            delta_adjustment_model(&time, &status, &x, n_obs, n_vars, &dropout_pattern, delta);
-
-        let current_coef = coef[coef_index];
-
-        if let Some(prev) = prev_coef
-            && ((prev < target_value && current_coef >= target_value)
-                || (prev > target_value && current_coef <= target_value))
-        {
-            let frac = (target_value - prev) / (current_coef - prev);
-            if let Some(prev_delta) = prev_delta {
-                let tipping_delta = prev_delta + frac * delta_step;
-                return Ok(Some(tipping_delta));
+        for i in 0..=n_steps {
+            let delta = delta_range.0 + i as f64 * delta_step;
+            adjusted_x.copy_from_slice(&x);
+            for row_idx in 0..n_obs {
+                if dropout_pattern[row_idx] > 0 {
+                    let shift = delta * dropout_pattern[row_idx] as f64;
+                    let row = &mut adjusted_x[row_idx * n_vars..(row_idx + 1) * n_vars];
+                    for val in row.iter_mut() {
+                        *val += shift;
+                    }
+                }
             }
+
+            let (coef, _) = fit_cox_pattern_indexed(&status, &adjusted_x, &indices, n_obs, n_vars);
+            let current_coef = coef[coef_index];
+
+            if let Some(prev) = prev_coef
+                && ((prev < target_value && current_coef >= target_value)
+                    || (prev > target_value && current_coef <= target_value))
+            {
+                let frac = (target_value - prev) / (current_coef - prev);
+                if let Some(prev_delta) = prev_delta {
+                    let tipping_delta = prev_delta + frac * delta_step;
+                    return Some(tipping_delta);
+                }
+            }
+
+            prev_coef = Some(current_coef);
+            prev_delta = Some(delta);
         }
 
-        prev_coef = Some(current_coef);
-        prev_delta = Some(delta);
-    }
-
-    Ok(None)
+        None
+    }))
 }
 
 #[cfg(test)]

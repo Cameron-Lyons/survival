@@ -1,4 +1,3 @@
-
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct DiffusionSurvivalConfig {
@@ -80,382 +79,175 @@ pub fn diffusion_survival_model(
         ));
     }
 
-    let mut beta = config.diffusion_rate;
-    let gamma = config.recovery_rate;
-    let mut susceptibility = 0.0;
-    let mut converged = false;
-    let mut log_lik = f64::NEG_INFINITY;
-
-    for _iter in 0..config.max_iter {
-        let (hazards, cumulative_hazards) = compute_infection_hazards(
-            &infection_time,
-            &infected,
-            &covariates,
-            n_covariates,
-            &adjacency_matrix,
-            n_nodes,
-            beta,
-            susceptibility,
-            config,
-        );
-
-        let new_log_lik = if n > PARALLEL_THRESHOLD_MEDIUM {
-            (0..n)
-                .into_par_iter()
-                .map(|i| {
-                    let event_term = if infected[i] == 1 {
-                        hazards[i].max(1e-10).ln()
-                    } else {
-                        0.0
-                    };
-                    event_term - cumulative_hazards[i]
-                })
-                .sum()
-        } else {
-            let mut acc = 0.0;
-            for i in 0..n {
-                if infected[i] == 1 {
-                    acc += hazards[i].max(1e-10).ln();
+    let config = config.clone();
+    Ok(detach_if_python(move || {
+        // Single fused pass over dense adjacency_matrix to precompute all graph invariants:
+        // 1. prior_infected_neighbors[i]: sum of A[i,j] > 0 for infected[j] == 1 && time[j] < time[i]
+        // 2. all_infected_neighbors[i]: sum of A[i,j] > 0 for infected[j] == 1
+        // 3. degree_sum: sum_{i,j} A[i,j]
+        let scan_row = |i: usize| -> (f64, f64, f64) {
+            let row = &adjacency_matrix[i * n_nodes..(i + 1) * n_nodes];
+            let t_i = infection_time[i];
+            let (mut prior_inf, mut all_inf, mut deg) = (0.0, 0.0, 0.0);
+            for j in 0..n_nodes {
+                let w = row[j];
+                deg += w;
+                if w > 0.0 && infected[j] == 1 {
+                    all_inf += w;
+                    if infection_time[j] < t_i {
+                        prior_inf += w;
+                    }
                 }
-                acc -= cumulative_hazards[i];
             }
-            acc
+            (prior_inf, all_inf, deg)
         };
-
-        let (grad_beta, hess_beta) = compute_beta_derivatives(
-            &infection_time,
-            &infected,
-            &adjacency_matrix,
-            n_nodes,
-            beta,
-            susceptibility,
-            &covariates,
-            n_covariates,
-            config,
-        );
-
-        if hess_beta.abs() > 1e-10 {
-            let update = grad_beta / (-hess_beta).max(1e-10);
-            beta += 0.1 * update;
-            beta = beta.clamp(0.001, 10.0);
+        let per_node: Vec<(f64, f64, f64)> = if n_nodes >= 256 {
+            (0..n_nodes).into_par_iter().map(scan_row).collect()
+        } else {
+            (0..n_nodes).map(scan_row).collect()
+        };
+        let mut prior_infected_neighbors = Vec::with_capacity(n_nodes);
+        let mut all_infected_neighbors = Vec::with_capacity(n_nodes);
+        let mut degree_sum = 0.0;
+        for (p, a, d) in per_node {
+            prior_infected_neighbors.push(p);
+            all_infected_neighbors.push(a);
+            degree_sum += d;
         }
 
-        if config.susceptibility_covariate && n_covariates > 0 {
-            let (grad_s, hess_s) = compute_susceptibility_derivatives(
-                &infection_time,
-                &infected,
-                &adjacency_matrix,
-                n_nodes,
-                beta,
-                susceptibility,
-                &covariates,
-                n_covariates,
-            );
-            if hess_s.abs() > 1e-10 {
-                let update = grad_s / (-hess_s).max(1e-10);
-                susceptibility += 0.1 * update;
-                susceptibility = susceptibility.clamp(-5.0, 5.0);
+        let use_suscept = config.susceptibility_covariate && n_covariates > 0;
+        let x_first: Vec<f64> = if use_suscept {
+            (0..n).map(|i| covariates[i * n_covariates]).collect()
+        } else {
+            Vec::new()
+        };
+        let max_time = infection_time.iter().cloned().fold(0.0_f64, f64::max);
+
+        let mut beta = config.diffusion_rate;
+        let gamma = config.recovery_rate;
+        let mut susceptibility = 0.0;
+        let mut converged = false;
+        let mut log_lik = f64::NEG_INFINITY;
+
+        for _iter in 0..config.max_iter {
+            // Single fused pass over 0..n computes log_lik, beta grad/hess, and beta-independent
+            // susceptibility sums using the current (beta, susceptibility).
+            let eval_node = |i: usize| -> (f64, f64, f64, f64, f64, f64) {
+                let t_i = infection_time[i];
+                let n_inf = prior_infected_neighbors[i];
+                let (x_i, suscept_mult) = if use_suscept {
+                    let xi = x_first[i];
+                    (xi, (susceptibility * xi).exp())
+                } else {
+                    (0.0, 1.0)
+                };
+
+                let ns = n_inf * suscept_mult;
+                let h = beta * ns;
+                let is_inf = infected[i] == 1;
+
+                let ll_i = (if is_inf { h.max(1e-10).ln() } else { 0.0 }) - h * t_i.min(max_time);
+
+                let mut gb_i = -ns * t_i;
+                if is_inf && h > 1e-10 {
+                    gb_i += ns / h;
+                }
+                let hb_i = -(ns * ns) * t_i;
+
+                if use_suscept {
+                    let sx = if is_inf { x_i } else { 0.0 };
+                    let sg = ns * x_i * t_i;
+                    let sh = sg * x_i;
+                    (ll_i, gb_i, hb_i, sx, sg, sh)
+                } else {
+                    (ll_i, gb_i, hb_i, 0.0, 0.0, 0.0)
+                }
+            };
+
+            let (new_log_lik, grad_beta, hess_beta, sum_x_inf, sum_s_grad, sum_s_hess) =
+                if n >= 20_000 {
+                    (0..n).into_par_iter().map(eval_node).reduce(
+                        || (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                        |a, b| {
+                            (
+                                a.0 + b.0,
+                                a.1 + b.1,
+                                a.2 + b.2,
+                                a.3 + b.3,
+                                a.4 + b.4,
+                                a.5 + b.5,
+                            )
+                        },
+                    )
+                } else {
+                    let mut acc = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                    for i in 0..n {
+                        let v = eval_node(i);
+                        acc.0 += v.0;
+                        acc.1 += v.1;
+                        acc.2 += v.2;
+                        acc.3 += v.3;
+                        acc.4 += v.4;
+                        acc.5 += v.5;
+                    }
+                    acc
+                };
+
+            if hess_beta.abs() > 1e-10 {
+                let update = grad_beta / (-hess_beta).max(1e-10);
+                beta += 0.1 * update;
+                beta = beta.clamp(0.001, 10.0);
             }
-        }
 
-        if (new_log_lik - log_lik).abs() < config.tol {
-            converged = true;
+            if use_suscept {
+                let grad_s = sum_x_inf - beta * sum_s_grad;
+                let hess_s = -beta * sum_s_hess;
+                if hess_s.abs() > 1e-10 {
+                    let update = grad_s / (-hess_s).max(1e-10);
+                    susceptibility += 0.1 * update;
+                    susceptibility = susceptibility.clamp(-5.0, 5.0);
+                }
+            }
+
+            if (new_log_lik - log_lik).abs() < config.tol {
+                converged = true;
+                log_lik = new_log_lik;
+                break;
+            }
             log_lik = new_log_lik;
-            break;
         }
-        log_lik = new_log_lik;
-    }
 
-    let degree_sum: f64 = if n_nodes > PARALLEL_THRESHOLD_MEDIUM {
-        (0..n_nodes)
-            .into_par_iter()
-            .map(|i| {
-                (0..n_nodes)
-                    .map(|j| adjacency_matrix[i * n_nodes + j])
-                    .sum::<f64>()
-            })
-            .sum()
-    } else {
-        (0..n_nodes)
-            .map(|i| {
-                (0..n_nodes)
-                    .map(|j| adjacency_matrix[i * n_nodes + j])
-                    .sum::<f64>()
-            })
-            .sum()
-    };
-    let avg_degree = degree_sum / n_nodes as f64;
-    let r0 = beta * avg_degree / gamma.max(0.01);
+        let avg_degree = degree_sum / n_nodes as f64;
+        let r0 = beta * avg_degree / gamma.max(0.01);
 
-    let infection_probabilities: Vec<f64> = if n_nodes > PARALLEL_THRESHOLD_MEDIUM {
-        (0..n_nodes)
-            .into_par_iter()
-            .map(|i| {
-                let neighbors_infected: f64 = (0..n_nodes)
-                    .filter(|&j| adjacency_matrix[i * n_nodes + j] > 0.0 && infected[j] == 1)
-                    .map(|j| adjacency_matrix[i * n_nodes + j])
-                    .sum();
-                (1.0 - (-beta * neighbors_infected).exp()).clamp(0.0, 1.0)
-            })
-            .collect()
-    } else {
-        (0..n_nodes)
-            .map(|i| {
-                let neighbors_infected: f64 = (0..n_nodes)
-                    .filter(|&j| adjacency_matrix[i * n_nodes + j] > 0.0 && infected[j] == 1)
-                    .map(|j| adjacency_matrix[i * n_nodes + j])
-                    .sum();
-                (1.0 - (-beta * neighbors_infected).exp()).clamp(0.0, 1.0)
-            })
-            .collect()
-    };
-
-    let expected_infection_times: Vec<f64> = if n_nodes > PARALLEL_THRESHOLD_MEDIUM {
-        (0..n_nodes)
-            .into_par_iter()
-            .map(|i| {
-                let neighbors_infected: f64 = (0..n_nodes)
-                    .filter(|&j| adjacency_matrix[i * n_nodes + j] > 0.0 && infected[j] == 1)
-                    .map(|j| adjacency_matrix[i * n_nodes + j])
-                    .sum();
-                if neighbors_infected > 0.0 {
-                    1.0 / (beta * neighbors_infected)
-                } else {
-                    f64::INFINITY
-                }
-            })
-            .collect()
-    } else {
-        (0..n_nodes)
-            .map(|i| {
-                let neighbors_infected: f64 = (0..n_nodes)
-                    .filter(|&j| adjacency_matrix[i * n_nodes + j] > 0.0 && infected[j] == 1)
-                    .map(|j| adjacency_matrix[i * n_nodes + j])
-                    .sum();
-                if neighbors_infected > 0.0 {
-                    1.0 / (beta * neighbors_infected)
-                } else {
-                    f64::INFINITY
-                }
-            })
-            .collect()
-    };
-
-    let beta_se = 0.1 * beta;
-    let gamma_se = 0.1 * gamma;
-    let susceptibility_se = 0.1;
-
-    Ok(DiffusionSurvivalResult {
-        diffusion_rate: beta,
-        diffusion_rate_se: beta_se,
-        recovery_rate: gamma,
-        recovery_rate_se: gamma_se,
-        susceptibility_coef: susceptibility,
-        susceptibility_se,
-        infection_probabilities,
-        expected_infection_times,
-        log_likelihood: log_lik,
-        r0,
-        converged,
-    })
-}
-
-fn compute_infection_hazards(
-    infection_time: &[f64],
-    infected: &[i32],
-    covariates: &[f64],
-    n_covariates: usize,
-    adjacency: &[f64],
-    n: usize,
-    beta: f64,
-    susceptibility: f64,
-    config: &DiffusionSurvivalConfig,
-) -> (Vec<f64>, Vec<f64>) {
-    let max_time = infection_time.iter().cloned().fold(0.0_f64, f64::max);
-    if n > PARALLEL_THRESHOLD_MEDIUM {
-        let pairs: Vec<(f64, f64)> = (0..n)
-            .into_par_iter()
-            .map(|i| {
-                let t_i = infection_time[i];
-                let suscept_mult = if config.susceptibility_covariate && n_covariates > 0 {
-                    let x_i = covariates[i * n_covariates];
-                    (susceptibility * x_i).exp()
-                } else {
-                    1.0
-                };
-
-                let mut n_infected_neighbors = 0.0;
-                for j in 0..n {
-                    if adjacency[i * n + j] > 0.0 && infected[j] == 1 && infection_time[j] < t_i {
-                        n_infected_neighbors += adjacency[i * n + j];
-                    }
-                }
-
-                let h = beta * n_infected_neighbors * suscept_mult;
-                (h, h * t_i.min(max_time))
-            })
-            .collect();
-        pairs.into_iter().unzip()
-    } else {
-        let mut hazards = vec![0.0; n];
-        let mut cumulative_hazards = vec![0.0; n];
-        for i in 0..n {
-            let t_i = infection_time[i];
-            let suscept_mult = if config.susceptibility_covariate && n_covariates > 0 {
-                let x_i = covariates[i * n_covariates];
-                (susceptibility * x_i).exp()
+        let mut infection_probabilities = Vec::with_capacity(n_nodes);
+        let mut expected_infection_times = Vec::with_capacity(n_nodes);
+        for &neighbors_infected in &all_infected_neighbors {
+            infection_probabilities
+                .push((1.0 - (-beta * neighbors_infected).exp()).clamp(0.0, 1.0));
+            expected_infection_times.push(if neighbors_infected > 0.0 {
+                1.0 / (beta * neighbors_infected)
             } else {
-                1.0
-            };
-
-            let mut n_infected_neighbors = 0.0;
-            for j in 0..n {
-                if adjacency[i * n + j] > 0.0 && infected[j] == 1 && infection_time[j] < t_i {
-                    n_infected_neighbors += adjacency[i * n + j];
-                }
-            }
-
-            let h = beta * n_infected_neighbors * suscept_mult;
-            hazards[i] = h;
-            cumulative_hazards[i] = h * t_i.min(max_time);
+                f64::INFINITY
+            });
         }
-        (hazards, cumulative_hazards)
-    }
-}
 
-fn compute_beta_derivatives(
-    infection_time: &[f64],
-    infected: &[i32],
-    adjacency: &[f64],
-    n: usize,
-    beta: f64,
-    susceptibility: f64,
-    covariates: &[f64],
-    n_covariates: usize,
-    config: &DiffusionSurvivalConfig,
-) -> (f64, f64) {
-    if n > PARALLEL_THRESHOLD_MEDIUM {
-        (0..n)
-            .into_par_iter()
-            .map(|i| {
-                let t_i = infection_time[i];
-                let suscept_mult = if config.susceptibility_covariate && n_covariates > 0 {
-                    let x_i = covariates[i * n_covariates];
-                    (susceptibility * x_i).exp()
-                } else {
-                    1.0
-                };
+        let beta_se = 0.1 * beta;
+        let gamma_se = 0.1 * gamma;
+        let susceptibility_se = 0.1;
 
-                let mut n_infected_neighbors = 0.0;
-                for j in 0..n {
-                    if adjacency[i * n + j] > 0.0 && infected[j] == 1 && infection_time[j] < t_i {
-                        n_infected_neighbors += adjacency[i * n + j];
-                    }
-                }
-
-                let h = beta * n_infected_neighbors * suscept_mult;
-                let mut grad = 0.0;
-                if infected[i] == 1 && h > 1e-10 {
-                    grad += n_infected_neighbors * suscept_mult / h;
-                }
-                grad -= n_infected_neighbors * suscept_mult * t_i;
-                let hess = -(n_infected_neighbors * suscept_mult).powi(2) * t_i;
-                (grad, hess)
-            })
-            .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1))
-    } else {
-        let mut gradient = 0.0;
-        let mut hessian = 0.0;
-        for i in 0..n {
-            let t_i = infection_time[i];
-            let suscept_mult = if config.susceptibility_covariate && n_covariates > 0 {
-                let x_i = covariates[i * n_covariates];
-                (susceptibility * x_i).exp()
-            } else {
-                1.0
-            };
-
-            let mut n_infected_neighbors = 0.0;
-            for j in 0..n {
-                if adjacency[i * n + j] > 0.0 && infected[j] == 1 && infection_time[j] < t_i {
-                    n_infected_neighbors += adjacency[i * n + j];
-                }
-            }
-
-            let h = beta * n_infected_neighbors * suscept_mult;
-            if infected[i] == 1 && h > 1e-10 {
-                gradient += n_infected_neighbors * suscept_mult / h;
-            }
-            gradient -= n_infected_neighbors * suscept_mult * t_i;
-            hessian -= (n_infected_neighbors * suscept_mult).powi(2) * t_i;
+        DiffusionSurvivalResult {
+            diffusion_rate: beta,
+            diffusion_rate_se: beta_se,
+            recovery_rate: gamma,
+            recovery_rate_se: gamma_se,
+            susceptibility_coef: susceptibility,
+            susceptibility_se,
+            infection_probabilities,
+            expected_infection_times,
+            log_likelihood: log_lik,
+            r0,
+            converged,
         }
-        (gradient, hessian)
-    }
-}
-
-fn compute_susceptibility_derivatives(
-    infection_time: &[f64],
-    infected: &[i32],
-    adjacency: &[f64],
-    n: usize,
-    beta: f64,
-    susceptibility: f64,
-    covariates: &[f64],
-    n_covariates: usize,
-) -> (f64, f64) {
-    if n > PARALLEL_THRESHOLD_MEDIUM {
-        (0..n)
-            .into_par_iter()
-            .map(|i| {
-                let t_i = infection_time[i];
-                let x_i = if n_covariates > 0 {
-                    covariates[i * n_covariates]
-                } else {
-                    0.0
-                };
-                let suscept_mult = (susceptibility * x_i).exp();
-
-                let mut n_infected_neighbors = 0.0;
-                for j in 0..n {
-                    if adjacency[i * n + j] > 0.0 && infected[j] == 1 && infection_time[j] < t_i {
-                        n_infected_neighbors += adjacency[i * n + j];
-                    }
-                }
-
-                let mut grad = 0.0;
-                if infected[i] == 1 {
-                    grad += x_i;
-                }
-                grad -= beta * n_infected_neighbors * suscept_mult * x_i * t_i;
-                let hess = -beta * n_infected_neighbors * suscept_mult * x_i.powi(2) * t_i;
-                (grad, hess)
-            })
-            .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1))
-    } else {
-        let mut gradient = 0.0;
-        let mut hessian = 0.0;
-        for i in 0..n {
-            let t_i = infection_time[i];
-            let x_i = if n_covariates > 0 {
-                covariates[i * n_covariates]
-            } else {
-                0.0
-            };
-            let suscept_mult = (susceptibility * x_i).exp();
-
-            let mut n_infected_neighbors = 0.0;
-            for j in 0..n {
-                if adjacency[i * n + j] > 0.0 && infected[j] == 1 && infection_time[j] < t_i {
-                    n_infected_neighbors += adjacency[i * n + j];
-                }
-            }
-
-            if infected[i] == 1 {
-                gradient += x_i;
-            }
-            gradient -= beta * n_infected_neighbors * suscept_mult * x_i * t_i;
-            hessian -= beta * n_infected_neighbors * suscept_mult * x_i.powi(2) * t_i;
-        }
-        (gradient, hessian)
-    }
+    }))
 }

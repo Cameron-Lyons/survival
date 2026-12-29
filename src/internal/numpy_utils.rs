@@ -1,6 +1,8 @@
+use std::mem::MaybeUninit;
 use std::ops::Deref;
 
-use ndarray::{Array2, Array3};
+use ndarray::{Array2, Array3, ArrayView2};
+use rayon::prelude::*;
 
 use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::validation::{ValidationError, validate_matrix_shape};
@@ -52,6 +54,82 @@ vector_newtype!(FloatRows, Vec<f64>);
 vector_newtype!(IntVec, i32);
 vector_newtype!(BoolVec, bool);
 
+const TRANSPOSE_TILE: usize = 16;
+const PARALLEL_TRANSPOSE_CELLS: usize = 1_048_576;
+
+fn transpose_cols_strip(cols: &[&[f64]], i0: usize, out_strip: &mut [MaybeUninit<f64>]) {
+    let p = cols.len();
+    let rows = out_strip.len() / p;
+    let mut tile = [[MaybeUninit::<f64>::uninit(); TRANSPOSE_TILE]; TRANSPOSE_TILE];
+    let mut j0 = 0;
+    while j0 < p {
+        let width = (p - j0).min(TRANSPOSE_TILE);
+        for c in 0..width {
+            let col_slice = &cols[j0 + c][i0..i0 + rows];
+            for (r, &val) in col_slice.iter().enumerate() {
+                tile[r][c].write(val);
+            }
+        }
+        for r in 0..rows {
+            out_strip[r * p + j0..r * p + j0 + width].copy_from_slice(&tile[r][..width]);
+        }
+        j0 += TRANSPOSE_TILE;
+    }
+}
+
+fn transpose_cols_to_row_major(cols: &[&[f64]], n: usize) -> Vec<f64> {
+    let p = cols.len();
+    if n == 0 || p == 0 {
+        return Vec::new();
+    }
+    if p == 1 {
+        return cols[0].to_vec();
+    }
+    let total = n * p;
+    let mut out: Vec<f64> = Vec::with_capacity(total);
+    let dst = &mut out.spare_capacity_mut()[..total];
+    let strip_elems = TRANSPOSE_TILE * p;
+    if total >= PARALLEL_TRANSPOSE_CELLS && n >= 2 * TRANSPOSE_TILE {
+        dst.par_chunks_mut(strip_elems)
+            .enumerate()
+            .for_each(|(strip_idx, out_strip)| {
+                transpose_cols_strip(cols, strip_idx * TRANSPOSE_TILE, out_strip);
+            });
+    } else {
+        for (strip_idx, out_strip) in dst.chunks_mut(strip_elems).enumerate() {
+            transpose_cols_strip(cols, strip_idx * TRANSPOSE_TILE, out_strip);
+        }
+    }
+    // SAFETY: every strip wrote all `rows * p` entries covering `0..total`.
+    unsafe { out.set_len(total) };
+    out
+}
+
+pub(crate) fn copy_view_2d_to_row_major(view: ArrayView2<'_, f64>) -> Vec<f64> {
+    let (n, p) = view.dim();
+    if n == 0 || p == 0 {
+        return Vec::new();
+    }
+    if let Some(slice) = view.as_slice() {
+        return slice.to_vec();
+    }
+    let strides = view.strides();
+    if strides[1] == 1 {
+        let mut out = Vec::with_capacity(n * p);
+        for row in view.rows() {
+            out.extend_from_slice(row.as_slice().expect("unit column stride"));
+        }
+        return out;
+    }
+    if strides[0] == 1 {
+        let cols: Vec<&[f64]> = (0..p)
+            .map(|j| view.column(j).to_slice().expect("unit row stride"))
+            .collect();
+        return transpose_cols_to_row_major(&cols, n);
+    }
+    view.iter().copied().collect()
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FloatMatrix(Array2<f64>);
 
@@ -60,11 +138,31 @@ impl FloatMatrix {
         if values.is_standard_layout() {
             Self(values)
         } else {
-            let (n, p) = values.dim();
-            Self(
-                Array2::from_shape_vec((n, p), values.iter().copied().collect())
-                    .expect("row-major copy of an (n, p) array has n * p entries"),
-            )
+            Self::from_view(values.view())
+        }
+    }
+
+    pub(crate) fn from_view(view: ArrayView2<'_, f64>) -> Self {
+        let (n, p) = view.dim();
+        let flat = copy_view_2d_to_row_major(view);
+        Self(
+            Array2::from_shape_vec((n, p), flat)
+                .expect("row-major copy of an (n, p) array has n * p entries"),
+        )
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn into_flat(self) -> Vec<f64> {
+        let (n, p) = self.0.dim();
+        if n == 0 || p == 0 {
+            return Vec::new();
+        }
+        let (vec, offset) = self.0.into_raw_vec_and_offset();
+        if offset == Some(0) && vec.len() == n * p {
+            vec
+        } else {
+            let start = offset.unwrap_or(0);
+            vec[start..start + n * p].to_vec()
         }
     }
 
@@ -209,10 +307,12 @@ mod python {
     use pyo3::Borrowed;
     use pyo3::exceptions::{PyTypeError, PyValueError};
     use pyo3::prelude::*;
-    use pyo3::types::{PyDict, PyFloat, PyList, PyTuple};
+    use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyTuple};
     use std::convert::Infallible;
 
-    use super::{BoolVec, FloatArray3, FloatMatrix, FloatRows, FloatVec, IntVec};
+    use super::{
+        BoolVec, FloatArray3, FloatMatrix, FloatRows, FloatVec, IntVec, copy_view_2d_to_row_major,
+    };
 
     fn type_error(obj: &Bound<'_, PyAny>, expected: &str, detail: Option<PyErr>) -> PyErr {
         let type_name = obj
@@ -301,6 +401,83 @@ mod python {
         })
     }
 
+    fn read_1d_map<T: Element + Copy, U, F>(
+        array: &Bound<'_, PyArray1<T>>,
+        mut f: F,
+    ) -> PyResult<Vec<U>>
+    where
+        F: FnMut(T) -> U,
+    {
+        if array.is_empty() {
+            return Ok(Vec::new());
+        }
+        let array = aligned_array(array)?;
+        let view = array.readonly();
+        Ok(match view.as_slice() {
+            Ok(slice) => slice.iter().copied().map(f).collect(),
+            Err(_) => view.as_array().iter().copied().map(&mut f).collect(),
+        })
+    }
+
+    fn try_read_1d_map<T: Element + Copy, U, F>(
+        array: &Bound<'_, PyArray1<T>>,
+        mut f: F,
+    ) -> PyResult<Vec<U>>
+    where
+        F: FnMut(usize, T) -> PyResult<U>,
+    {
+        if array.is_empty() {
+            return Ok(Vec::new());
+        }
+        let array = aligned_array(array)?;
+        let view = array.readonly();
+        let mut out = Vec::with_capacity(array.len());
+        match view.as_slice() {
+            Ok(slice) => {
+                for (index, &value) in slice.iter().enumerate() {
+                    out.push(f(index, value)?);
+                }
+            }
+            Err(_) => {
+                for (index, &value) in view.as_array().iter().enumerate() {
+                    out.push(f(index, value)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read raw 1-byte boolean storage without forming a Rust `&[bool]` view
+    /// (NumPy bool arrays can contain non-0/1 byte values like 2 or 255).
+    fn read_1d_bool_bytes<U, F>(array: &Bound<'_, PyArray1<bool>>, mut f: F) -> Vec<U>
+    where
+        F: FnMut(bool) -> U,
+    {
+        let untyped = array.as_untyped();
+        let len = untyped.shape()[0];
+        if len == 0 {
+            return Vec::new();
+        }
+        let stride = untyped.strides()[0];
+        // SAFETY: `untyped` is a live NumPy `PyArrayObject` borrowed under the GIL,
+        // so `as_array_ptr()` yields a non-null, aligned header whose `data` pointer is readable.
+        let ptr = unsafe { (*untyped.as_array_ptr()).data as *const u8 };
+        if stride == 1 {
+            // SAFETY: u8 has alignment 1 and every byte pattern is valid; `ptr`
+            // points to `len` contiguous bytes owned by `array` while the GIL is held.
+            let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+            slice.iter().map(|&b| f(b != 0)).collect()
+        } else {
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                // SAFETY: `i * stride` stays within NumPy's validated array storage.
+                let byte = unsafe { *ptr.offset(i as isize * stride) };
+                out.push(f(byte != 0));
+            }
+            out
+        }
+    }
+
     fn wrong_ndim(obj: &Bound<'_, PyAny>, expected: &str, ndim: usize) -> PyErr {
         type_error(
             obj,
@@ -309,9 +486,20 @@ mod python {
         )
     }
 
+    macro_rules! dispatch_1d {
+        ($obj:expr; map: [$($mty:ty => $mf:expr),* $(,)?]; try_map: [$($tty:ty => $tf:expr),* $(,)?]) => {
+            $(if let Ok(a) = $obj.cast::<PyArray1<$mty>>() { return read_1d_map(a, $mf); })*
+            $(if let Ok(a) = $obj.cast::<PyArray1<$tty>>() { return try_read_1d_map(a, $tf); })*
+        };
+    }
+
     fn float_values(obj: &Bound<'_, PyAny>, expected: &str) -> PyResult<Vec<f64>> {
         if let Ok(array) = obj.cast::<PyArray1<f64>>() {
             return read_1d(array);
+        }
+        dispatch_1d!(obj; map: [f32 => f64::from, i64 => |v| v as f64, i32 => f64::from, u8 => f64::from]; try_map: []);
+        if let Ok(array) = obj.cast::<PyArray1<bool>>() {
+            return Ok(read_1d_bool_bytes(array, |b| if b { 1.0 } else { 0.0 }));
         }
         if is_plain_sequence(obj) {
             return obj
@@ -325,74 +513,92 @@ mod python {
         }
     }
 
-    fn narrow_i64(obj: &Bound<'_, PyAny>, values: Vec<i64>) -> PyResult<Vec<i32>> {
-        values
-            .into_iter()
-            .enumerate()
-            .map(|(index, value)| {
-                i32::try_from(value).map_err(|_| {
-                    type_error(
-                        obj,
-                        "an int32 array",
-                        Some(PyValueError::new_err(format!(
-                            "value {value} at index {index} is out of range"
-                        ))),
-                    )
-                })
-            })
-            .collect()
+    #[inline]
+    fn narrow_i64_elem(obj: &Bound<'_, PyAny>, index: usize, value: i64) -> PyResult<i32> {
+        i32::try_from(value).map_err(|_| {
+            type_error(
+                obj,
+                "an int32 array",
+                Some(PyValueError::new_err(format!(
+                    "value {value} at index {index} is out of range"
+                ))),
+            )
+        })
     }
 
-    fn integral_f64(obj: &Bound<'_, PyAny>, values: Vec<f64>) -> PyResult<Vec<i32>> {
-        values
-            .into_iter()
-            .enumerate()
-            .map(|(index, value)| {
-                if value.fract() == 0.0
-                    && value >= f64::from(i32::MIN)
-                    && value <= f64::from(i32::MAX)
-                {
-                    Ok(value as i32)
-                } else {
-                    Err(type_error(
-                        obj,
-                        "an int32 array",
-                        Some(PyValueError::new_err(format!(
-                            "value {value} at index {index} is not an int32"
-                        ))),
-                    ))
-                }
-            })
-            .collect()
+    #[inline]
+    fn integral_f64_elem(obj: &Bound<'_, PyAny>, index: usize, value: f64) -> PyResult<i32> {
+        if value.fract() == 0.0 && value >= f64::from(i32::MIN) && value <= f64::from(i32::MAX) {
+            Ok(value as i32)
+        } else {
+            Err(type_error(
+                obj,
+                "an int32 array",
+                Some(PyValueError::new_err(format!(
+                    "value {value} at index {index} is not an int32"
+                ))),
+            ))
+        }
+    }
+
+    #[inline]
+    fn bool_from_i32_elem(obj: &Bound<'_, PyAny>, index: usize, value: i32) -> PyResult<bool> {
+        match value {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(type_error(
+                obj,
+                "a boolean array",
+                Some(PyValueError::new_err(format!(
+                    "value {other} at index {index} is not 0 or 1"
+                ))),
+            )),
+        }
     }
 
     fn int_values(obj: &Bound<'_, PyAny>) -> PyResult<Vec<i32>> {
         if let Ok(array) = obj.cast::<PyArray1<i32>>() {
             return read_1d(array);
         }
-        if let Ok(array) = obj.cast::<PyArray1<i64>>() {
-            return narrow_i64(obj, read_1d(array)?);
+        if let Ok(array) = obj.cast::<PyArray1<bool>>() {
+            return Ok(read_1d_bool_bytes(array, i32::from));
         }
-        if obj.cast::<PyArray1<bool>>().is_ok() {
-            let converted = asarray::<i32>(obj)?;
-            return read_1d(converted.cast::<PyArray1<i32>>()?);
-        }
+        dispatch_1d!(obj;
+            map: [u8 => i32::from, i8 => i32::from, u16 => i32::from, i16 => i32::from];
+            try_map: [
+                i64 => |i, v| narrow_i64_elem(obj, i, v),
+                f64 => |i, v| integral_f64_elem(obj, i, v),
+                f32 => |i, v| integral_f64_elem(obj, i, f64::from(v)),
+            ]
+        );
         if is_plain_sequence(obj)
             && let Ok(values) = obj.extract::<Vec<i64>>()
         {
-            return narrow_i64(obj, values);
+            return values
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| narrow_i64_elem(obj, i, v))
+                .collect();
         }
-        integral_f64(obj, float_values(obj, "an int32 array")?)
+        float_values(obj, "an int32 array")?
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| integral_f64_elem(obj, i, v))
+            .collect()
     }
 
     fn bool_values(obj: &Bound<'_, PyAny>) -> PyResult<Vec<bool>> {
-        if obj.cast::<PyArray1<bool>>().is_ok() {
-            let converted = asarray::<u8>(obj)?;
-            return Ok(read_1d(converted.cast::<PyArray1<u8>>()?)?
-                .into_iter()
-                .map(|value| value != 0)
-                .collect());
+        if let Ok(array) = obj.cast::<PyArray1<bool>>() {
+            return Ok(read_1d_bool_bytes(array, |b| b));
         }
+        dispatch_1d!(obj;
+            map: [];
+            try_map: [
+                i32 => |i, v| bool_from_i32_elem(obj, i, v),
+                i64 => |i, v| bool_from_i32_elem(obj, i, narrow_i64_elem(obj, i, v)?),
+                f64 => |i, v| bool_from_i32_elem(obj, i, integral_f64_elem(obj, i, v)?),
+            ]
+        );
         if is_plain_sequence(obj)
             && let Ok(values) = obj.extract::<Vec<bool>>()
         {
@@ -401,32 +607,19 @@ mod python {
         int_values(obj)?
             .into_iter()
             .enumerate()
-            .map(|(index, value)| match value {
-                0 => Ok(false),
-                1 => Ok(true),
-                other => Err(type_error(
-                    obj,
-                    "a boolean array",
-                    Some(PyValueError::new_err(format!(
-                        "value {other} at index {index} is not 0 or 1"
-                    ))),
-                )),
-            })
+            .map(|(index, value)| bool_from_i32_elem(obj, index, value))
             .collect()
     }
 
     fn read_2d(array: &Bound<'_, PyArray2<f64>>) -> PyResult<Array2<f64>> {
-        let array = aligned_array(array)?;
         let shape = array.shape();
         let (n, p) = (shape[0], shape[1]);
         if array.is_empty() {
             return Ok(Array2::zeros((n, p)));
         }
+        let array = aligned_array(array)?;
         let view = array.readonly();
-        let flat = match view.as_slice() {
-            Ok(slice) if array.is_c_contiguous() => slice.to_vec(),
-            _ => view.as_array().iter().copied().collect(),
-        };
+        let flat = copy_view_2d_to_row_major(view.as_array());
         Ok(Array2::from_shape_vec((n, p), flat).expect("(n, p) view yields n * p entries"))
     }
 
@@ -626,7 +819,20 @@ mod python {
             .map_err(|err| PyValueError::new_err(format!("3-dimensional float array: {err}")))
     }
 
-    fn plain_matrix(obj: &Bound<'_, PyAny>) -> Option<FloatMatrix> {
+    #[inline]
+    fn extract_exact_float_or_int(value: &Bound<'_, PyAny>) -> Option<f64> {
+        if value.is_exact_instance_of::<PyFloat>() {
+            return Some(value.cast::<PyFloat>().ok()?.value());
+        }
+        if value.is_exact_instance_of::<PyInt>() {
+            return value.extract::<f64>().ok();
+        }
+        None
+    }
+
+    pub(super) fn try_plain_matrix_parts(
+        obj: &Bound<'_, PyAny>,
+    ) -> Option<(Vec<f64>, usize, usize)> {
         let exact_sequence = |value: &Bound<'_, PyAny>| {
             value.is_exact_instance_of::<PyList>() || value.is_exact_instance_of::<PyTuple>()
         };
@@ -644,38 +850,66 @@ mod python {
             first.len().ok()?
         };
         let mut values = Vec::with_capacity(nrow.checked_mul(ncol)?);
-        for row in obj.try_iter().ok()? {
-            let row = row.ok()?;
+        let mut push_row = |row: Bound<'_, PyAny>| -> Option<()> {
             if !exact_sequence(&row) || row.len().ok()? != ncol {
                 return None;
             }
             if let Ok(row) = row.cast::<PyList>() {
                 for value in row.iter() {
-                    values.push(value.cast::<PyFloat>().ok()?.value());
+                    values.push(extract_exact_float_or_int(&value)?);
                 }
             } else {
                 for value in row.cast::<PyTuple>().ok()?.iter() {
-                    values.push(value.cast::<PyFloat>().ok()?.value());
+                    values.push(extract_exact_float_or_int(&value)?);
                 }
             }
+            Some(())
+        };
+        if let Ok(list) = obj.cast::<PyList>() {
+            for row in list.iter() {
+                push_row(row)?;
+            }
+        } else {
+            for row in obj.cast::<PyTuple>().ok()?.iter() {
+                push_row(row)?;
+            }
         }
+        Some((values, nrow, ncol))
+    }
+
+    fn plain_matrix(obj: &Bound<'_, PyAny>) -> Option<FloatMatrix> {
+        let (values, nrow, ncol) = try_plain_matrix_parts(obj)?;
         Array2::from_shape_vec((nrow, ncol), values)
             .ok()
             .map(FloatMatrix)
     }
 
     fn read_rows(array: &Bound<'_, PyArray2<f64>>) -> PyResult<FloatRows> {
-        let array = aligned_array(array)?;
+        let shape = array.shape();
+        let (n, p) = (shape[0], shape[1]);
         if array.is_empty() {
-            return Ok(FloatRows(vec![Vec::new(); array.shape()[0]]));
+            return Ok(FloatRows(vec![Vec::new(); n]));
         }
+        let array = aligned_array(array)?;
         let view = array.readonly();
+        let arr = view.as_array();
+        if let Some(slice) = arr.as_slice() {
+            return Ok(FloatRows(
+                slice.chunks_exact(p).map(<[f64]>::to_vec).collect(),
+            ));
+        }
+        if arr.strides()[0] == 1 {
+            if p == 1 {
+                let col = arr.column(0).to_slice().expect("unit row stride");
+                return Ok(FloatRows(col.iter().map(|&v| vec![v]).collect()));
+            }
+            let flat = copy_view_2d_to_row_major(arr);
+            return Ok(FloatRows(
+                flat.chunks_exact(p).map(<[f64]>::to_vec).collect(),
+            ));
+        }
         Ok(FloatRows(
-            view.as_array()
-                .rows()
-                .into_iter()
-                .map(|row| row.to_vec())
-                .collect(),
+            arr.rows().into_iter().map(|row| row.to_vec()).collect(),
         ))
     }
 
@@ -875,6 +1109,35 @@ pub(crate) fn extract_optional_vec_f64(
     obj.map(extract_vec_f64).transpose()
 }
 
+#[cfg(feature = "python")]
+pub(crate) fn extract_opt_vec_f64(
+    obj: &pyo3::Bound<'_, pyo3::PyAny>,
+) -> pyo3::PyResult<Option<Vec<f64>>> {
+    if obj.is_none() {
+        Ok(None)
+    } else {
+        extract_vec_f64(obj).map(Some)
+    }
+}
+
+#[cfg(feature = "python")]
+pub(crate) fn extract_opt_vec_i32(
+    obj: &pyo3::Bound<'_, pyo3::PyAny>,
+) -> pyo3::PyResult<Option<Vec<i32>>> {
+    if obj.is_none() {
+        Ok(None)
+    } else {
+        extract_vec_i32(obj).map(Some)
+    }
+}
+
+#[cfg(feature = "python")]
+pub(crate) fn try_plain_matrix_flat(
+    obj: &pyo3::Bound<'_, pyo3::PyAny>,
+) -> Option<(Vec<f64>, usize, usize)> {
+    python::try_plain_matrix_parts(obj)
+}
+
 /// Build a read-only NumPy view of `array` whose lifetime is tied to `owner`.
 ///
 /// # Safety
@@ -975,6 +1238,44 @@ mod tests {
         assert_eq!(inner, vec![1.0, 2.0]);
         assert_eq!(IntVec(vec![1, 2]).into_inner(), vec![1, 2]);
         assert_eq!(&*BoolVec(vec![true]), &[true]);
+    }
+
+    #[test]
+    fn copy_view_2d_to_row_major_handles_fortran_and_strided_layouts() {
+        use ndarray::{ShapeBuilder, s};
+
+        for &n in &[1, 7, 16, 17, 37] {
+            for &p in &[1, 2, 3, 4, 5, 8, 9, 16, 17, 33] {
+                let data: Vec<f64> = (0..n * p).map(|k| k as f64 + 0.25).collect();
+                let f_arr = Array2::from_shape_vec((n, p).f(), data).unwrap();
+                let expected: Vec<f64> = f_arr.iter().copied().collect();
+                assert_eq!(
+                    copy_view_2d_to_row_major(f_arr.view()),
+                    expected,
+                    "F-order ({n}, {p})"
+                );
+
+                if p >= 4 {
+                    let unit_row_stride = f_arr.slice(s![.., ..;2]);
+                    let expected_urs: Vec<f64> = unit_row_stride.iter().copied().collect();
+                    assert_eq!(
+                        copy_view_2d_to_row_major(unit_row_stride),
+                        expected_urs,
+                        "unit-row-stride ({n}, {p})"
+                    );
+                }
+                if n >= 4 {
+                    let c_arr = Array2::from_shape_vec((n, p), expected.clone()).unwrap();
+                    let unit_col_stride = c_arr.slice(s![..;2, ..]);
+                    let expected_ucs: Vec<f64> = unit_col_stride.iter().copied().collect();
+                    assert_eq!(
+                        copy_view_2d_to_row_major(unit_col_stride),
+                        expected_ucs,
+                        "unit-col-stride ({n}, {p})"
+                    );
+                }
+            }
+        }
     }
 }
 

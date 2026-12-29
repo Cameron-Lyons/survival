@@ -1,4 +1,3 @@
-
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct StackingConfig {
@@ -92,66 +91,43 @@ pub fn stacking_survival(
         ));
     }
 
-    let seed = config.seed.unwrap_or(crate::constants::DEFAULT_RANDOM_SEED);
-    let folds = create_cv_folds(n, config.n_folds, seed);
+    Ok(detach_gil(|| {
+        let seed = config.seed.unwrap_or(crate::constants::DEFAULT_RANDOM_SEED);
+        let folds = create_cv_folds(n, config.n_folds, seed);
+        let oof_predictions = compute_oof_scaled_predictions(&base_predictions, &folds, n);
 
-    let mut oof_predictions: Vec<Vec<f64>> = vec![vec![0.0; n]; n_models];
+        let meta_coefficients = fit_base_cox_cols(&time, &event, &oof_predictions, 0.01, 100);
 
-    for test_indices in &folds {
-        let train_indices: Vec<usize> = (0..n).filter(|i| !test_indices.contains(i)).collect();
-        oof_predictions
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(m, model_oof_predictions)| {
-                let train_sum: f64 = train_indices.iter().map(|&i| base_predictions[m][i]).sum();
-                let train_mean = if train_indices.is_empty() {
-                    1.0
-                } else {
-                    train_sum / train_indices.len() as f64
-                };
-
-                for &test_i in test_indices {
-                    model_oof_predictions[test_i] =
-                        base_predictions[m][test_i] / train_mean.max(1e-10);
+        let mut stacked_predictions = vec![0.0; n];
+        for (m, &b) in meta_coefficients.iter().enumerate() {
+            if b != 0.0 {
+                let col = &oof_predictions[m];
+                for (dst, &x) in stacked_predictions.iter_mut().zip(col.iter()) {
+                    *dst += x * b;
                 }
-            });
-    }
+            }
+        }
+        for v in &mut stacked_predictions {
+            *v = v.exp();
+        }
 
-    let meta_features: Vec<Vec<f64>> = (0..n)
-        .into_par_iter()
-        .map(|i| (0..n_models).map(|m| oof_predictions[m][i]).collect())
-        .collect();
+        let c_index = compute_c_index(&time, &event, &stacked_predictions);
 
-    let train_indices: Vec<usize> = (0..n).collect();
-    let meta_coefficients = fit_base_cox(&time, &event, &meta_features, &train_indices, 0.01, 100);
+        let total_abs: f64 = meta_coefficients.iter().map(|&c| c.abs()).sum();
+        let base_model_importance: Vec<f64> = if total_abs > 0.0 {
+            meta_coefficients
+                .iter()
+                .map(|&c| c.abs() / total_abs)
+                .collect()
+        } else {
+            vec![1.0 / n_models as f64; n_models]
+        };
 
-    let stacked_predictions: Vec<f64> = meta_features
-        .iter()
-        .map(|x| {
-            x.iter()
-                .zip(meta_coefficients.iter())
-                .map(|(&xi, &bi)| xi * bi)
-                .sum::<f64>()
-                .exp()
-        })
-        .collect();
-
-    let c_index = compute_c_index(&time, &event, &stacked_predictions);
-
-    let total_abs: f64 = meta_coefficients.iter().map(|&c| c.abs()).sum();
-    let base_model_importance: Vec<f64> = if total_abs > 0.0 {
-        meta_coefficients
-            .iter()
-            .map(|&c| c.abs() / total_abs)
-            .collect()
-    } else {
-        vec![1.0 / n_models as f64; n_models]
-    };
-
-    Ok(StackingResult {
-        meta_coefficients,
-        stacked_predictions,
-        c_index,
-        base_model_importance,
-    })
+        StackingResult {
+            meta_coefficients,
+            stacked_predictions,
+            c_index,
+            base_model_importance,
+        }
+    }))
 }

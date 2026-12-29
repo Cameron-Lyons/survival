@@ -31,6 +31,7 @@ pub(super) struct PredictionDesign<'a> {
 pub(super) struct SurvivalAtTimes<'a> {
     curves: &'a CachedCurves,
     rows_by_stratum: Vec<Vec<usize>>,
+    single_stratum: bool,
     log_risk: PredictionRisks,
     risk: Vec<f64>,
     /// The log-scale curves, when a risk or baseline would lose range when
@@ -41,6 +42,35 @@ pub(super) struct SurvivalAtTimes<'a> {
 impl SurvivalAtTimes<'_> {
     /// Writes the survival of every row at time `at` into `out`.
     pub fn fill(&self, at: f64, out: &mut [f64]) {
+        if self.single_stratum {
+            let curve = &self.curves[0];
+            let index = find_interval(&curve.time, at, false);
+            if index == 0 {
+                out.fill(1.0);
+                return;
+            }
+            let cumhaz = curve.cumhaz[index - 1];
+            let baseline = (-cumhaz).exp();
+            match self.logs {
+                Some(logs) => {
+                    let log_cum = logs[0].log_cumulative[index - 1];
+                    for (row, dst) in out.iter_mut().enumerate() {
+                        *dst = (-log_cum.exp_at_scale(self.log_risk.scale(row))).exp();
+                    }
+                }
+                None if baseline == 0.0 && cumhaz.is_finite() => {
+                    for (dst, &r) in out.iter_mut().zip(&self.risk) {
+                        *dst = (-cumhaz * r).exp();
+                    }
+                }
+                None => {
+                    for (dst, &r) in out.iter_mut().zip(&self.risk) {
+                        *dst = baseline.powf(r);
+                    }
+                }
+            }
+            return;
+        }
         for (position, (curve, rows)) in self.curves.iter().zip(&self.rows_by_stratum).enumerate() {
             if rows.is_empty() {
                 continue;
@@ -54,16 +84,23 @@ impl SurvivalAtTimes<'_> {
             }
             let cumhaz = curve.cumhaz[index - 1];
             let baseline = (-cumhaz).exp();
-            for &row in rows {
-                out[row] = match self.logs {
-                    Some(logs) => (-logs[position].log_cumulative[index - 1]
-                        .exp_at_scale(self.log_risk.scale(row)))
-                    .exp(),
-                    None if baseline == 0.0 && cumhaz.is_finite() => {
-                        (-cumhaz * self.risk[row]).exp()
+            match self.logs {
+                Some(logs) => {
+                    let log_cum = logs[position].log_cumulative[index - 1];
+                    for &row in rows {
+                        out[row] = (-log_cum.exp_at_scale(self.log_risk.scale(row))).exp();
                     }
-                    None => baseline.powf(self.risk[row]),
-                };
+                }
+                None if baseline == 0.0 && cumhaz.is_finite() => {
+                    for &row in rows {
+                        out[row] = (-cumhaz * self.risk[row]).exp();
+                    }
+                }
+                None => {
+                    for &row in rows {
+                        out[row] = baseline.powf(self.risk[row]);
+                    }
+                }
             }
         }
     }
@@ -114,7 +151,14 @@ impl CoxPHFit {
         }
         let kp_risks = (survtype == CoxSurvType::KalbfleischPrentice).then(|| log_risk.clone());
         let mut risk = log_risk;
-        risk.iter_mut().for_each(|lp| *lp = lp.exp());
+        if risk.len() >= 8192 {
+            risk.par_chunks_mut(4096)
+                .for_each(crate::internal::simd::exp_slice);
+        } else if risk.len() >= 256 {
+            crate::internal::simd::exp_slice(&mut risk);
+        } else {
+            risk.iter_mut().for_each(|lp| *lp = lp.exp());
+        }
         let data = AgsurvData {
             start: self.entry.as_deref(),
             stop: &self.time,
@@ -124,46 +168,66 @@ impl CoxPHFit {
             weights: &self.weights,
             risk: &risk,
         };
-        let mut curves = Vec::with_capacity(self.sorted.bounds.len());
-        let mut kp_logs = if kp_risks.is_some() {
-            Vec::with_capacity(self.sorted.bounds.len())
-        } else {
-            Vec::new()
-        };
-        for &(start, end) in &self.sorted.bounds {
-            let rows = &self.sorted.order[start..end];
-            let kept: Vec<usize>;
-            let rows = if let Some(t0) = start_time {
-                kept = rows
-                    .iter()
-                    .copied()
-                    .filter(|&i| self.time[i] >= t0)
-                    .collect();
-                &kept
-            } else {
-                rows
+        let n_strata = self.sorted.bounds.len();
+        let eval_stratum =
+            |&(start, end): &(usize, usize)| {
+                let rows = &self.sorted.order[start..end];
+                let kept: Vec<usize>;
+                let rows = if let Some(t0) = start_time {
+                    kept = rows
+                        .iter()
+                        .copied()
+                        .filter(|&i| self.time[i] >= t0)
+                        .collect();
+                    &kept
+                } else {
+                    rows
+                };
+                if let Some(log_risk) = &kp_risks {
+                    Ok(agsurv_rows_log_kp(&data, rows, log_risk)?
+                        .map(|(curve, inc)| (curve, Some(inc))))
+                } else {
+                    Ok(agsurv_rows_checked(&data, rows, survtype, survtype)?
+                        .map(|curve| (curve, None)))
+                }
             };
-            if let Some(log_risk) = &kp_risks {
-                let Some((curve, increments)) = agsurv_rows_log_kp(&data, rows, log_risk)? else {
+        let maybe_curves: Vec<Option<_>> = if n_strata >= 2 && self.n >= 16_384 {
+            self.sorted
+                .bounds
+                .par_iter()
+                .map(eval_stratum)
+                .collect::<SurvivalResult<Vec<_>>>()?
+        } else {
+            let mut out = Vec::with_capacity(n_strata);
+            for bound in &self.sorted.bounds {
+                let item = eval_stratum(bound)?;
+                if item.is_none() {
                     return self.compute_log_curves(
                         survtype,
                         start_time,
                         &self.training_risk_scales(&origins),
                         &origins,
                     );
-                };
-                curves.push(curve);
-                kp_logs.push(increments);
-            } else {
-                let Some(curve) = agsurv_rows_checked(&data, rows, survtype, survtype)? else {
-                    return self.compute_log_curves(
-                        survtype,
-                        start_time,
-                        &self.training_risk_scales(&origins),
-                        &origins,
-                    );
-                };
-                curves.push(curve);
+                }
+                out.push(item);
+            }
+            out
+        };
+        if maybe_curves.iter().any(Option::is_none) {
+            return self.compute_log_curves(
+                survtype,
+                start_time,
+                &self.training_risk_scales(&origins),
+                &origins,
+            );
+        }
+        let mut curves = Vec::with_capacity(n_strata);
+        let mut kp_logs = Vec::with_capacity(if kp_risks.is_some() { n_strata } else { 0 });
+        for item in maybe_curves {
+            let (curve, inc) = item.expect("checked Some");
+            curves.push(curve);
+            if let Some(inc) = inc {
+                kp_logs.push(inc);
             }
         }
         Ok(if kp_risks.is_some() {
@@ -215,8 +279,19 @@ impl CoxPHFit {
         offset: Option<&[f64]>,
     ) -> (Array2<f64>, PredictionRisks) {
         let mut centered = x.to_owned();
-        for (col, &mean) in self.means.iter().enumerate() {
-            centered.column_mut(col).mapv_inplace(|value| value - mean);
+        if let Some(flat) = centered.as_slice_mut() {
+            let nvar = self.means.len();
+            if nvar > 0 {
+                for row in flat.chunks_exact_mut(nvar) {
+                    for (value, &mean) in row.iter_mut().zip(&self.means) {
+                        *value -= mean;
+                    }
+                }
+            }
+        } else {
+            for (col, &mean) in self.means.iter().enumerate() {
+                centered.column_mut(col).mapv_inplace(|value| value - mean);
+            }
         }
         let risks = self.prediction_log_risks_at(
             x,
@@ -242,9 +317,28 @@ impl CoxPHFit {
         };
         let scale = log_scale.exp();
         let stable = curves.stable || !(-200.0..=200.0).contains(&log_scale);
-        let mut time = Vec::new();
-        let mut hazard = Vec::new();
-        let mut strata = Vec::new();
+        if !stable && curves.len() == 1 {
+            let curve = &curves[0];
+            let time = curve.time.clone();
+            let hazard = if centered || scale == 1.0 {
+                curve.cumhaz.clone()
+            } else {
+                curve.cumhaz.iter().map(|&h| h * scale).collect()
+            };
+            let strata = self
+                .strata
+                .as_ref()
+                .map(|_| vec![self.sorted.codes[0]; time.len()]);
+            return Ok(Basehaz {
+                time,
+                hazard,
+                strata,
+            });
+        }
+        let total_len: usize = curves.iter().map(|curve| curve.time.len()).sum();
+        let mut time = Vec::with_capacity(total_len);
+        let mut hazard = Vec::with_capacity(total_len);
+        let mut strata = self.strata.as_ref().map(|_| Vec::with_capacity(total_len));
         for (position, curve) in curves.iter().enumerate() {
             time.extend_from_slice(&curve.time);
             if stable {
@@ -268,18 +362,22 @@ impl CoxPHFit {
                         .iter()
                         .map(|h| h.exp_at_scale(at)),
                 );
+            } else if centered || scale == 1.0 {
+                hazard.extend_from_slice(&curve.cumhaz);
             } else {
                 hazard.extend(curve.cumhaz.iter().map(|h| h * scale));
             }
-            strata.extend(std::iter::repeat_n(
-                self.sorted.codes[position],
-                curve.time.len(),
-            ));
+            if let Some(strata) = strata.as_mut() {
+                strata.extend(std::iter::repeat_n(
+                    self.sorted.codes[position],
+                    curve.time.len(),
+                ));
+            }
         }
         Ok(Basehaz {
             time,
             hazard,
-            strata: self.strata.as_ref().map(|_| strata),
+            strata,
         })
     }
 
@@ -441,19 +539,34 @@ impl CoxPHFit {
         design: &PredictionDesign<'_>,
     ) -> SurvivalResult<SurvivalAtTimes<'_>> {
         let curves = self.baseline_curves()?;
-        let mut rows_by_stratum = vec![Vec::new(); curves.len()];
-        for row in 0..design.x.nrows() {
-            let position = match design.strata {
-                Some(codes) => self.sorted.position_of(codes[row]).ok_or_else(|| {
-                    SurvivalError::invalid_input(format!(
-                        "fit stratum {} is not a fitted stratum",
-                        codes[row]
-                    ))
-                })?,
-                None => 0,
-            };
-            rows_by_stratum[position].push(row);
-        }
+        let single_stratum = curves.len() == 1;
+        let rows_by_stratum = if single_stratum {
+            if let Some(codes) = design.strata {
+                for &code in codes {
+                    if self.sorted.position_of(code).is_none() {
+                        return Err(SurvivalError::invalid_input(format!(
+                            "fit stratum {code} is not a fitted stratum"
+                        )));
+                    }
+                }
+            }
+            Vec::new()
+        } else {
+            let mut rows_by_stratum = vec![Vec::new(); curves.len()];
+            for row in 0..design.x.nrows() {
+                let position = match design.strata {
+                    Some(codes) => self.sorted.position_of(codes[row]).ok_or_else(|| {
+                        SurvivalError::invalid_input(format!(
+                            "fit stratum {} is not a fitted stratum",
+                            codes[row]
+                        ))
+                    })?,
+                    None => 0,
+                };
+                rows_by_stratum[position].push(row);
+            }
+            rows_by_stratum
+        };
         let log_risk = if design.training && self.has_curve_origins() {
             self.training_prediction_risks(&curves.origins)
         } else {
@@ -464,6 +577,7 @@ impl CoxPHFit {
         Ok(SurvivalAtTimes {
             curves,
             rows_by_stratum,
+            single_stratum,
             log_risk,
             risk,
             logs,
@@ -690,8 +804,33 @@ fn finish_curve(
     curve: crate::surv_analysis::agsurv::CoxSurvCurve,
     censor: bool,
 ) -> CoxSurvfitCurve {
+    if censor {
+        let to_rows = |matrix: &Array2<f64>| {
+            let ncols = matrix.ncols();
+            if let Some(flat) = matrix.as_slice() {
+                if ncols == 0 {
+                    vec![Vec::new(); matrix.nrows()]
+                } else {
+                    flat.chunks_exact(ncols).map(|r| r.to_vec()).collect()
+                }
+            } else {
+                matrix.rows().into_iter().map(|r| r.to_vec()).collect()
+            }
+        };
+        return CoxSurvfitCurve {
+            stratum,
+            n: curve.n,
+            time: curve.time,
+            n_risk: curve.n_risk,
+            n_event: curve.n_event,
+            n_censor: curve.n_censor,
+            surv: to_rows(&curve.surv),
+            cumhaz: to_rows(&curve.cumhaz),
+            std_err: curve.std_err.as_ref().map(to_rows),
+        };
+    }
     let keep: Vec<usize> = (0..curve.time.len())
-        .filter(|&g| censor || curve.n_event[g] > 0.0)
+        .filter(|&g| curve.n_event[g] > 0.0)
         .collect();
     let pick = |values: &[f64]| keep.iter().map(|&g| values[g]).collect::<Vec<_>>();
     let pick_rows = |matrix: &Array2<f64>| {

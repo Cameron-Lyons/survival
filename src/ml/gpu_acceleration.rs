@@ -1,5 +1,8 @@
 use pyo3::prelude::*;
+use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::utils::detach_gil;
 
 static GPU_AVAILABLE: AtomicBool = AtomicBool::new(false);
 
@@ -165,24 +168,50 @@ impl BatchPredictionResult {
     }
 }
 
+#[inline]
+fn clamped_row_lp(xi: &[f64], coefficients: &[f64]) -> f64 {
+    xi.iter()
+        .zip(coefficients.iter())
+        .map(|(&xv, &c)| xv * c)
+        .sum::<f64>()
+        .clamp(
+            crate::constants::LINEAR_PRED_CLAMP_MIN,
+            crate::constants::LINEAR_PRED_CLAMP_MAX,
+        )
+}
+
+#[inline]
+fn map_maybe_par<T: Sync, R: Send>(
+    slice: &[T],
+    use_par: bool,
+    f: impl Fn(usize, &T) -> R + Sync + Send,
+) -> Vec<R> {
+    if use_par {
+        slice.par_iter().enumerate().map(|(i, x)| f(i, x)).collect()
+    } else {
+        slice.iter().enumerate().map(|(i, x)| f(i, x)).collect()
+    }
+}
+
 fn parallel_matrix_vector_mult(matrix: &[Vec<f64>], vector: &[f64]) -> Vec<f64> {
-    matrix
-        .iter()
-        .map(|row| row.iter().zip(vector.iter()).map(|(&a, &b)| a * b).sum())
-        .collect()
+    map_maybe_par(matrix, matrix.len() * vector.len() >= 4096, |_, row| {
+        row.iter().zip(vector.iter()).map(|(&a, &b)| a * b).sum()
+    })
 }
 
 fn parallel_exp_sum(values: &[f64]) -> f64 {
-    values
-        .iter()
-        .map(|&v| {
-            v.clamp(
-                crate::constants::LINEAR_PRED_CLAMP_MIN,
-                crate::constants::LINEAR_PRED_CLAMP_MAX,
-            )
-            .exp()
-        })
-        .sum()
+    let clamped_exp = |&v: &f64| {
+        v.clamp(
+            crate::constants::LINEAR_PRED_CLAMP_MIN,
+            crate::constants::LINEAR_PRED_CLAMP_MAX,
+        )
+        .exp()
+    };
+    if values.len() >= 4096 {
+        values.par_iter().map(clamped_exp).sum()
+    } else {
+        values.iter().map(clamped_exp).sum()
+    }
 }
 
 fn parallel_log_likelihood(
@@ -196,21 +225,9 @@ fn parallel_log_likelihood(
         return 0.0;
     }
 
-    let linear_pred: Vec<f64> = x
-        .iter()
-        .map(|xi| {
-            xi.iter()
-                .zip(coefficients.iter())
-                .map(|(&x, &c)| x * c)
-                .sum::<f64>()
-                .clamp(
-                    crate::constants::LINEAR_PRED_CLAMP_MIN,
-                    crate::constants::LINEAR_PRED_CLAMP_MAX,
-                )
-        })
-        .collect();
-
-    let exp_pred: Vec<f64> = linear_pred.iter().map(|&lp| lp.exp()).collect();
+    let linear_pred = map_maybe_par(x, n * coefficients.len() >= 4096, |_, xi| {
+        clamped_row_lp(xi, coefficients)
+    });
 
     let mut sorted_indices: Vec<usize> = (0..n).collect();
     sorted_indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
@@ -219,9 +236,10 @@ fn parallel_log_likelihood(
     let mut risk_set_sum = 0.0;
 
     for &i in &sorted_indices {
-        risk_set_sum += exp_pred[i];
+        let lp = linear_pred[i];
+        risk_set_sum += lp.exp();
         if event[i] == 1 && risk_set_sum > crate::constants::DIVISION_FLOOR {
-            log_likelihood += linear_pred[i] - risk_set_sum.ln();
+            log_likelihood += lp - risk_set_sum.ln();
         }
     }
 
@@ -242,57 +260,61 @@ fn parallel_gradient_hessian(
         return (Vec::new(), Vec::new());
     }
 
-    let linear_pred: Vec<f64> = x
-        .iter()
-        .map(|xi| {
-            xi.iter()
-                .zip(coefficients.iter())
-                .map(|(&x, &c)| x * c)
-                .sum::<f64>()
-                .clamp(
-                    crate::constants::LINEAR_PRED_CLAMP_MIN,
-                    crate::constants::LINEAR_PRED_CLAMP_MAX,
-                )
-        })
-        .collect();
-
-    let exp_pred: Vec<f64> = linear_pred.iter().map(|&lp| lp.exp()).collect();
+    let exp_pred = map_maybe_par(x, n * p >= 4096, |_, xi| {
+        clamped_row_lp(xi, coefficients).exp()
+    });
 
     let mut sorted_indices: Vec<usize> = (0..n).collect();
     sorted_indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
 
     let mut gradient = vec![0.0; p];
-    let mut hessian = vec![vec![0.0; p]; p];
+    let mut hessian_flat = vec![0.0; p * p];
 
     let mut risk_set_sum = 0.0;
     let mut risk_set_x = vec![0.0; p];
-    let mut risk_set_x2 = vec![vec![0.0; p]; p];
+    let mut risk_set_x2 = vec![0.0; p * p];
+    let mut mean_x = vec![0.0; p];
 
     for &i in &sorted_indices {
-        risk_set_sum += exp_pred[i];
+        let ep = exp_pred[i];
+        let xi = &x[i];
+        risk_set_sum += ep;
         for j in 0..p {
-            risk_set_x[j] += exp_pred[i] * x[i][j];
-            for k in 0..p {
-                risk_set_x2[j][k] += exp_pred[i] * x[i][j] * x[i][k];
+            let w_xij = ep * xi[j];
+            risk_set_x[j] += w_xij;
+            let row = j * p;
+            for k in j..p {
+                risk_set_x2[row + k] += w_xij * xi[k];
             }
         }
 
         if event[i] == 1 && risk_set_sum > crate::constants::DIVISION_FLOOR {
+            let inv_risk = 1.0 / risk_set_sum;
             for j in 0..p {
-                let mean_x = risk_set_x[j] / risk_set_sum;
-                gradient[j] += x[i][j] - mean_x;
-
-                for k in 0..p {
-                    let mean_xk = risk_set_x[k] / risk_set_sum;
-                    hessian[j][k] -= risk_set_x2[j][k] / risk_set_sum - mean_x * mean_xk;
+                let mj = risk_set_x[j] * inv_risk;
+                mean_x[j] = mj;
+                gradient[j] += xi[j] - mj;
+            }
+            for j in 0..p {
+                let mj = mean_x[j];
+                let row = j * p;
+                for k in j..p {
+                    hessian_flat[row + k] -= risk_set_x2[row + k] * inv_risk - mj * mean_x[k];
                 }
             }
         }
     }
 
+    let mut hessian = vec![vec![0.0; p]; p];
     for j in 0..p {
         gradient[j] -= regularization * coefficients[j];
-        hessian[j][j] -= regularization;
+        let row = j * p;
+        hessian[j][j] = hessian_flat[row + j] - regularization;
+        for k in (j + 1)..p {
+            let v = hessian_flat[row + k];
+            hessian[j][k] = v;
+            hessian[k][j] = v;
+        }
     }
 
     (gradient, hessian)
@@ -365,49 +387,161 @@ pub fn parallel_cox_regression(
 
     let backend_used = resolve_compute_backend(config.backend)?;
 
-    let p = x[0].len();
-    let mut coefficients = vec![0.0; p];
-    let regularization = 0.01;
-    let max_iter = 100;
-    let tol = crate::constants::CONVERGENCE_EPSILON;
+    let (coefficients, standard_errors, log_likelihood, n_iterations, converged) =
+        detach_gil(|| {
+            let p = x[0].len();
+            let regularization = 0.01;
+            let max_iter = 100;
+            let tol = crate::constants::CONVERGENCE_EPSILON;
 
-    let mut converged = false;
-    let mut n_iterations = 0;
+            let mut sorted_indices: Vec<usize> = (0..n).collect();
+            sorted_indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
 
-    for iter in 0..max_iter {
-        n_iterations = iter + 1;
+            let event_sorted: Vec<usize> = sorted_indices.iter().map(|&i| event[i]).collect();
 
-        let (gradient, hessian) =
-            parallel_gradient_hessian(&x, &time, &event, &coefficients, regularization);
+            // Column-major sorted layout enables register-accumulated per-feature sweeps
+            // parallelized across features with zero inner-loop memory writes.
+            let x_cols_sorted: Vec<Vec<f64>> = (0..p)
+                .into_par_iter()
+                .map(|j| {
+                    sorted_indices
+                        .iter()
+                        .map(|&i| x[i].get(j).copied().unwrap_or(0.0))
+                        .collect()
+                })
+                .collect();
 
-        let mut max_update: f64 = 0.0;
-        for j in 0..p {
-            if hessian[j][j].abs() > crate::constants::DIVISION_FLOOR {
-                let update = (-gradient[j] / hessian[j][j]).clamp(-1.0, 1.0);
-                coefficients[j] += update;
-                max_update = max_update.max(update.abs());
+            let mut coefficients = vec![0.0; p];
+            let mut linear_pred = vec![0.0; n];
+            let mut exp_pred = vec![0.0; n];
+            let mut inv_risk_at_event = vec![0.0; n];
+
+            let mut converged = false;
+            let mut n_iterations = 0;
+
+            let use_par_features = p > 1 && n * p >= 8192;
+
+            let eval_feature_grad_hess = |col: &[f64], ep: &[f64], inv_r: &[f64]| -> (f64, f64) {
+                let mut rx = 0.0;
+                let mut rx2 = 0.0;
+                let mut grad = 0.0;
+                let mut hess = 0.0;
+                for pos in 0..col.len() {
+                    let xij = col[pos];
+                    let w_xij = ep[pos] * xij;
+                    rx += w_xij;
+                    rx2 += w_xij * xij;
+                    let ir = inv_r[pos];
+                    if ir > 0.0 {
+                        let mean_x = rx * ir;
+                        grad += xij - mean_x;
+                        hess -= rx2 * ir - mean_x * mean_x;
+                    }
+                }
+                (grad, hess)
+            };
+
+            let fill_linear_pred = |coefficients: &[f64], linear_pred: &mut [f64]| {
+                linear_pred.fill(0.0);
+                for (j, &c) in coefficients.iter().enumerate() {
+                    if c != 0.0 {
+                        for (lp, &xv) in linear_pred.iter_mut().zip(x_cols_sorted[j].iter()) {
+                            *lp += xv * c;
+                        }
+                    }
+                }
+            };
+
+            for iter in 0..max_iter {
+                n_iterations = iter + 1;
+
+                if p == 0 {
+                    converged = true;
+                    break;
+                }
+
+                fill_linear_pred(&coefficients, &mut linear_pred);
+
+                let mut risk_set_sum = 0.0;
+                for pos in 0..n {
+                    let lp = linear_pred[pos].clamp(
+                        crate::constants::LINEAR_PRED_CLAMP_MIN,
+                        crate::constants::LINEAR_PRED_CLAMP_MAX,
+                    );
+                    let ep = lp.exp();
+                    exp_pred[pos] = ep;
+                    risk_set_sum += ep;
+                    inv_risk_at_event[pos] = if event_sorted[pos] == 1
+                        && risk_set_sum > crate::constants::DIVISION_FLOOR
+                    {
+                        1.0 / risk_set_sum
+                    } else {
+                        0.0
+                    };
+                }
+
+                let updates = map_maybe_par(&x_cols_sorted, use_par_features, |j, col| {
+                    let (g, h) = eval_feature_grad_hess(col, &exp_pred, &inv_risk_at_event);
+                    let g_reg = g - regularization * coefficients[j];
+                    let h_reg = h - regularization;
+                    if h_reg.abs() > crate::constants::DIVISION_FLOOR {
+                        (-g_reg / h_reg).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                });
+
+                let mut max_update: f64 = 0.0;
+                for (coef, u) in coefficients.iter_mut().zip(updates) {
+                    *coef += u;
+                    max_update = max_update.max(u.abs());
+                }
+
+                if max_update < tol {
+                    converged = true;
+                    break;
+                }
             }
-        }
 
-        if max_update < tol {
-            converged = true;
-            break;
-        }
-    }
+            // Single final fused pass for log_likelihood and diagonal Hessian (for standard errors).
+            fill_linear_pred(&coefficients, &mut linear_pred);
 
-    let log_likelihood = parallel_log_likelihood(&x, &time, &event, &coefficients);
-
-    let standard_errors: Vec<f64> = (0..p)
-        .map(|j| {
-            let (_, hessian) =
-                parallel_gradient_hessian(&x, &time, &event, &coefficients, regularization);
-            if hessian[j][j].abs() > crate::constants::DIVISION_FLOOR {
-                (-1.0 / hessian[j][j]).sqrt()
-            } else {
-                f64::NAN
+            let mut risk_set_sum = 0.0;
+            let mut log_likelihood = 0.0;
+            for pos in 0..n {
+                let lp = linear_pred[pos].clamp(
+                    crate::constants::LINEAR_PRED_CLAMP_MIN,
+                    crate::constants::LINEAR_PRED_CLAMP_MAX,
+                );
+                let ep = lp.exp();
+                exp_pred[pos] = ep;
+                risk_set_sum += ep;
+                if event_sorted[pos] == 1 && risk_set_sum > crate::constants::DIVISION_FLOOR {
+                    log_likelihood += lp - risk_set_sum.ln();
+                    inv_risk_at_event[pos] = 1.0 / risk_set_sum;
+                } else {
+                    inv_risk_at_event[pos] = 0.0;
+                }
             }
-        })
-        .collect();
+
+            let standard_errors = map_maybe_par(&x_cols_sorted, use_par_features, |_, col| {
+                let (_, h) = eval_feature_grad_hess(col, &exp_pred, &inv_risk_at_event);
+                let h_reg = h - regularization;
+                if h_reg.abs() > crate::constants::DIVISION_FLOOR {
+                    (-1.0 / h_reg).sqrt()
+                } else {
+                    f64::NAN
+                }
+            });
+
+            (
+                coefficients,
+                standard_errors,
+                log_likelihood,
+                n_iterations,
+                converged,
+            )
+        });
 
     let computation_time_ms = start_time.elapsed().as_secs_f64() * 1000.0;
 
@@ -446,34 +580,36 @@ pub fn batch_predict_survival(
 
     let batch_size_used = config.batch_size.min(n);
 
-    let predictions: Vec<f64> = x
-        .iter()
-        .map(|xi| {
-            let linear_pred: f64 = xi
-                .iter()
-                .zip(coefficients.iter())
-                .map(|(&x, &c)| x * c)
-                .sum();
-            linear_pred
-                .clamp(
-                    crate::constants::LINEAR_PRED_CLAMP_MIN,
-                    crate::constants::LINEAR_PRED_CLAMP_MAX,
-                )
-                .exp()
-        })
-        .collect();
+    let (predictions, survival_probabilities) = detach_gil(|| {
+        let predictions: Vec<f64> = x
+            .par_iter()
+            .map(|xi| {
+                let linear_pred: f64 = xi
+                    .iter()
+                    .zip(coefficients.iter())
+                    .map(|(&xv, &c)| xv * c)
+                    .sum();
+                linear_pred
+                    .clamp(
+                        crate::constants::LINEAR_PRED_CLAMP_MIN,
+                        crate::constants::LINEAR_PRED_CLAMP_MAX,
+                    )
+                    .exp()
+            })
+            .collect();
 
-    let baseline_hazard = 0.1;
+        let baseline_hazard = 0.1;
 
-    let survival_probabilities: Vec<Vec<f64>> = predictions
-        .iter()
-        .map(|&risk| {
-            time_points
-                .iter()
-                .map(|&t| (-baseline_hazard * risk * t).exp())
-                .collect()
-        })
-        .collect();
+        let survival_probabilities: Vec<Vec<f64>> = predictions
+            .par_iter()
+            .map(|&risk| {
+                let neg_rate = -baseline_hazard * risk;
+                time_points.iter().map(|&t| (neg_rate * t).exp()).collect()
+            })
+            .collect();
+
+        (predictions, survival_probabilities)
+    });
 
     let computation_time_ms = start_time.elapsed().as_secs_f64() * 1000.0;
 
@@ -499,11 +635,13 @@ pub fn parallel_matrix_operations(
         ));
     }
 
-    let results: Vec<Vec<f64>> = matrices
-        .iter()
-        .zip(vectors.iter())
-        .map(|(matrix, vector)| parallel_matrix_vector_mult(matrix, vector))
-        .collect();
+    let results: Vec<Vec<f64>> = detach_gil(|| {
+        matrices
+            .par_iter()
+            .zip(vectors.par_iter())
+            .map(|(matrix, vector)| parallel_matrix_vector_mult(matrix, vector))
+            .collect()
+    });
 
     Ok(results)
 }
@@ -519,43 +657,46 @@ pub fn benchmark_compute_backend(
         config.unwrap_or_else(|| GPUConfig::new(ComputeBackend::Auto, 0, 0, 256, 0, false));
     let _backend_used = resolve_compute_backend(config.backend)?;
 
-    let mut results = std::collections::HashMap::new();
+    let results = detach_gil(|| {
+        let mut results = std::collections::HashMap::new();
 
-    let x: Vec<Vec<f64>> = (0..n_samples)
-        .map(|i| {
-            (0..n_features)
-                .map(|j| (i * n_features + j) as f64 * 0.01)
-                .collect()
-        })
-        .collect();
-    let time: Vec<f64> = (0..n_samples).map(|i| (i + 1) as f64).collect();
-    let event: Vec<usize> = (0..n_samples).map(|i| i % 2).collect();
-    let coefficients: Vec<f64> = (0..n_features).map(|j| 0.1 * (j as f64 + 1.0)).collect();
+        let x: Vec<Vec<f64>> = (0..n_samples)
+            .map(|i| {
+                (0..n_features)
+                    .map(|j| (i * n_features + j) as f64 * 0.01)
+                    .collect()
+            })
+            .collect();
+        let time: Vec<f64> = (0..n_samples).map(|i| (i + 1) as f64).collect();
+        let event: Vec<usize> = (0..n_samples).map(|i| i % 2).collect();
+        let coefficients: Vec<f64> = (0..n_features).map(|j| 0.1 * (j as f64 + 1.0)).collect();
 
-    let start = std::time::Instant::now();
-    parallel_log_likelihood(&x, &time, &event, &coefficients);
-    results.insert(
-        "log_likelihood_ms".to_string(),
-        start.elapsed().as_secs_f64() * 1000.0,
-    );
+        let start = std::time::Instant::now();
+        parallel_log_likelihood(&x, &time, &event, &coefficients);
+        results.insert(
+            "log_likelihood_ms".to_string(),
+            start.elapsed().as_secs_f64() * 1000.0,
+        );
 
-    let start = std::time::Instant::now();
-    parallel_exp_sum(&coefficients);
-    results.insert(
-        "exp_sum_ms".to_string(),
-        start.elapsed().as_secs_f64() * 1000.0,
-    );
+        let start = std::time::Instant::now();
+        parallel_exp_sum(&coefficients);
+        results.insert(
+            "exp_sum_ms".to_string(),
+            start.elapsed().as_secs_f64() * 1000.0,
+        );
 
-    let start = std::time::Instant::now();
-    let (_grad, _hess) = parallel_gradient_hessian(&x, &time, &event, &coefficients, 0.01);
-    results.insert(
-        "gradient_hessian_ms".to_string(),
-        start.elapsed().as_secs_f64() * 1000.0,
-    );
+        let start = std::time::Instant::now();
+        let (_grad, _hess) = parallel_gradient_hessian(&x, &time, &event, &coefficients, 0.01);
+        results.insert(
+            "gradient_hessian_ms".to_string(),
+            start.elapsed().as_secs_f64() * 1000.0,
+        );
 
-    results.insert("n_samples".to_string(), n_samples as f64);
-    results.insert("n_features".to_string(), n_features as f64);
-    results.insert("n_threads".to_string(), config.n_threads as f64);
+        results.insert("n_samples".to_string(), n_samples as f64);
+        results.insert("n_features".to_string(), n_features as f64);
+        results.insert("n_threads".to_string(), config.n_threads as f64);
+        results
+    });
 
     Ok(results)
 }

@@ -4,7 +4,6 @@ use crate::error::{SurvivalError, SurvivalResult};
 use crate::internal::validation::validate_length;
 use pyo3::prelude::*;
 use rayon::prelude::*;
-use std::borrow::Cow;
 
 pub const DEFAULT_TOLERANCE: f64 = 1.4901161193847656e-8;
 const PARALLEL_SORT_THRESHOLD: usize = 16_384;
@@ -111,49 +110,6 @@ pub fn aeq_surv(
         time: new_time,
         time2: new_time2,
     })
-}
-
-pub(crate) type CowCountingTimes<'a> = (Option<Cow<'a, [f64]>>, Cow<'a, [f64]>);
-
-pub(crate) fn aeq_counting_cow<'a>(
-    start: Option<&'a [f64]>,
-    stop: &'a [f64],
-) -> SurvivalResult<CowCountingTimes<'a>> {
-    if let Some(s) = start {
-        validate_length(stop.len(), s.len(), "time2")?;
-    }
-    let columns: [&[f64]; 2];
-    let slice: &[&[f64]] = match start {
-        Some(s) => {
-            columns = [s, stop];
-            &columns
-        }
-        None => {
-            columns = [stop, &[]];
-            &columns[..1]
-        }
-    };
-    let Some(cuts) = tie_cuts(slice, DEFAULT_TOLERANCE) else {
-        return Ok((start.map(Cow::Borrowed), Cow::Borrowed(stop)));
-    };
-    match start {
-        Some(s) => {
-            let new_start: Vec<f64> = s.iter().map(|&t| snap(t, &cuts)).collect();
-            let new_stop: Vec<f64> = stop.iter().map(|&t| snap(t, &cuts)).collect();
-            for i in 0..stop.len() {
-                if new_start[i] == new_stop[i] && s[i] != stop[i] {
-                    return Err(SurvivalError::invalid_input(
-                        "aeqSurv exception, an interval has effective length 0",
-                    ));
-                }
-            }
-            Ok((Some(Cow::Owned(new_start)), Cow::Owned(new_stop)))
-        }
-        None => Ok((
-            None,
-            Cow::Owned(stop.iter().map(|&t| snap(t, &cuts)).collect()),
-        )),
-    }
 }
 
 pub fn aeq_counting(

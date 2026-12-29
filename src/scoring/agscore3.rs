@@ -1,10 +1,14 @@
-use crate::core::strata_order::order_within_strata;
 use crate::error::SurvivalResult;
 use crate::internal::typed_inputs::CountingProcessData;
 use crate::internal::validation::validate_binary_i32;
 use crate::regression::TieMethod;
-use crate::scoring::{gather_rows, scatter_rows, validate_score_inputs};
+use crate::scoring::{
+    apply_score_death_group, bucket_rows_by_strata, f64_total_key, gather_rows,
+    order_by_stratum_time_status, scatter_rows, scatter_stratum_blocks, sorted_strata_ranges,
+    validate_score_inputs,
+};
 use ndarray::{Array2, ArrayView2};
+use rayon::prelude::*;
 
 pub fn agscore3(
     counting: &CountingProcessData,
@@ -43,26 +47,121 @@ pub(crate) fn agscore3_rows(
     strata: &[i32],
     method: TieMethod,
 ) -> Array2<f64> {
-    let order = order_within_strata(strata, |a, b| {
-        stop[a]
-            .total_cmp(&stop[b])
-            .then_with(|| event[b].cmp(&event[a]))
-    });
+    let n = stop.len();
+    let nvar = covariates.ncols();
+    if (4096..(1 << 31)).contains(&n)
+        && let Some(groups) = bucket_rows_by_strata(strata)
+    {
+        let covar_std = covariates.as_standard_layout();
+        let covar_src = covar_std.as_slice().expect("standard layout is contiguous");
+        let per_stratum: Vec<(Vec<usize>, Vec<f64>)> = groups
+            .into_par_iter()
+            .map(|rows| {
+                let m = rows.len();
+                let mut stop_keys: Vec<(u64, u32)> = rows
+                    .iter()
+                    .map(|&r| {
+                        let cens_bit = ((1 - event[r]) as u32) << 31;
+                        (f64_total_key(stop[r]), cens_bit | (r as u32))
+                    })
+                    .collect();
+                if m >= 8192 {
+                    stop_keys.par_sort_unstable();
+                } else {
+                    stop_keys.sort_unstable();
+                }
+                let ord_s: Vec<usize> = stop_keys
+                    .into_iter()
+                    .map(|(_, packed)| (packed & 0x7fff_ffff) as usize)
+                    .collect();
+                let res_s = run_agscore3_subset(
+                    &ord_s, None, 0, start, stop, event, covar_src, score, weights, nvar, method,
+                );
+                (ord_s, res_s)
+            })
+            .collect();
+        return scatter_stratum_blocks(n, nvar, per_stratum);
+    }
+
+    let order = order_by_stratum_time_status(strata, stop, event);
     let sort1 = agscore3_start_order(&order, start, strata);
     agscore3_rows_ordered(
         &order, &sort1, start, stop, event, covariates, score, weights, strata, method,
     )
 }
 
+fn run_agscore3_subset(
+    ord_s: &[usize],
+    sort1_slice: Option<&[usize]>,
+    offset: usize,
+    start: &[f64],
+    stop: &[f64],
+    event: &[i32],
+    covar_src: &[f64],
+    score: &[f64],
+    weights: &[f64],
+    nvar: usize,
+    method: TieMethod,
+) -> Vec<f64> {
+    let m = ord_s.len();
+    let mut start_s = Vec::with_capacity(m);
+    let mut stop_s = Vec::with_capacity(m);
+    let mut ev_s = Vec::with_capacity(m);
+    let mut sc_s = Vec::with_capacity(m);
+    let mut w_s = Vec::with_capacity(m);
+    let mut x_s = vec![0.0; m * nvar];
+    for (pos, &row) in ord_s.iter().enumerate() {
+        start_s.push(start[row]);
+        stop_s.push(stop[row]);
+        ev_s.push(event[row]);
+        sc_s.push(score[row]);
+        w_s.push(weights[row]);
+        x_s[pos * nvar..(pos + 1) * nvar].copy_from_slice(&covar_src[row * nvar..(row + 1) * nvar]);
+    }
+    let owned_sort1;
+    let sort1_ref = match sort1_slice {
+        Some(slice) => slice,
+        None => {
+            let mut start_keys: Vec<(u64, u32)> = start_s
+                .iter()
+                .enumerate()
+                .map(|(pos, &ts)| (f64_total_key(ts), pos as u32))
+                .collect();
+            if m >= 8192 {
+                start_keys.par_sort_unstable();
+            } else {
+                start_keys.sort_unstable();
+            }
+            owned_sort1 = start_keys
+                .into_iter()
+                .map(|(_, pos)| pos as usize)
+                .collect::<Vec<_>>();
+            &owned_sort1
+        }
+    };
+    let mut res_s = vec![0.0; m * nvar];
+    agscore3_stratum(
+        &start_s, &stop_s, &ev_s, &x_s, &sc_s, &w_s, nvar, method, sort1_ref, offset, &mut res_s,
+    );
+    res_s
+}
+
 /// The positions of `order` sorted by (stratum, start): the order in which
-/// [`agscore3_sorted`] drops rows from the risk set.  It depends only on the
+/// [`agscore3_stratum`] drops rows from the risk set.  It depends only on the
 /// row order, so a fit computes it once for every score-residual call.
 pub(crate) fn agscore3_start_order(order: &[usize], start: &[f64], strata: &[i32]) -> Vec<usize> {
-    let sorted_start: Vec<f64> = order.iter().map(|&i| start[i]).collect();
-    let sorted_strata: Vec<i32> = order.iter().map(|&i| strata[i]).collect();
-    order_within_strata(&sorted_strata, |a, b| {
-        sorted_start[a].total_cmp(&sorted_start[b])
-    })
+    let n = order.len();
+    let mut keys: Vec<(i32, u64, usize)> = order
+        .iter()
+        .enumerate()
+        .map(|(pos, &i)| (strata[i], f64_total_key(start[i]), pos))
+        .collect();
+    if n >= 8192 {
+        keys.par_sort_unstable();
+    } else {
+        keys.sort_unstable();
+    }
+    keys.into_iter().map(|(_, _, pos)| pos).collect()
 }
 
 /// [`agscore3_rows`] for rows already in its (stratum, stop, event
@@ -79,14 +178,46 @@ pub(crate) fn agscore3_rows_ordered(
     strata: &[i32],
     method: TieMethod,
 ) -> Array2<f64> {
+    let n = order.len();
+    let nvar = covariates.ncols();
+    if n == 0 {
+        return Array2::zeros((0, nvar));
+    }
+    let sorted_strata: Vec<i32> = order.iter().map(|&i| strata[i]).collect();
+    let ranges = sorted_strata_ranges(&sorted_strata);
+    if ranges.len() >= 2 && n >= 4096 {
+        let covar_std = covariates.as_standard_layout();
+        let covar_src = covar_std.as_slice().expect("standard layout is contiguous");
+        let per_stratum: Vec<(&[usize], Vec<f64>)> = ranges
+            .into_par_iter()
+            .map(|range| {
+                let (s, e) = (range.start, range.end);
+                let ord_s = &order[s..e];
+                let res_s = run_agscore3_subset(
+                    ord_s,
+                    Some(&sort1[s..e]),
+                    s,
+                    start,
+                    stop,
+                    event,
+                    covar_src,
+                    score,
+                    weights,
+                    nvar,
+                    method,
+                );
+                (ord_s, res_s)
+            })
+            .collect();
+        return scatter_stratum_blocks(n, nvar, per_stratum);
+    }
+
     let sorted_start: Vec<f64> = order.iter().map(|&i| start[i]).collect();
     let sorted_stop: Vec<f64> = order.iter().map(|&i| stop[i]).collect();
     let sorted_event: Vec<i32> = order.iter().map(|&i| event[i]).collect();
-    let sorted_strata: Vec<i32> = order.iter().map(|&i| strata[i]).collect();
     let sorted_score: Vec<f64> = order.iter().map(|&i| score[i]).collect();
     let sorted_weights: Vec<f64> = order.iter().map(|&i| weights[i]).collect();
     let sorted_covar = gather_rows(covariates, order);
-
     let sorted = agscore3_sorted(
         &sorted_start,
         &sorted_stop,
@@ -118,130 +249,140 @@ pub(crate) fn agscore3_sorted(
     if n == 0 {
         return resid;
     }
+    let covar_std = covar.as_standard_layout();
+    let covar_flat = covar_std.as_slice().expect("standard layout is contiguous");
+    let resid_flat = resid.as_slice_mut().expect("zeros are contiguous");
+    for range in sorted_strata_ranges(strata) {
+        let (s, e) = (range.start, range.end);
+        agscore3_stratum(
+            &tstart[s..e],
+            &tstop[s..e],
+            &event[s..e],
+            &covar_flat[s * nvar..e * nvar],
+            &score[s..e],
+            &weights[s..e],
+            nvar,
+            method,
+            &sort1[s..e],
+            s,
+            &mut resid_flat[s * nvar..e * nvar],
+        );
+    }
+    resid
+}
+
+fn agscore3_stratum(
+    tstart: &[f64],
+    tstop: &[f64],
+    event: &[i32],
+    covar_flat: &[f64],
+    score: &[f64],
+    weights: &[f64],
+    nvar: usize,
+    method: TieMethod,
+    sort1_slice: &[usize],
+    offset: usize,
+    resid_flat: &mut [f64],
+) {
+    let n = tstart.len();
+    if n == 0 {
+        return;
+    }
     let mut a = vec![0.0; nvar];
     let mut a2 = vec![0.0; nvar];
     let mut mean = vec![0.0; nvar];
-    let mut mh1 = vec![0.0; nvar];
     let mut mh2 = vec![0.0; nvar];
     let mut mh3 = vec![0.0; nvar];
     let mut xhaz = vec![0.0; nvar];
     let mut cumhaz = 0.0;
     let mut denom = 0.0;
-    let mut i1 = n as isize - 1;
-    let mut currentstrata = strata[n - 1];
+    let mut i1 = n;
+    let mut person = n;
 
-    let mut person = n as isize - 1;
-    while person >= 0 {
-        let dtime = tstop[person as usize];
-        if strata[person as usize] != currentstrata {
-            while i1 >= 0 && sort1[i1 as usize] as isize > person {
-                let k = sort1[i1 as usize];
-                for j in 0..nvar {
-                    resid[[k, j]] -= score[k] * (cumhaz * covar[[k, j]] - xhaz[j]);
-                }
-                i1 -= 1;
+    while person > 0 {
+        let dtime = tstop[person - 1];
+        while i1 > 0 {
+            let k = sort1_slice[i1 - 1] - offset;
+            if tstart[k] < dtime {
+                break;
             }
-            cumhaz = 0.0;
-            denom = 0.0;
-            a.fill(0.0);
-            xhaz.fill(0.0);
-            currentstrata = strata[person as usize];
-        } else {
-            while i1 >= 0 && tstart[sort1[i1 as usize]] >= dtime {
-                let k = sort1[i1 as usize];
-                if strata[k] != currentstrata {
-                    break;
-                }
-                let risk = score[k] * weights[k];
-                denom -= risk;
-                for j in 0..nvar {
-                    resid[[k, j]] -= score[k] * (cumhaz * covar[[k, j]] - xhaz[j]);
-                    a[j] -= risk * covar[[k, j]];
-                }
-                i1 -= 1;
+            let sc = score[k];
+            let risk = sc * weights[k];
+            denom -= risk;
+            let c_row = &covar_flat[k * nvar..(k + 1) * nvar];
+            let r_row = &mut resid_flat[k * nvar..(k + 1) * nvar];
+            for j in 0..nvar {
+                let x = c_row[j];
+                r_row[j] -= sc * (cumhaz * x - xhaz[j]);
+                a[j] -= risk * x;
             }
+            i1 -= 1;
         }
 
         let mut e_denom = 0.0;
         let mut meanwt = 0.0;
-        let mut deaths = 0.0;
-        let mut group_size = 0;
+        let mut deaths = 0usize;
+        let group_end = person;
         a2.fill(0.0);
-        while person >= 0 && tstop[person as usize] == dtime {
-            let row = person as usize;
-            if strata[row] != currentstrata {
-                break;
-            }
-            group_size += 1;
-            for j in 0..nvar {
-                resid[[row, j]] = (covar[[row, j]] * cumhaz - xhaz[j]) * score[row];
-            }
-            let risk = score[row] * weights[row];
+        while person > 0 && tstop[person - 1] == dtime {
+            person -= 1;
+            let row = person;
+            let sc = score[row];
+            let risk = sc * weights[row];
             denom += risk;
+            let c_row = &covar_flat[row * nvar..(row + 1) * nvar];
+            let r_row = &mut resid_flat[row * nvar..(row + 1) * nvar];
             for j in 0..nvar {
-                a[j] += risk * covar[[row, j]];
+                let x = c_row[j];
+                r_row[j] = (x * cumhaz - xhaz[j]) * sc;
+                a[j] += risk * x;
             }
             if event[row] == 1 {
-                deaths += 1.0;
+                deaths += 1;
                 e_denom += risk;
                 meanwt += weights[row];
                 for j in 0..nvar {
-                    a2[j] += risk * covar[[row, j]];
+                    a2[j] += risk * c_row[j];
                 }
             }
-            person -= 1;
         }
-        let group_start = (person + 1) as usize;
-        let group_end = group_start + group_size;
-        let death_rows = || (group_start..group_end).filter(|&k| event[k] == 1);
+        let group_start = person;
 
-        if deaths > 0.0 {
-            if deaths < 2.0 || !method.is_efron() {
-                let hazard = meanwt / denom;
-                cumhaz += hazard;
-                for j in 0..nvar {
-                    mean[j] = a[j] / denom;
-                    xhaz[j] += mean[j] * hazard;
-                    for k in death_rows() {
-                        resid[[k, j]] += covar[[k, j]] - mean[j];
-                    }
-                }
-            } else {
-                mh1.fill(0.0);
-                mh2.fill(0.0);
-                mh3.fill(0.0);
-                meanwt /= deaths;
-                for dd in 0..deaths as usize {
-                    let downwt = dd as f64 / deaths;
-                    let d2 = denom - downwt * e_denom;
-                    let hazard = meanwt / d2;
-                    cumhaz += hazard;
-                    for j in 0..nvar {
-                        mean[j] = (a[j] - downwt * a2[j]) / d2;
-                        xhaz[j] += mean[j] * hazard;
-                        mh1[j] += hazard * downwt;
-                        mh2[j] += mean[j] * hazard * downwt;
-                        mh3[j] += mean[j] / deaths;
-                    }
-                }
-                for k in death_rows() {
-                    for j in 0..nvar {
-                        resid[[k, j]] +=
-                            (covar[[k, j]] - mh3[j]) + score[k] * (covar[[k, j]] * mh1[j] - mh2[j]);
-                    }
-                }
-            }
+        if deaths > 0 {
+            apply_score_death_group(
+                group_start,
+                group_end,
+                deaths,
+                meanwt,
+                denom,
+                e_denom,
+                method,
+                event,
+                covar_flat,
+                score,
+                nvar,
+                &a,
+                &a2,
+                &mut cumhaz,
+                &mut xhaz,
+                &mut mean,
+                &mut mh2,
+                &mut mh3,
+                resid_flat,
+            );
         }
     }
 
-    while i1 >= 0 {
-        let k = sort1[i1 as usize];
-        for j in 0..nvar {
-            resid[[k, j]] -= score[k] * (covar[[k, j]] * cumhaz - xhaz[j]);
-        }
+    while i1 > 0 {
         i1 -= 1;
+        let k = sort1_slice[i1] - offset;
+        let sc = score[k];
+        let c_row = &covar_flat[k * nvar..(k + 1) * nvar];
+        let r_row = &mut resid_flat[k * nvar..(k + 1) * nvar];
+        for j in 0..nvar {
+            r_row[j] -= sc * (c_row[j] * cumhaz - xhaz[j]);
+        }
     }
-    resid
 }
 
 #[cfg(test)]

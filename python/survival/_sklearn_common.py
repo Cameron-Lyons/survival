@@ -168,8 +168,8 @@ def _compute_concordance_index(
     status = np.asarray(status, dtype=np.int32)
     risk = np.asarray(risk_scores, dtype=np.float64)
     fit = _surv.concordancefit(
-        _surv.SurvivalData(time.tolist(), status.tolist()),
-        _surv.CovariateMatrix(risk.tolist(), len(risk), 1),
+        _surv.SurvivalData(time, status),
+        _surv.CovariateMatrix(risk, len(risk), 1),
         reverse=True,
         std_err=False,
     )
@@ -219,7 +219,7 @@ class FlatModelPredictMixin:
 
     def _flat_input(self, X: ArrayLike) -> tuple[list[float], int]:
         X_array = _check_prediction_input(self, X)
-        return X_array.flatten().tolist(), X_array.shape[0]
+        return X_array.ravel(order="C").tolist(), X_array.shape[0]
 
     def predict(self, X: ArrayLike) -> NDArray[np.float64]:
         """Predict risk scores for samples.

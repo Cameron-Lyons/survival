@@ -25,7 +25,23 @@ fn fit_deep_surv_inner(
     let train_indices = split.train_indices;
     let val_indices = split.val_indices;
 
-    let mut train_loss_history = Vec::new();
+    let x_f32: Vec<f32> = x.iter().map(|&v| v as f32).collect();
+
+    let (x_val_tensor, val_sorted_order): (Option<Tensor<2>>, Vec<usize>) =
+        if !val_indices.is_empty() {
+            let mut x_val = Vec::with_capacity(n_val * n_vars);
+            for &i in &val_indices {
+                x_val.extend_from_slice(&x_f32[i * n_vars..(i + 1) * n_vars]);
+            }
+            let x_val_data = burn::tensor::TensorData::new(x_val, [n_val, n_vars]);
+            let mut order: Vec<usize> = (0..n_val).collect();
+            order.sort_by(|&a, &b| time[val_indices[b]].total_cmp(&time[val_indices[a]]));
+            (Some(Tensor::from_data(x_val_data, &device)), order)
+        } else {
+            (None, Vec::new())
+        };
+
+    let mut train_loss_history = Vec::with_capacity(config.n_epochs);
     let mut val_loss_history = Vec::new();
     let mut early_stopping = EarlyStopping::new(config.early_stopping_patience);
 
@@ -39,13 +55,13 @@ fn fit_deep_surv_inner(
 
         for batch_start in (0..n_train).step_by(config.batch_size) {
             let batch_end = (batch_start + config.batch_size).min(n_train);
-            let batch_indices: Vec<usize> = epoch_indices[batch_start..batch_end].to_vec();
+            let batch_indices = &epoch_indices[batch_start..batch_end];
             let batch_size = batch_indices.len();
 
-            let x_batch: Vec<f32> = batch_indices
-                .iter()
-                .flat_map(|&i| (0..n_vars).map(move |j| x[i * n_vars + j] as f32))
-                .collect();
+            let mut x_batch = Vec::with_capacity(batch_size * n_vars);
+            for &i in batch_indices {
+                x_batch.extend_from_slice(&x_f32[i * n_vars..(i + 1) * n_vars]);
+            }
 
             let x_data = burn::tensor::TensorData::new(x_batch, [batch_size, n_vars]);
             let x_tensor: Tensor<2> = Tensor::from_data(x_data, &device);
@@ -53,14 +69,14 @@ fn fit_deep_surv_inner(
             let risk_scores = model.forward(x_tensor, activation);
             let risk_vec: Vec<f32> = tensor_to_vec_f32(risk_scores.clone().without_autodiff());
 
-            let gradients = compute_cox_gradient_cpu(&risk_vec, time, status, &batch_indices);
+            let (loss_val, gradients) =
+                compute_cox_loss_and_gradient_cpu(&risk_vec, time, status, batch_indices);
 
             let grad_data = burn::tensor::TensorData::new(gradients, [batch_size, 1]);
             let grad_tensor: Tensor<2> = Tensor::from_data(grad_data, &device);
 
             let pseudo_loss = (risk_scores * grad_tensor).mean();
 
-            let loss_val = compute_cox_loss_cpu(&risk_vec, time, status, &batch_indices);
             epoch_loss += loss_val;
             n_batches += 1;
 
@@ -76,19 +92,12 @@ fn fit_deep_surv_inner(
         };
         train_loss_history.push(avg_train_loss);
 
-        if !val_indices.is_empty() {
-            let x_val: Vec<f32> = val_indices
-                .iter()
-                .flat_map(|&i| (0..n_vars).map(move |j| x[i * n_vars + j] as f32))
-                .collect();
-
-            let x_val_data = burn::tensor::TensorData::new(x_val, [n_val, n_vars]);
-            let x_val_tensor: Tensor<2> = Tensor::from_data(x_val_data, &device);
-
-            let val_risk = model.forward_inference(x_val_tensor, activation);
+        if let Some(ref val_tensor) = x_val_tensor {
+            let val_risk = model.forward_inference(val_tensor.clone(), activation);
             let val_risk_vec: Vec<f32> = tensor_to_vec_f32(val_risk.without_autodiff());
 
-            let val_loss = compute_cox_loss_cpu(&val_risk_vec, time, status, &val_indices);
+            let val_loss =
+                compute_cox_loss_presorted(&val_risk_vec, status, &val_indices, &val_sorted_order);
             val_loss_history.push(val_loss);
 
             early_stopping.record(val_loss, || {

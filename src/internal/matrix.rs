@@ -17,23 +17,25 @@ pub(crate) fn standardize_row_major_matrix(
         return (standardized, means, scales);
     }
 
-    let mut sums = vec![0.0; n_cols];
-    let mut sum_sqs = vec![0.0; n_cols];
+    let mut sum = vec![0.0; n_cols];
+    let mut sum_sq = vec![0.0; n_cols];
     for row in x.chunks_exact(n_cols) {
         for col in 0..n_cols {
             let value = row[col];
-            sums[col] += value;
-            sum_sqs[col] += value * value;
+            sum[col] += value;
+            sum_sq[col] += value * value;
         }
     }
 
+    let inv_rows = 1.0 / n_rows as f64;
     let mut inv_scales = vec![1.0; n_cols];
-    let inv_n = 1.0 / n_rows as f64;
     for col in 0..n_cols {
-        means[col] = sums[col] * inv_n;
-        let variance = sum_sqs[col] * inv_n - means[col] * means[col];
-        scales[col] = variance.sqrt().max(crate::constants::DIVISION_FLOOR);
-        inv_scales[col] = 1.0 / scales[col];
+        let mean = sum[col] * inv_rows;
+        means[col] = mean;
+        let variance = sum_sq[col] * inv_rows - mean * mean;
+        let scale = variance.sqrt().max(crate::constants::DIVISION_FLOOR);
+        scales[col] = scale;
+        inv_scales[col] = 1.0 / scale;
     }
 
     for (src, dst) in x
@@ -110,126 +112,147 @@ pub(crate) fn matrix_from_rows_with_columns(
 pub(crate) fn cholesky2(matrix: &mut Array2<f64>, toler: f64) -> i32 {
     let n = matrix.nrows();
     assert_eq!(n, matrix.ncols(), "cholesky2 requires a square matrix");
-
-    if let Some(buf) = matrix.as_slice_mut() {
-        let mut eps = 0.0_f64;
-        for i in 0..n {
-            let diag = buf[i * n + i];
-            if diag > eps {
-                eps = diag;
-            }
-            for j in (i + 1)..n {
-                buf[j * n + i] = buf[i * n + j];
-            }
-        }
-        eps = if eps == 0.0 { toler } else { eps * toler };
-
-        let mut rank = 0_i32;
-        let mut nonneg = 1_i32;
-        for i in 0..n {
-            let pivot = buf[i * n + i];
-            if !pivot.is_finite() || pivot < eps {
-                buf[i * n + i] = 0.0;
-                if pivot < -8.0 * eps {
-                    nonneg = -1;
-                }
-            } else {
-                rank += 1;
-                for j in (i + 1)..n {
-                    let temp = buf[j * n + i] / pivot;
-                    buf[j * n + i] = temp;
-                    buf[j * n + j] -= temp * temp * pivot;
-                    for k in (j + 1)..n {
-                        let kn = k * n;
-                        buf[kn + j] -= temp * buf[kn + i];
-                    }
-                }
-            }
-        }
-        return rank * nonneg;
+    if n == 0 {
+        return 0;
     }
+    if let Some(data) = matrix.as_slice_mut() {
+        return cholesky2_row_major(data, n, toler);
+    }
+    let mut flat: Vec<f64> = matrix.iter().copied().collect();
+    let res = cholesky2_row_major(&mut flat, n, toler);
+    for (dst, val) in matrix.iter_mut().zip(flat) {
+        *dst = val;
+    }
+    res
+}
 
+/// Row-major LDL^T factorisation preserving exact arithmetic order of `cholesky2`.
+fn cholesky2_row_major(data: &mut [f64], n: usize, toler: f64) -> i32 {
     let mut eps = 0.0_f64;
     for i in 0..n {
-        if matrix[[i, i]] > eps {
-            eps = matrix[[i, i]];
+        let diag = data[i * n + i];
+        if diag > eps {
+            eps = diag;
         }
+        let row_i = i * n;
         for j in (i + 1)..n {
-            matrix[[j, i]] = matrix[[i, j]];
+            data[j * n + i] = data[row_i + j];
         }
     }
     eps = if eps == 0.0 { toler } else { eps * toler };
 
     let mut rank = 0_i32;
     let mut nonneg = 1_i32;
+    let mut l_col_stack = [0.0_f64; 64];
+    let mut l_col_heap = if n > 64 { vec![0.0_f64; n] } else { Vec::new() };
+    let l_col: &mut [f64] = if n > 64 {
+        &mut l_col_heap
+    } else {
+        &mut l_col_stack[..n]
+    };
+
     for i in 0..n {
-        let pivot = matrix[[i, i]];
+        let pivot = data[i * n + i];
         if !pivot.is_finite() || pivot < eps {
-            matrix[[i, i]] = 0.0;
+            data[i * n + i] = 0.0;
             if pivot < -8.0 * eps {
                 nonneg = -1;
             }
         } else {
             rank += 1;
-            for j in (i + 1)..n {
-                let temp = matrix[[j, i]] / pivot;
-                matrix[[j, i]] = temp;
-                matrix[[j, j]] -= temp * temp * pivot;
-                for k in (j + 1)..n {
-                    matrix[[k, j]] -= temp * matrix[[k, i]];
+            let start = i + 1;
+            let len = n - start;
+            if len == 0 {
+                continue;
+            }
+            let (_, tail) = data.split_at_mut(start * n);
+            for (offset, row_k) in tail.chunks_exact_mut(n).enumerate() {
+                let k = start + offset;
+                let raw_k = row_k[i];
+                let temp_k = raw_k / pivot;
+                l_col[offset] = temp_k;
+                row_k[i] = temp_k;
+                // Contiguous row-major AXPY: row_k[start..k] -= l_col[0..offset] * raw_k.
+                let dst = &mut row_k[start..k];
+                let src = &l_col[..offset];
+                for (cell, &temp_j) in dst.iter_mut().zip(src) {
+                    *cell -= temp_j * raw_k;
                 }
+                row_k[k] -= temp_k * temp_k * pivot;
             }
         }
     }
     rank * nonneg
 }
 
+fn chsolve2_row_major(data: &[f64], n: usize, y: &mut [f64]) {
+    for i in 0..n {
+        let row = &data[i * n..i * n + i];
+        let mut temp = y[i];
+        for (&known, &factor) in y[..i].iter().zip(row) {
+            temp -= known * factor;
+        }
+        y[i] = temp;
+    }
+    for i in (0..n).rev() {
+        let diag = data[i * n + i];
+        if diag == 0.0 {
+            y[i] = 0.0;
+        } else {
+            let mut temp = y[i] / diag;
+            for j in (i + 1)..n {
+                temp -= y[j] * data[j * n + i];
+            }
+            y[i] = temp;
+        }
+    }
+}
+
 pub(crate) fn chsolve2(chol: &Array2<f64>, y: &mut [f64]) {
     let n = chol.nrows();
     assert_eq!(n, chol.ncols(), "chsolve2 requires a square matrix");
     assert_eq!(y.len(), n, "chsolve2 right-hand side length must match");
-
-    if let Some(buf) = chol.as_slice() {
-        for i in 0..n {
-            let row = &buf[i * n..i * n + i];
-            let mut temp = y[i];
-            for (&known, &c) in y[..i].iter().zip(row) {
-                temp -= known * c;
-            }
-            y[i] = temp;
-        }
-        for i in (0..n).rev() {
-            let diag = buf[i * n + i];
-            if diag == 0.0 {
-                y[i] = 0.0;
-            } else {
-                let mut temp = y[i] / diag;
-                for (j, &known) in y.iter().enumerate().skip(i + 1) {
-                    temp -= known * buf[j * n + i];
-                }
-                y[i] = temp;
-            }
-        }
-        return;
+    if let Some(data) = chol.as_slice() {
+        chsolve2_row_major(data, n, y);
+    } else {
+        let flat: Vec<f64> = chol.iter().copied().collect();
+        chsolve2_row_major(&flat, n, y);
     }
+}
 
+fn chinv2_row_major(data: &mut [f64], n: usize) {
     for i in 0..n {
-        let mut temp = y[i];
-        for (j, &known) in y.iter().enumerate().take(i) {
-            temp -= known * chol[[i, j]];
-        }
-        y[i] = temp;
-    }
-
-    for i in (0..n).rev() {
-        if chol[[i, i]] == 0.0 {
-            y[i] = 0.0;
-        } else {
-            let mut temp = y[i] / chol[[i, i]];
-            for (j, &known) in y.iter().enumerate().skip(i + 1) {
-                temp -= known * chol[[j, i]];
+        let diag = data[i * n + i];
+        if diag > 0.0 {
+            data[i * n + i] = 1.0 / diag;
+            let (head, tail) = data.split_at_mut((i + 1) * n);
+            let row_i = &head[i * n..i * n + i];
+            for row_j in tail.chunks_exact_mut(n) {
+                let factor = -row_j[i];
+                row_j[i] = factor;
+                for (dst, &val) in row_j[..i].iter_mut().zip(row_i) {
+                    *dst += factor * val;
+                }
             }
-            y[i] = temp;
+        }
+    }
+    for i in 0..n {
+        if data[i * n + i] == 0.0 {
+            for j in 0..i {
+                data[j * n + i] = 0.0;
+            }
+            data[i * n + i..(i + 1) * n].fill(0.0);
+        } else {
+            let (head, tail) = data.split_at_mut((i + 1) * n);
+            let row_i = &mut head[i * n..(i + 1) * n];
+            for (offset, row_j) in tail.chunks_exact(n).enumerate() {
+                let j = i + 1 + offset;
+                let temp = row_j[i] * row_j[j];
+                row_i[j] = temp;
+                for (dst, &val) in row_i[i..j].iter_mut().zip(&row_j[i..j]) {
+                    *dst += temp * val;
+                }
+            }
         }
     }
 }
@@ -237,74 +260,13 @@ pub(crate) fn chsolve2(chol: &Array2<f64>, y: &mut [f64]) {
 pub(crate) fn chinv2(matrix: &mut Array2<f64>) {
     let n = matrix.nrows();
     assert_eq!(n, matrix.ncols(), "chinv2 requires a square matrix");
-
-    if let Some(buf) = matrix.as_slice_mut() {
-        for i in 0..n {
-            let diag = buf[i * n + i];
-            if diag > 0.0 {
-                buf[i * n + i] = 1.0 / diag;
-                for j in (i + 1)..n {
-                    let jn = j * n;
-                    let factor = -buf[jn + i];
-                    buf[jn + i] = factor;
-                    let in_ = i * n;
-                    for k in 0..i {
-                        buf[jn + k] += factor * buf[in_ + k];
-                    }
-                }
-            }
-        }
-        for i in 0..n {
-            let in_ = i * n;
-            if buf[in_ + i] == 0.0 {
-                for j in 0..i {
-                    buf[j * n + i] = 0.0;
-                }
-                buf[in_ + i..in_ + n].fill(0.0);
-            } else {
-                for j in (i + 1)..n {
-                    let jn = j * n;
-                    let temp = buf[jn + i] * buf[jn + j];
-                    buf[in_ + j] = temp;
-                    for k in i..j {
-                        buf[in_ + k] += temp * buf[jn + k];
-                    }
-                }
-            }
-        }
-        return;
-    }
-
-    for i in 0..n {
-        if matrix[[i, i]] > 0.0 {
-            matrix[[i, i]] = 1.0 / matrix[[i, i]];
-            for j in (i + 1)..n {
-                matrix[[j, i]] = -matrix[[j, i]];
-                for k in 0..i {
-                    let update = matrix[[j, i]] * matrix[[i, k]];
-                    matrix[[j, k]] += update;
-                }
-            }
-        }
-    }
-
-    for i in 0..n {
-        if matrix[[i, i]] == 0.0 {
-            for j in 0..i {
-                matrix[[j, i]] = 0.0;
-            }
-            for j in i..n {
-                matrix[[i, j]] = 0.0;
-            }
-        } else {
-            for j in (i + 1)..n {
-                let temp = matrix[[j, i]] * matrix[[j, j]];
-                matrix[[i, j]] = temp;
-                for k in i..j {
-                    let update = temp * matrix[[j, k]];
-                    matrix[[i, k]] += update;
-                }
-            }
+    if let Some(data) = matrix.as_slice_mut() {
+        chinv2_row_major(data, n);
+    } else {
+        let mut flat: Vec<f64> = matrix.iter().copied().collect();
+        chinv2_row_major(&mut flat, n);
+        for (dst, val) in matrix.iter_mut().zip(flat) {
+            *dst = val;
         }
     }
 }

@@ -1,14 +1,30 @@
+use ndarray::Array2;
 use pyo3::prelude::*;
-use rayon::prelude::*;
 use std::fmt;
 
 use crate::constants::{
-    IPCW_SURVIVAL_FLOOR, PARALLEL_THRESHOLD_LARGE, Z_SCORE_90, Z_SCORE_95, Z_SCORE_99,
-    clamped_normal_ci_bounds, exp_clamped, normal_ci_bounds_95, same_time,
+    IPCW_SURVIVAL_FLOOR, Z_SCORE_90, Z_SCORE_95, Z_SCORE_99, clamped_normal_ci_bounds, exp_clamped,
+    normal_ci_bounds_95, same_time,
 };
-use crate::internal::matrix::invert_matrix;
+use crate::internal::matrix::{LuDecomposition, matrix_inverse, matrix_rows};
 use crate::internal::statistical::{compute_censoring_km, km_step_prob_at, normal_sf};
 use crate::internal::validation::value_error;
+
+#[cfg(feature = "python")]
+#[inline]
+fn detach_subdist<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    let mut f = Some(f);
+    match pyo3::Python::try_attach(|py| py.detach(|| (f.take().unwrap())())) {
+        Some(result) => result,
+        None => (f.take().unwrap())(),
+    }
+}
+
+#[cfg(not(feature = "python"))]
+#[inline]
+fn detach_subdist<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
 
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", str, get_all, from_py_object)]
@@ -171,6 +187,301 @@ impl CompetingRisksCIF {
     }
 }
 
+struct FineGrayPrepared {
+    n: usize,
+    p: usize,
+    x_sorted: Vec<f64>,
+    is_competing: Vec<bool>,
+    block_starts: Vec<usize>,
+    block_ends: Vec<usize>,
+    g_block: Vec<f64>,
+    inv_g_block: Vec<f64>,
+    block_to_ev: Vec<usize>,
+    ev_block_count: Vec<f64>,
+    ev_block_x_sum: Vec<f64>,
+    n_ev_blocks: usize,
+}
+
+impl FineGrayPrepared {
+    fn build(
+        time: &[f64],
+        status: &[i32],
+        covariates: &[Vec<f64>],
+        event_type: i32,
+        km_times: &[f64],
+        km_values: &[f64],
+        p: usize,
+    ) -> Self {
+        let n = time.len();
+        let mut indices: Vec<usize> = (0..n).collect();
+        indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
+
+        let mut x_sorted = Vec::with_capacity(n * p);
+        let mut is_competing = Vec::with_capacity(n);
+        for &idx in &indices {
+            x_sorted.extend_from_slice(&covariates[idx]);
+            let s = status[idx];
+            is_competing.push(s != 0 && s != event_type);
+        }
+
+        let mut block_starts = Vec::new();
+        let mut block_ends = Vec::new();
+        let mut g_block = Vec::new();
+        let mut inv_g_block = Vec::new();
+        let mut block_to_ev = Vec::new();
+        let mut ev_block_count = Vec::new();
+        let mut ev_block_x_sum = Vec::new();
+
+        let mut r = 0;
+        while r < n {
+            let t_b = time[indices[r]];
+            let start = r;
+            let mut d_b = 0usize;
+            while r < n && time[indices[r]] == t_b {
+                if status[indices[r]] == event_type {
+                    d_b += 1;
+                }
+                r += 1;
+            }
+            let end = r;
+            let g_val = km_step_prob_at(t_b, km_times, km_values).max(IPCW_SURVIVAL_FLOOR);
+            block_starts.push(start);
+            block_ends.push(end);
+            g_block.push(g_val);
+            inv_g_block.push(1.0 / g_val);
+
+            if d_b > 0 {
+                let eb = ev_block_count.len();
+                block_to_ev.push(eb);
+                ev_block_count.push(d_b as f64);
+                let base = ev_block_x_sum.len();
+                ev_block_x_sum.resize(base + p, 0.0);
+                for pos in start..end {
+                    if status[indices[pos]] == event_type {
+                        let row = &x_sorted[pos * p..(pos + 1) * p];
+                        for k in 0..p {
+                            ev_block_x_sum[base + k] += row[k];
+                        }
+                    }
+                }
+            } else {
+                block_to_ev.push(usize::MAX);
+            }
+        }
+
+        let n_ev_blocks = ev_block_count.len();
+        Self {
+            n,
+            p,
+            x_sorted,
+            is_competing,
+            block_starts,
+            block_ends,
+            g_block,
+            inv_g_block,
+            block_to_ev,
+            ev_block_count,
+            ev_block_x_sum,
+            n_ev_blocks,
+        }
+    }
+}
+
+struct FineGrayScratch {
+    exp_eta: Vec<f64>,
+    pre_s0_ev: Vec<f64>,
+    pre_s1_ev: Vec<f64>,
+    pre_s1_run: Vec<f64>,
+    suf_s1_run: Vec<f64>,
+    x_bar: Vec<f64>,
+    d_inv_s0: Vec<f64>,
+    d_g_inv_s0: Vec<f64>,
+    row_weights: Vec<f64>,
+    gradient: Vec<f64>,
+    neg_hessian: Vec<f64>,
+}
+
+impl FineGrayScratch {
+    fn new(prep: &FineGrayPrepared) -> Self {
+        let n = prep.n;
+        let p = prep.p;
+        let m = prep.block_starts.len();
+        let k_ev = prep.n_ev_blocks;
+        Self {
+            exp_eta: vec![0.0; n],
+            pre_s0_ev: vec![0.0; k_ev],
+            pre_s1_ev: vec![0.0; k_ev * p],
+            pre_s1_run: vec![0.0; p],
+            suf_s1_run: vec![0.0; p],
+            x_bar: vec![0.0; p],
+            d_inv_s0: vec![0.0; m],
+            d_g_inv_s0: vec![0.0; m],
+            row_weights: vec![0.0; n],
+            gradient: vec![0.0; p],
+            neg_hessian: vec![0.0; p * p],
+        }
+    }
+}
+
+fn compute_gradient_neg_hessian_fast(
+    prep: &FineGrayPrepared,
+    beta: &[f64],
+    scratch: &mut FineGrayScratch,
+) -> f64 {
+    let n = prep.n;
+    let p = prep.p;
+    let m = prep.block_starts.len();
+
+    scratch.gradient.fill(0.0);
+    scratch.neg_hessian.fill(0.0);
+    if prep.n_ev_blocks == 0 {
+        return 0.0;
+    }
+
+    let all_zero_beta = beta.iter().all(|&b| b == 0.0);
+    if all_zero_beta {
+        scratch.exp_eta.fill(1.0);
+    } else {
+        for (e_dst, x_row) in scratch
+            .exp_eta
+            .iter_mut()
+            .zip(prep.x_sorted.chunks_exact(p))
+        {
+            let mut eta = 0.0;
+            for (&b, &xv) in beta.iter().zip(x_row.iter()) {
+                eta += b * xv;
+            }
+            *e_dst = exp_clamped(eta);
+        }
+    }
+
+    // Pass 1 (forward over time blocks): competing-event prefix sums strictly before each event block.
+    scratch.pre_s1_run.fill(0.0);
+    let mut pre_s0 = 0.0;
+    for b in 0..m {
+        let eb = prep.block_to_ev[b];
+        if eb != usize::MAX {
+            scratch.pre_s0_ev[eb] = pre_s0;
+            scratch.pre_s1_ev[eb * p..(eb + 1) * p].copy_from_slice(&scratch.pre_s1_run);
+        }
+        let inv_g = prep.inv_g_block[b];
+        for r in prep.block_starts[b]..prep.block_ends[b] {
+            if prep.is_competing[r] {
+                let w = scratch.exp_eta[r] * inv_g;
+                pre_s0 += w;
+                let row = &prep.x_sorted[r * p..(r + 1) * p];
+                for (pre, &x) in scratch.pre_s1_run.iter_mut().zip(row).take(p) {
+                    *pre += w * x;
+                }
+            }
+        }
+    }
+
+    // Pass 2 (backward over time blocks): suffix sums over t_j >= t_i, combine with G(t_i) * prefix.
+    scratch.suf_s1_run.fill(0.0);
+    let mut suf_s0 = 0.0;
+    let mut ll = 0.0;
+    for b in (0..m).rev() {
+        for r in prep.block_starts[b]..prep.block_ends[b] {
+            let w = scratch.exp_eta[r];
+            suf_s0 += w;
+            let row = &prep.x_sorted[r * p..(r + 1) * p];
+            for (suf, &x) in scratch.suf_s1_run.iter_mut().zip(row).take(p) {
+                *suf += w * x;
+            }
+        }
+
+        let eb = prep.block_to_ev[b];
+        if eb != usize::MAX {
+            let g_b = prep.g_block[b];
+            let d_b = prep.ev_block_count[eb];
+            let s0 = suf_s0 + g_b * scratch.pre_s0_ev[eb];
+            let inv_s0 = 1.0 / s0;
+            let ev_x = &prep.ev_block_x_sum[eb * p..(eb + 1) * p];
+
+            if !all_zero_beta {
+                let mut sum_eta = 0.0;
+                for k in 0..p {
+                    sum_eta += beta[k] * ev_x[k];
+                }
+                ll += sum_eta;
+            }
+            ll -= d_b * s0.ln();
+
+            scratch.d_inv_s0[b] = d_b * inv_s0;
+            scratch.d_g_inv_s0[b] = d_b * g_b * inv_s0;
+
+            let pre_s1 = &scratch.pre_s1_ev[eb * p..(eb + 1) * p];
+            for k in 0..p {
+                let xb = (scratch.suf_s1_run[k] + g_b * pre_s1[k]) * inv_s0;
+                scratch.x_bar[k] = xb;
+                scratch.gradient[k] += ev_x[k] - d_b * xb;
+            }
+
+            // Accumulate -d_b * x_bar * x_bar^T into upper triangle of neg_hessian.
+            for k in 0..p {
+                let d_xk = d_b * scratch.x_bar[k];
+                let hrow = &mut scratch.neg_hessian[k * p..(k + 1) * p];
+                for (h, &xb_l) in hrow[k..p].iter_mut().zip(&scratch.x_bar[k..p]) {
+                    *h -= d_xk * xb_l;
+                }
+            }
+        } else {
+            scratch.d_inv_s0[b] = 0.0;
+            scratch.d_g_inv_s0[b] = 0.0;
+        }
+    }
+
+    // Pass 3: swap summation order for sum_b (d_b / S0_b) * S2_b into a single weighted Gram matrix.
+    let mut p_acc = 0.0;
+    for slot in &mut scratch.d_inv_s0 {
+        p_acc += *slot;
+        *slot = p_acc;
+    }
+    let mut q_acc = 0.0;
+    for slot in scratch.d_g_inv_s0.iter_mut().rev() {
+        let cur = *slot;
+        *slot = q_acc;
+        q_acc += cur;
+    }
+
+    for c in 0..m {
+        let pc = scratch.d_inv_s0[c];
+        let qc_inv_g = scratch.d_g_inv_s0[c] * prep.inv_g_block[c];
+        for r in prep.block_starts[c]..prep.block_ends[c] {
+            let e = scratch.exp_eta[r];
+            let mut w = e * pc;
+            if prep.is_competing[r] {
+                w += e * qc_inv_g;
+            }
+            scratch.row_weights[r] = w;
+        }
+    }
+
+    for r in 0..n {
+        let w = scratch.row_weights[r];
+        if w == 0.0 {
+            continue;
+        }
+        let xr = &prep.x_sorted[r * p..(r + 1) * p];
+        for k in 0..p {
+            let wxk = w * xr[k];
+            let hrow = &mut scratch.neg_hessian[k * p..(k + 1) * p];
+            for l in k..p {
+                hrow[l] += wxk * xr[l];
+            }
+        }
+    }
+
+    for k in 0..p {
+        for l in (k + 1)..p {
+            scratch.neg_hessian[l * p + k] = scratch.neg_hessian[k * p + l];
+        }
+    }
+
+    ll
+}
+
 pub(crate) fn finegray_regression_core(
     time: &[f64],
     status: &[i32],
@@ -207,74 +518,52 @@ pub(crate) fn finegray_regression_core(
         };
     }
 
-    let n_events = status.iter().filter(|&&s| s == event_type).count();
-    let n_competing = status
-        .iter()
-        .filter(|&&s| s != 0 && s != event_type)
-        .count();
-    let n_censored = status.iter().filter(|&&s| s == 0).count();
+    let mut n_events = 0usize;
+    let mut n_competing = 0usize;
+    let mut n_censored = 0usize;
+    for &s in status {
+        if s == event_type {
+            n_events += 1;
+        } else if s == 0 {
+            n_censored += 1;
+        } else {
+            n_competing += 1;
+        }
+    }
 
     let (km_times, km_values) = compute_censoring_km(time, status);
+    let prep = FineGrayPrepared::build(
+        time, status, covariates, event_type, &km_times, &km_values, p,
+    );
 
-    let mut indices: Vec<usize> = (0..n).collect();
-    indices.sort_by(|&a, &b| time[a].total_cmp(&time[b]));
-
+    let mut scratch = FineGrayScratch::new(&prep);
     let mut beta = vec![0.0; p];
+    let mut log_likelihood_null = 0.0;
     let mut converged = false;
     let mut iterations = 0;
-
-    let event_indices: Vec<usize> = indices
-        .iter()
-        .filter(|&&i| status[i] == event_type)
-        .copied()
-        .collect();
-
-    let log_likelihood_null = compute_log_likelihood(
-        &event_indices,
-        &vec![0.0; p],
-        time,
-        status,
-        covariates,
-        event_type,
-        &km_times,
-        &km_values,
-    );
 
     for iter in 0..max_iter {
         iterations = iter + 1;
 
-        let (gradient, hessian, _ll) = compute_gradient_hessian(
-            &event_indices,
-            &beta,
-            time,
-            status,
-            covariates,
-            event_type,
-            &km_times,
-            &km_values,
-        );
-
-        let neg_hessian: Vec<Vec<f64>> = hessian
-            .iter()
-            .map(|row| row.iter().map(|&x| -x).collect())
-            .collect();
-
-        let hess_inv = match invert_matrix(&neg_hessian) {
-            Some(inv) => inv,
-            None => break,
-        };
-
-        let mut delta = vec![0.0; p];
-        for i in 0..p {
-            for j in 0..p {
-                delta[i] += hess_inv[i][j] * gradient[j];
-            }
+        let ll = compute_gradient_neg_hessian_fast(&prep, &beta, &mut scratch);
+        if iter == 0 {
+            log_likelihood_null = ll;
         }
 
-        let max_delta = delta.iter().map(|&d| d.abs()).fold(0.0, f64::max);
+        let neg_hess_mat = Array2::from_shape_vec((p, p), scratch.neg_hessian.clone())
+            .expect("neg_hessian dimensions match p * p");
+        let Ok(lu) = LuDecomposition::decompose(&neg_hess_mat) else {
+            break;
+        };
+        let Ok(delta) = lu.solve(&scratch.gradient) else {
+            break;
+        };
 
+        let mut max_delta = 0.0f64;
         for i in 0..p {
-            beta[i] += delta[i];
+            let d = delta[i];
+            max_delta = max_delta.max(d.abs());
+            beta[i] += d;
         }
 
         if max_delta < eps {
@@ -283,34 +572,15 @@ pub(crate) fn finegray_regression_core(
         }
     }
 
-    let log_likelihood = compute_log_likelihood(
-        &event_indices,
-        &beta,
-        time,
-        status,
-        covariates,
-        event_type,
-        &km_times,
-        &km_values,
-    );
-
-    let (_, hessian, _) = compute_gradient_hessian(
-        &event_indices,
-        &beta,
-        time,
-        status,
-        covariates,
-        event_type,
-        &km_times,
-        &km_values,
-    );
-
-    let neg_hessian: Vec<Vec<f64>> = hessian
-        .iter()
-        .map(|row| row.iter().map(|&x| -x).collect())
-        .collect();
-
-    let variance_matrix = invert_matrix(&neg_hessian).unwrap_or_else(|| vec![vec![0.0; p]; p]);
+    let log_likelihood = compute_gradient_neg_hessian_fast(&prep, &beta, &mut scratch);
+    if iterations == 0 {
+        log_likelihood_null = log_likelihood;
+    }
+    let neg_hess_mat = Array2::from_shape_vec((p, p), scratch.neg_hessian)
+        .expect("neg_hessian dimensions match p * p");
+    let variance_matrix = matrix_inverse(&neg_hess_mat)
+        .map(|inv| matrix_rows(&inv))
+        .unwrap_or_else(|| vec![vec![0.0; p]; p]);
 
     let std_errors: Vec<f64> = (0..p)
         .map(|i| variance_matrix[i][i].max(0.0).sqrt())
@@ -350,182 +620,6 @@ pub(crate) fn finegray_regression_core(
         convergence: converged,
         iterations,
     }
-}
-
-fn compute_log_likelihood(
-    event_indices: &[usize],
-    beta: &[f64],
-    time: &[f64],
-    status: &[i32],
-    covariates: &[Vec<f64>],
-    event_type: i32,
-    km_times: &[f64],
-    km_values: &[f64],
-) -> f64 {
-    let n = time.len();
-    let p = beta.len();
-
-    let mut ll = 0.0;
-
-    for &i in event_indices {
-        let t_i = time[i];
-
-        let mut eta_i = 0.0;
-        for k in 0..p {
-            eta_i += beta[k] * covariates[i][k];
-        }
-
-        let mut sum_exp_eta = 0.0;
-        for j in 0..n {
-            let in_risk_set = if status[j] == 0 || status[j] == event_type {
-                time[j] >= t_i
-            } else {
-                true
-            };
-
-            if in_risk_set {
-                let mut eta_j = 0.0;
-                for k in 0..p {
-                    eta_j += beta[k] * covariates[j][k];
-                }
-
-                let weight = if status[j] != 0 && status[j] != event_type && time[j] < t_i {
-                    let g_ti = km_step_prob_at(t_i, km_times, km_values).max(IPCW_SURVIVAL_FLOOR);
-                    let g_tj =
-                        km_step_prob_at(time[j], km_times, km_values).max(IPCW_SURVIVAL_FLOOR);
-                    g_ti / g_tj
-                } else {
-                    1.0
-                };
-
-                sum_exp_eta += weight * exp_clamped(eta_j);
-            }
-        }
-
-        ll += eta_i - sum_exp_eta.ln();
-    }
-
-    ll
-}
-
-fn compute_gradient_hessian(
-    event_indices: &[usize],
-    beta: &[f64],
-    time: &[f64],
-    status: &[i32],
-    covariates: &[Vec<f64>],
-    event_type: i32,
-    km_times: &[f64],
-    km_values: &[f64],
-) -> (Vec<f64>, Vec<Vec<f64>>, f64) {
-    let n = time.len();
-    let p = beta.len();
-
-    let mut gradient = vec![0.0; p];
-    let mut hessian = vec![vec![0.0; p]; p];
-    let mut ll = 0.0;
-
-    let compute_event_contribution = |i: usize| -> (Vec<f64>, Vec<Vec<f64>>, f64) {
-        let t_i = time[i];
-        let mut local_grad = vec![0.0; p];
-        let mut local_hess = vec![vec![0.0; p]; p];
-
-        let mut eta_i = 0.0;
-        for k in 0..p {
-            eta_i += beta[k] * covariates[i][k];
-        }
-
-        let mut s0 = 0.0;
-        let mut s1 = vec![0.0; p];
-        let mut s2 = vec![vec![0.0; p]; p];
-
-        for j in 0..n {
-            let in_risk_set = if status[j] == 0 || status[j] == event_type {
-                time[j] >= t_i
-            } else {
-                true
-            };
-
-            if in_risk_set {
-                let mut eta_j = 0.0;
-                for k in 0..p {
-                    eta_j += beta[k] * covariates[j][k];
-                }
-
-                let weight = if status[j] != 0 && status[j] != event_type && time[j] < t_i {
-                    let g_ti = km_step_prob_at(t_i, km_times, km_values).max(IPCW_SURVIVAL_FLOOR);
-                    let g_tj =
-                        km_step_prob_at(time[j], km_times, km_values).max(IPCW_SURVIVAL_FLOOR);
-                    g_ti / g_tj
-                } else {
-                    1.0
-                };
-
-                let exp_eta = exp_clamped(eta_j);
-                let w_exp = weight * exp_eta;
-
-                s0 += w_exp;
-
-                for k in 0..p {
-                    s1[k] += w_exp * covariates[j][k];
-                }
-
-                for k in 0..p {
-                    for l in 0..p {
-                        s2[k][l] += w_exp * covariates[j][k] * covariates[j][l];
-                    }
-                }
-            }
-        }
-
-        let local_ll = eta_i - s0.ln();
-
-        for k in 0..p {
-            local_grad[k] = covariates[i][k] - s1[k] / s0;
-        }
-
-        for k in 0..p {
-            for l in 0..p {
-                local_hess[k][l] = -(s2[k][l] / s0 - (s1[k] / s0) * (s1[l] / s0));
-            }
-        }
-
-        (local_grad, local_hess, local_ll)
-    };
-
-    if event_indices.len() > PARALLEL_THRESHOLD_LARGE {
-        let results: Vec<_> = event_indices
-            .par_iter()
-            .map(|&i| compute_event_contribution(i))
-            .collect();
-
-        for (local_grad, local_hess, local_ll) in results {
-            ll += local_ll;
-            for k in 0..p {
-                gradient[k] += local_grad[k];
-            }
-            for k in 0..p {
-                for l in 0..p {
-                    hessian[k][l] += local_hess[k][l];
-                }
-            }
-        }
-    } else {
-        for &i in event_indices {
-            let (local_grad, local_hess, local_ll) = compute_event_contribution(i);
-            ll += local_ll;
-            for k in 0..p {
-                gradient[k] += local_grad[k];
-            }
-            for k in 0..p {
-                for l in 0..p {
-                    hessian[k][l] += local_hess[k][l];
-                }
-            }
-        }
-    }
-
-    (gradient, hessian, ll)
 }
 
 pub(crate) fn competing_risks_cif_core(
@@ -641,14 +735,9 @@ pub fn finegray_regression(
 ) -> PyResult<FineGrayResult> {
     validate_finegray_regression_input(&time, &status, &covariates, event_type, max_iter, eps)?;
 
-    Ok(finegray_regression_core(
-        &time,
-        &status,
-        &covariates,
-        event_type,
-        max_iter,
-        eps,
-    ))
+    Ok(detach_subdist(move || {
+        finegray_regression_core(&time, &status, &covariates, event_type, max_iter, eps)
+    }))
 }
 
 #[pyfunction]
@@ -661,12 +750,9 @@ pub fn competing_risks_cif(
 ) -> PyResult<CompetingRisksCIF> {
     validate_competing_risks_input(&time, &status, event_type, confidence_level)?;
 
-    Ok(competing_risks_cif_core(
-        &time,
-        &status,
-        event_type,
-        confidence_level,
-    ))
+    Ok(detach_subdist(move || {
+        competing_risks_cif_core(&time, &status, event_type, confidence_level)
+    }))
 }
 
 fn validate_survival_outcome(time: &[f64], status: &[i32], event_type: i32) -> PyResult<()> {
@@ -931,5 +1017,33 @@ mod tests {
 
         assert!(result.hazard_ratio()[0].is_finite());
         assert!(result.summary().contains("Fine-Gray"));
+    }
+
+    #[test]
+    fn test_finegray_regression_ties_and_competing_converges() {
+        let mut rng = crate::internal::rng::Rng::with_seed(555);
+        let (n, p) = (60, 4);
+        let time: Vec<f64> = (0..n).map(|_| (rng.usize(1..=15) as f64) * 0.5).collect();
+        let status: Vec<i32> = (0..n).map(|_| rng.usize(0..3) as i32).collect();
+        let covariates: Vec<Vec<f64>> = (0..n)
+            .map(|_| (0..p).map(|_| rng.f64() * 2.0 - 1.0).collect())
+            .collect();
+
+        let result = finegray_regression_core(&time, &status, &covariates, 1, 25, 1e-9);
+        assert!(result.convergence);
+        assert!(result.log_likelihood >= result.log_likelihood_null - 1e-10);
+        assert!(
+            result
+                .std_errors
+                .iter()
+                .all(|&se| se.is_finite() && se > 0.0)
+        );
+        for k in 0..p {
+            for l in (k + 1)..p {
+                assert!(
+                    (result.variance_matrix[k][l] - result.variance_matrix[l][k]).abs() < 1e-12
+                );
+            }
+        }
     }
 }

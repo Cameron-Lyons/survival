@@ -1,10 +1,13 @@
-use crate::core::strata_order::stratum_groups;
+use crate::core::risk_sweep::{sort_rows_by_time, sort_rows_by_u64_key};
+use crate::core::strata_order::DenseGroups;
+use crate::core::time_order::total_order_key;
 use crate::error::SurvivalResult;
 use crate::internal::typed_inputs::{AndersenGillInput, CountingProcessData, Weights};
 use crate::internal::validation::{
     validate_binary_i32, validate_finite, validate_length, validate_non_negative,
 };
 use crate::regression::TieMethod;
+use rayon::prelude::*;
 
 pub fn agmart(input: &AndersenGillInput, method: TieMethod) -> SurvivalResult<Vec<f64>> {
     let n = input.counting.len();
@@ -25,8 +28,8 @@ pub fn agmart(input: &AndersenGillInput, method: TieMethod) -> SurvivalResult<Ve
         validate_length(n, strata.len(), "strata")?;
     }
     let weights = input.weights_or_unit_cow();
-    let strata = input.strata_or_default_cow();
     if super::martingale_log::needs_log_space(&input.score, &weights) {
+        let strata = input.strata_or_default_cow();
         return super::martingale_log::martingale_log(
             Some(&input.counting.start),
             &input.counting.stop,
@@ -37,15 +40,43 @@ pub fn agmart(input: &AndersenGillInput, method: TieMethod) -> SurvivalResult<Ve
             method,
         );
     }
-    Ok(agmart_rows(
-        &input.counting.start,
-        &input.counting.stop,
-        &input.counting.event,
-        &input.score,
-        &weights,
-        &strata,
-        method,
-    ))
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let start = &input.counting.start;
+    let stop = &input.counting.stop;
+    let event = &input.counting.event;
+    let score = &input.score;
+    match &input.strata {
+        None => Ok(agmart_single(
+            start,
+            stop,
+            event,
+            score,
+            &weights,
+            method.is_efron(),
+        )),
+        Some(strata) => Ok(agmart_rows(
+            start, stop, event, score, &weights, strata, method,
+        )),
+    }
+}
+
+fn agmart_single(
+    start: &[f64],
+    stop: &[f64],
+    event: &[i32],
+    score: &[f64],
+    weights: &[f64],
+    efron: bool,
+) -> Vec<f64> {
+    let n = stop.len();
+    let asc = sort_rows_by_time(stop, &(0..n).collect::<Vec<_>>());
+    let mut resid = vec![0.0; n];
+    for (row, val) in agmart_stratum(&asc, start, stop, event, score, weights, efron) {
+        resid[row] = val;
+    }
+    resid
 }
 
 pub(crate) fn agmart_rows(
@@ -58,58 +89,44 @@ pub(crate) fn agmart_rows(
     method: TieMethod,
 ) -> Vec<f64> {
     let n = start.len();
-
-    let mut ignore = vec![true; n];
-    for (_, rows) in stratum_groups(strata) {
-        let mut event_times: Vec<f64> = rows
-            .iter()
-            .filter(|&&i| event[i] == 1)
-            .map(|&i| stop[i])
-            .collect();
-        event_times.sort_by(f64::total_cmp);
-        event_times.dedup();
-        for &i in &rows {
-            let below_start = event_times.partition_point(|&t| t <= start[i]);
-            let below_stop = event_times.partition_point(|&t| t <= stop[i]);
-            ignore[i] = below_start == below_stop;
+    if n == 0 {
+        return Vec::new();
+    }
+    let efron = method.is_efron();
+    let groups = DenseGroups::new(strata);
+    if groups.count == 1 {
+        return agmart_single(start, stop, event, score, weights, efron);
+    }
+    let mut counts = vec![0usize; groups.count];
+    for &g in &groups.ids {
+        counts[g] += 1;
+    }
+    let mut buckets: Vec<Vec<usize>> = counts.into_iter().map(Vec::with_capacity).collect();
+    for (row, &g) in groups.ids.iter().enumerate() {
+        buckets[g].push(row);
+    }
+    let run_bucket = |rows: &[usize]| {
+        let asc = sort_rows_by_time(stop, rows);
+        agmart_stratum(&asc, start, stop, event, score, weights, efron)
+    };
+    let parts: Vec<Vec<(usize, f64)>> = if n >= 8192 {
+        buckets.par_iter().map(|b| run_bucket(b)).collect()
+    } else {
+        buckets.iter().map(|b| run_bucket(b)).collect()
+    };
+    let mut resid = vec![0.0; n];
+    for part in parts {
+        for (row, val) in part {
+            resid[row] = val;
         }
     }
-    let nused = ignore.iter().filter(|&&flag| !flag).count();
-
-    let mut sort_stop: Vec<usize> = (0..n).collect();
-    sort_stop.sort_by(|&a, &b| {
-        ignore[a]
-            .cmp(&ignore[b])
-            .then_with(|| strata[a].cmp(&strata[b]))
-            .then_with(|| stop[b].total_cmp(&stop[a]))
-    });
-    let mut sort_start: Vec<usize> = (0..n).collect();
-    sort_start.sort_by(|&a, &b| {
-        ignore[a]
-            .cmp(&ignore[b])
-            .then_with(|| strata[a].cmp(&strata[b]))
-            .then_with(|| start[b].total_cmp(&start[a]))
-    });
-
-    agmart3(
-        nused,
-        start,
-        stop,
-        event,
-        score,
-        weights,
-        strata,
-        &sort_start,
-        &sort_stop,
-        method,
-    )
+    resid
 }
 
 /// [`agmart_rows`] for rows whose (stratum, stop, row) order is known, as a
 /// fit's sorted rows are.  Walking that order gives the used rows (those with
 /// an event time of their stratum in `(start, stop]`) and their descending
 /// stop order without a sort; only the start order is sorted, per stratum.
-/// Both orders list just the used rows, the only ones [`agmart3`] reads.
 pub(crate) fn agmart_rows_ordered(
     order: &[usize],
     start: &[f64],
@@ -120,49 +137,193 @@ pub(crate) fn agmart_rows_ordered(
     strata: &[i32],
     method: TieMethod,
 ) -> Vec<f64> {
-    let mut sort_stop = Vec::with_capacity(order.len());
-    let mut sort_start = Vec::with_capacity(order.len());
+    let n = start.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let efron = method.is_efron();
+    let mut spans = Vec::new();
     let mut first = 0;
     while first < order.len() {
         let label = strata[order[first]];
         let end = first + order[first..].partition_point(|&row| strata[row] == label);
-        let rows = &order[first..end];
-        let used = spans_an_event(rows, start, stop, event);
-        // Descending stop as `total_cmp` orders it (+0.0 before -0.0), ties
-        // in row order as a stable sort leaves them.
-        let mut run_end = rows.len();
-        while run_end > 0 {
-            let bits = stop[rows[run_end - 1]].to_bits();
-            let run_start = rows[..run_end]
-                .iter()
-                .rposition(|&row| stop[row].to_bits() != bits)
-                .map_or(0, |position| position + 1);
-            sort_stop.extend((run_start..run_end).filter(|&p| used[p]).map(|p| rows[p]));
-            run_end = run_start;
-        }
-        let stratum_start = sort_start.len();
-        sort_start.extend(
-            rows.iter()
-                .zip(&used)
-                .filter(|(_, used)| **used)
-                .map(|(&row, _)| row),
-        );
-        sort_start[stratum_start..]
-            .sort_unstable_by(|&a, &b| start[b].total_cmp(&start[a]).then(a.cmp(&b)));
+        spans.push((first, end));
         first = end;
     }
-    agmart3(
-        sort_stop.len(),
-        start,
-        stop,
-        event,
-        score,
-        weights,
-        strata,
-        &sort_start,
-        &sort_stop,
-        method,
-    )
+    let mut resid = vec![0.0; n];
+    if spans.len() >= 2 && n >= 8192 {
+        let parts: Vec<Vec<(usize, f64)>> = spans
+            .par_iter()
+            .map(|&(s, e)| agmart_stratum(&order[s..e], start, stop, event, score, weights, efron))
+            .collect();
+        for part in parts {
+            for (row, val) in part {
+                resid[row] = val;
+            }
+        }
+    } else {
+        for (s, e) in spans {
+            for (row, val) in
+                agmart_stratum(&order[s..e], start, stop, event, score, weights, efron)
+            {
+                resid[row] = val;
+            }
+        }
+    }
+    resid
+}
+
+/// Computes Andersen-Gill martingale residuals for one stratum whose `rows` are in
+/// stable ascending `(stop, row)` order. Uses compact local indexing for cache locality
+/// and is shared by `agmart_rows` and `agmart_rows_ordered` for exact bitwise parity.
+fn agmart_stratum(
+    rows: &[usize],
+    start: &[f64],
+    stop: &[f64],
+    event: &[i32],
+    score: &[f64],
+    weights: &[f64],
+    efron: bool,
+) -> Vec<(usize, f64)> {
+    let used = spans_an_event(rows, start, stop, event);
+
+    // Compact used rows in descending `stop` order (ties in ascending input row order).
+    let mut orig_rows = Vec::with_capacity(rows.len());
+    let mut run_end = rows.len();
+    while run_end > 0 {
+        let bits = stop[rows[run_end - 1]].to_bits();
+        let run_start = rows[..run_end]
+            .iter()
+            .rposition(|&row| stop[row].to_bits() != bits)
+            .map_or(0, |position| position + 1);
+        for p in run_start..run_end {
+            if used[p] {
+                orig_rows.push(rows[p]);
+            }
+        }
+        run_end = run_start;
+    }
+    let m = orig_rows.len();
+    if m == 0 {
+        return Vec::new();
+    }
+
+    // Build compact per-stratum arrays indexed by `0..m` (already in descending stop order!).
+    let mut loc_start = Vec::with_capacity(m);
+    let mut loc_stop = Vec::with_capacity(m);
+    let mut loc_event = Vec::with_capacity(m);
+    let mut loc_score = Vec::with_capacity(m);
+    let mut loc_weight = Vec::with_capacity(m);
+    for &row in &orig_rows {
+        loc_start.push(start[row]);
+        loc_stop.push(stop[row]);
+        loc_event.push(event[row]);
+        loc_score.push(score[row]);
+        loc_weight.push(weights[row]);
+    }
+
+    // Sort local indices `0..m` by descending `start`, preserving input order on ties.
+    let sort1: Vec<usize> = if u32::try_from(m).is_ok() {
+        let mut keyed: Vec<(u64, u32)> = (0..m)
+            .map(|i| (!total_order_key(loc_start[i]), i as u32))
+            .collect();
+        sort_rows_by_u64_key(&mut keyed);
+        keyed.into_iter().map(|(_, i)| i as usize).collect()
+    } else {
+        let mut s: Vec<usize> = (0..m).collect();
+        s.sort_unstable_by(|&a, &b| {
+            loc_start[b]
+                .total_cmp(&loc_start[a])
+                .then(orig_rows[a].cmp(&orig_rows[b]))
+        });
+        s
+    };
+
+    let mut loc_resid = vec![0.0; m];
+    let mut atrisk = vec![false; m];
+    let mut person1 = 0usize;
+    let mut denom = 0.0;
+    let mut cumhaz = 0.0;
+    let mut person2 = 0usize;
+
+    while person2 < m {
+        let mut k = person2;
+        while k < m && loc_event[k] <= 0 {
+            k += 1;
+        }
+        if k == m {
+            break;
+        }
+        let dtime = loc_stop[k];
+
+        while person1 < m {
+            let p1 = sort1[person1];
+            if loc_start[p1] < dtime {
+                break;
+            }
+            if atrisk[p1] {
+                denom -= loc_score[p1] * loc_weight[p1];
+                loc_resid[p1] -= cumhaz * loc_score[p1];
+            }
+            person1 += 1;
+        }
+
+        let mut deaths = 0.0;
+        let mut e_denom = 0.0;
+        let mut wtsum = 0.0;
+        k = person2;
+        while k < m && loc_stop[k] >= dtime {
+            let sw = loc_score[k] * loc_weight[k];
+            if loc_event[k] == 1 {
+                atrisk[k] = true;
+                loc_resid[k] = 1.0 + cumhaz * loc_score[k];
+                deaths += 1.0;
+                denom += sw;
+                e_denom += sw;
+                wtsum += loc_weight[k];
+            } else if loc_start[k] < dtime {
+                denom += sw;
+                atrisk[k] = true;
+                loc_resid[k] = cumhaz * loc_score[k];
+            }
+            k += 1;
+        }
+
+        let hazard;
+        if !efron || deaths == 1.0 {
+            hazard = wtsum / denom;
+            person2 = k;
+        } else {
+            let mut total = 0.0;
+            let mut e_hazard = 0.0;
+            let wt = wtsum / deaths;
+            for i in 0..deaths as usize {
+                let temp = i as f64 / deaths;
+                let step_h = wt / (denom - temp * e_denom);
+                total += step_h;
+                e_hazard += step_h * (1.0 - temp);
+            }
+            hazard = total;
+            let temp = hazard - e_hazard;
+            while person2 < k {
+                if loc_event[person2] > 0 {
+                    loc_resid[person2] += temp * loc_score[person2];
+                }
+                person2 += 1;
+            }
+        }
+        cumhaz += hazard;
+    }
+
+    while person1 < m {
+        let p1 = sort1[person1];
+        if atrisk[p1] {
+            loc_resid[p1] -= cumhaz * loc_score[p1];
+        }
+        person1 += 1;
+    }
+
+    orig_rows.into_iter().zip(loc_resid).collect()
 }
 
 /// Whether each of a stratum's `rows`, in ascending stop order, has an event
@@ -175,10 +336,10 @@ fn spans_an_event(rows: &[usize], start: &[f64], stop: &[f64], event: &[i32]) ->
     let mut first = 0;
     while first < rows.len() {
         let time = stop[rows[first]];
-        let end = rows[first..]
-            .iter()
-            .position(|&row| stop[row] != time)
-            .map_or(rows.len(), |length| first + length);
+        let mut end = first + 1;
+        while end < rows.len() && stop[rows[end]] == time {
+            end += 1;
+        }
         if rows[first..end].iter().any(|&row| event[row] == 1) {
             last_event = time;
         }
@@ -188,131 +349,6 @@ fn spans_an_event(rows: &[usize], start: &[f64], stop: &[f64], event: &[i32]) ->
         first = end;
     }
     used
-}
-
-pub(crate) fn agmart3(
-    nused: usize,
-    tstart: &[f64],
-    tstop: &[f64],
-    event: &[i32],
-    score: &[f64],
-    weight: &[f64],
-    strata: &[i32],
-    sort1: &[usize],
-    sort2: &[usize],
-    method: TieMethod,
-) -> Vec<f64> {
-    let nr = tstart.len();
-    let mut resid = vec![0.0; nr];
-    let mut atrisk = vec![false; nr];
-    if nused == 0 {
-        return resid;
-    }
-
-    let mut person1 = 0;
-    let mut denom = 0.0;
-    let mut cumhaz = 0.0;
-    let mut istrat = strata[sort2[0]];
-    let mut person2 = 0;
-    while person2 < nused {
-        let mut dtime = 0.0;
-        let mut k = person2;
-        while k < nused {
-            let p2 = sort2[k];
-            if strata[p2] != istrat {
-                while person1 < nused {
-                    let p1 = sort1[person1];
-                    if strata[p1] != istrat {
-                        break;
-                    }
-                    resid[p1] -= cumhaz * score[p1];
-                    person1 += 1;
-                }
-                cumhaz = 0.0;
-                denom = 0.0;
-                istrat = strata[p2];
-                person2 = person1;
-            }
-            if event[p2] > 0 {
-                dtime = tstop[p2];
-                break;
-            }
-            k += 1;
-        }
-        if k == nused {
-            break;
-        }
-
-        while person1 < nused {
-            let p1 = sort1[person1];
-            if tstart[p1] < dtime || strata[p1] != istrat {
-                break;
-            }
-            if atrisk[p1] {
-                denom -= score[p1] * weight[p1];
-                resid[p1] -= cumhaz * score[p1];
-            }
-            person1 += 1;
-        }
-
-        let mut deaths = 0.0;
-        let mut e_denom = 0.0;
-        let mut wtsum = 0.0;
-        k = person2;
-        while k < nused {
-            let p2 = sort2[k];
-            if tstop[p2] < dtime || strata[p2] != istrat {
-                break;
-            }
-            if event[p2] == 1 {
-                atrisk[p2] = true;
-                resid[p2] = 1.0 + cumhaz * score[p2];
-                deaths += 1.0;
-                denom += score[p2] * weight[p2];
-                e_denom += score[p2] * weight[p2];
-                wtsum += weight[p2];
-            } else if tstart[p2] < dtime {
-                denom += score[p2] * weight[p2];
-                atrisk[p2] = true;
-                resid[p2] = cumhaz * score[p2];
-            }
-            k += 1;
-        }
-
-        let hazard;
-        if !method.is_efron() || deaths == 1.0 {
-            hazard = wtsum / denom;
-            person2 = k;
-        } else {
-            let mut total = 0.0;
-            let mut e_hazard = 0.0;
-            wtsum /= deaths;
-            for i in 0..deaths as usize {
-                let temp = i as f64 / deaths;
-                total += wtsum / (denom - temp * e_denom);
-                e_hazard += wtsum * (1.0 - temp) / (denom - temp * e_denom);
-            }
-            hazard = total;
-            let temp = hazard - e_hazard;
-            while person2 < k {
-                let p2 = sort2[person2];
-                if event[p2] > 0 {
-                    resid[p2] += temp * score[p2];
-                }
-                person2 += 1;
-            }
-        }
-        cumhaz += hazard;
-    }
-
-    while person1 < nused {
-        let p1 = sort1[person1];
-        if atrisk[p1] {
-            resid[p1] -= cumhaz * score[p1];
-        }
-        person1 += 1;
-    }
-    resid
 }
 
 #[cfg(test)]

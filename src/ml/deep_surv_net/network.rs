@@ -64,15 +64,15 @@ impl DeepSurvNetwork {
     }
 }
 
-fn compute_cox_gradient_cpu(
+fn compute_cox_loss_and_gradient_cpu(
     risk_scores: &[f32],
     time: &[f64],
     status: &[i32],
     batch_indices: &[usize],
-) -> Vec<f32> {
+) -> (f64, Vec<f32>) {
     let n = batch_indices.len();
     if n == 0 {
-        return Vec::new();
+        return (0.0, Vec::new());
     }
 
     let mut sorted_order: Vec<usize> = (0..n).collect();
@@ -86,16 +86,26 @@ fn compute_cox_gradient_cpu(
         .iter()
         .copied()
         .fold(f32::NEG_INFINITY, f32::max);
-    let exp_risks: Vec<f32> = risk_scores
-        .iter()
-        .map(|&r| (r - max_risk).clamp(-700.0, 700.0).exp())
-        .collect();
+    let max_risk_f64 = max_risk as f64;
+    let mut exp_risks = Vec::with_capacity(n);
+    for &r in risk_scores {
+        exp_risks.push((r - max_risk).clamp(-700.0, 700.0).exp());
+    }
 
     let mut cumsum_exp = vec![0.0f32; n];
     let mut running_sum = 0.0f32;
+    let mut log_likelihood = 0.0f64;
+    let mut n_events = 0usize;
+
     for (i, &sorted_idx) in sorted_order.iter().enumerate() {
         running_sum += exp_risks[sorted_idx];
         cumsum_exp[i] = running_sum;
+        let idx = batch_indices[sorted_idx];
+        if status[idx] == 1 {
+            let log_risk_sum = (running_sum as f64).ln() + max_risk_f64;
+            log_likelihood += risk_scores[sorted_idx] as f64 - log_risk_sum;
+            n_events += 1;
+        }
     }
 
     let mut gradients = vec![0.0f32; n];
@@ -116,16 +126,71 @@ fn compute_cox_gradient_cpu(
         }
     }
 
-    let n_events: i32 = batch_indices.iter().map(|&i| status[i]).sum();
-    if n_events > 0 {
+    let loss = if n_events > 0 {
+        let inv_events = 1.0 / n_events as f32;
         for g in &mut gradients {
-            *g /= n_events as f32;
+            *g *= inv_events;
+        }
+        -log_likelihood / n_events as f64
+    } else {
+        0.0
+    };
+
+    (loss, gradients)
+}
+
+#[cfg(test)]
+fn compute_cox_gradient_cpu(
+    risk_scores: &[f32],
+    time: &[f64],
+    status: &[i32],
+    batch_indices: &[usize],
+) -> Vec<f32> {
+    compute_cox_loss_and_gradient_cpu(risk_scores, time, status, batch_indices).1
+}
+
+fn compute_cox_loss_presorted(
+    risk_scores: &[f32],
+    status: &[i32],
+    indices: &[usize],
+    sorted_order: &[usize],
+) -> f64 {
+    if indices.is_empty() {
+        return 0.0;
+    }
+
+    let max_risk = risk_scores
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let max_risk_f64 = max_risk as f64;
+
+    let mut log_likelihood = 0.0f64;
+    let mut n_events = 0usize;
+    let mut cumsum_exp = 0.0f32;
+
+    for &sorted_idx in sorted_order {
+        let idx = indices[sorted_idx];
+        let exp_r = (risk_scores[sorted_idx] - max_risk)
+            .clamp(-700.0, 700.0)
+            .exp();
+        cumsum_exp += exp_r;
+
+        if status[idx] == 1 {
+            let log_risk_sum = (cumsum_exp as f64).ln() + max_risk_f64;
+            log_likelihood += risk_scores[sorted_idx] as f64 - log_risk_sum;
+            n_events += 1;
         }
     }
 
-    gradients
+    if n_events == 0 {
+        0.0
+    } else {
+        -log_likelihood / n_events as f64
+    }
 }
 
+#[cfg(test)]
 fn compute_cox_loss_cpu(
     risk_scores: &[f32],
     time: &[f64],
@@ -136,43 +201,9 @@ fn compute_cox_loss_cpu(
     if n == 0 {
         return 0.0;
     }
-
     let mut sorted_order: Vec<usize> = (0..n).collect();
-    sorted_order.sort_by(|&a, &b| {
-        let ta = time[indices[b]];
-        let tb = time[indices[a]];
-        ta.total_cmp(&tb)
-    });
-
-    let max_risk = risk_scores
-        .iter()
-        .copied()
-        .fold(f32::NEG_INFINITY, f32::max);
-    let exp_risks: Vec<f32> = risk_scores
-        .iter()
-        .map(|&r| (r - max_risk).clamp(-700.0, 700.0).exp())
-        .collect();
-
-    let mut log_likelihood = 0.0f64;
-    let mut n_events = 0;
-    let mut cumsum_exp = 0.0f32;
-
-    for &sorted_idx in &sorted_order {
-        let idx = indices[sorted_idx];
-        cumsum_exp += exp_risks[sorted_idx];
-
-        if status[idx] == 1 {
-            let log_risk_sum = (cumsum_exp as f64).ln() + max_risk as f64;
-            log_likelihood += risk_scores[sorted_idx] as f64 - log_risk_sum;
-            n_events += 1;
-        }
-    }
-
-    if n_events == 0 {
-        return 0.0;
-    }
-
-    -log_likelihood / n_events as f64
+    sorted_order.sort_by(|&a, &b| time[indices[b]].total_cmp(&time[indices[a]]));
+    compute_cox_loss_presorted(risk_scores, status, indices, &sorted_order)
 }
 
 #[derive(Clone)]
@@ -205,23 +236,11 @@ fn extract_weights_from_autodiff(
     let mut input_size = n_features;
     for (i, layer) in model.layers.iter().enumerate() {
         let output_size = hidden_layers[i];
-        let w_tensor: Tensor<2> = layer.weight.val();
-        let w: Vec<f32> = tensor_to_vec_f32(w_tensor.without_autodiff());
+        let (w, b) = linear_weight_and_bias_f32(layer);
         layer_weights.push(w);
+        layer_biases.push(b);
         layer_input_sizes.push(input_size);
         layer_output_sizes.push(output_size);
-
-        if let Some(ref bias) = layer.bias {
-            let b_tensor: Tensor<1> = bias.val();
-            let b: Vec<f32> = b_tensor
-                .without_autodiff()
-                .into_data()
-                .try_into_vec()
-                .unwrap_or_default();
-            layer_biases.push(b);
-        } else {
-            layer_biases.push(Vec::new());
-        }
         input_size = output_size;
     }
 
@@ -237,6 +256,66 @@ fn extract_weights_from_autodiff(
     }
 }
 
+#[inline]
+fn predict_single_sample_with_weights(
+    x_row: &[f64],
+    weights: &StoredWeights,
+    activation: Activation,
+    curr: &mut Vec<f64>,
+    next: &mut Vec<f64>,
+) -> f64 {
+    const SELU_ALPHA: f64 = 1.6732632423543772;
+    const SELU_SCALE: f64 = 1.0507009873554805;
+
+    let n_layers = weights.layer_weights.len();
+    if n_layers == 0 {
+        return x_row
+            .iter()
+            .zip(weights.output_weights.iter())
+            .map(|(&value, &weight)| value * weight as f64)
+            .sum();
+    }
+
+    let mut input_slice = x_row;
+    for layer_idx in 0..n_layers {
+        let input_size = weights.layer_input_sizes[layer_idx];
+        let output_size = weights.layer_output_sizes[layer_idx];
+        let w = &weights.layer_weights[layer_idx];
+        let b = &weights.layer_biases[layer_idx];
+
+        next.clear();
+        next.reserve(output_size);
+        let in_s = &input_slice[..input_size];
+        for h in 0..output_size {
+            let mut sum = if !b.is_empty() { b[h] as f64 } else { 0.0 };
+            let w_row = &w[h * input_size..(h + 1) * input_size];
+            for (&xv, &wv) in in_s.iter().zip(w_row.iter()) {
+                sum += xv * wv as f64;
+            }
+
+            let act = match activation {
+                Activation::ReLU => sum.max(0.0),
+                Activation::SELU => {
+                    if sum > 0.0 {
+                        SELU_SCALE * sum
+                    } else {
+                        SELU_SCALE * SELU_ALPHA * (sum.exp() - 1.0)
+                    }
+                }
+                Activation::Tanh => sum.tanh(),
+            };
+            next.push(act);
+        }
+        std::mem::swap(curr, next);
+        input_slice = curr.as_slice();
+    }
+
+    curr.iter()
+        .zip(weights.output_weights.iter())
+        .map(|(&value, &weight)| value * weight as f64)
+        .sum()
+}
+
 fn predict_with_weights(
     x: &[f64],
     n: usize,
@@ -244,52 +323,38 @@ fn predict_with_weights(
     weights: &StoredWeights,
     activation: Activation,
 ) -> Vec<f64> {
-    let mut results = Vec::with_capacity(n);
-
-    for i in 0..n {
-        let mut current: Vec<f64> = (0..p).map(|j| x[i * p + j]).collect();
-
-        for layer_idx in 0..weights.layer_weights.len() {
-            let input_size = weights.layer_input_sizes[layer_idx];
-            let output_size = weights.layer_output_sizes[layer_idx];
-            let w = &weights.layer_weights[layer_idx];
-            let b = &weights.layer_biases[layer_idx];
-
-            let mut next = vec![0.0; output_size];
-            for h in 0..output_size {
-                let mut sum = if !b.is_empty() { b[h] as f64 } else { 0.0 };
-                for k in 0..input_size {
-                    sum += current[k] * w[h * input_size + k] as f64;
-                }
-
-                next[h] = match activation {
-                    Activation::ReLU => sum.max(0.0),
-                    Activation::SELU => {
-                        let alpha = 1.6732632423543772;
-                        let scale = 1.0507009873554805;
-                        if sum > 0.0 {
-                            scale * sum
-                        } else {
-                            scale * alpha * (sum.exp() - 1.0)
-                        }
-                    }
-                    Activation::Tanh => sum.tanh(),
-                };
-            }
-            current = next;
-        }
-
-        let input_size = current.len();
-        let mut output = 0.0;
-        for (&value, &weight) in current
-            .iter()
-            .zip(weights.output_weights.iter())
-            .take(input_size)
-        {
-            output += value * weight as f64;
-        }
-        results.push(output);
+    if n == 0 {
+        return Vec::new();
     }
+    let max_width = weights
+        .layer_output_sizes
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .max(p);
 
-    results
+    if n >= 64 {
+        (0..n)
+            .into_par_iter()
+            .map_init(
+                || (Vec::with_capacity(max_width), Vec::with_capacity(max_width)),
+                |(curr, next), i| {
+                    let x_row = &x[i * p..(i + 1) * p];
+                    predict_single_sample_with_weights(x_row, weights, activation, curr, next)
+                },
+            )
+            .collect()
+    } else {
+        let mut curr = Vec::with_capacity(max_width);
+        let mut next = Vec::with_capacity(max_width);
+        let mut results = Vec::with_capacity(n);
+        for i in 0..n {
+            let x_row = &x[i * p..(i + 1) * p];
+            results.push(predict_single_sample_with_weights(
+                x_row, weights, activation, &mut curr, &mut next,
+            ));
+        }
+        results
+    }
 }

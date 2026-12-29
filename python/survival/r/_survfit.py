@@ -9,10 +9,12 @@ censored or counting-process data), ``survfitAJ`` (multi-state data) or ``survfi
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import math
+import threading
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import MISSING, dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar, overload
 
 import numpy as np
@@ -68,7 +70,8 @@ from ._surv import (
     Surv,
     Surv2,
     _apply_surv_na_action,
-    _complete_codes_fast,
+    _complete_codes_array,
+    _single_column_strata_arrays,
     _strata,
     _subset_surv,
     is_na_surv,
@@ -105,6 +108,93 @@ _SURVFIT_TYPES = ("kaplan-meier", "fleming-harrington", "fh2")
 _SPECIALS = ("weights", "id", "cluster", "istate")
 
 
+_KM_LAZY_LOCK = threading.Lock()
+_KM_UNSET = object()
+_KM_NO_DEFAULT = object()
+_KM_LAZY_FIELDS = (
+    "time",
+    "n_risk",
+    "n_event",
+    "n_censor",
+    "surv",
+    "cumhaz",
+    "n_enter",
+    "std_err",
+    "std_chaz",
+    "lower",
+    "upper",
+)
+
+
+def _identity(value: Any) -> Any:
+    return value
+
+
+class _EngineLazyList:
+    """Lazy view of a vector getter on ``_core.SurvfitKMResult``."""
+
+    __slots__ = ("_engine", "_attr", "_value")
+
+    def __init__(self, engine: Any, attr: str) -> None:
+        self._engine = engine
+        self._attr = attr
+        self._value: Any = _KM_UNSET
+
+    def get(self) -> Any:
+        value = self._value
+        if value is not _KM_UNSET:
+            return value
+        with _KM_LAZY_LOCK:
+            value = self._value
+            if value is _KM_UNSET:
+                value = getattr(self._engine, self._attr)
+                self._value = value
+            return value
+
+    def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
+        if self._value is not _KM_UNSET:
+            return (_identity, (self._value,))
+        return (_EngineLazyList, (self._engine, self._attr))
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Any:
+        return copy.deepcopy(self.get(), memo)
+
+
+def _lazy_km_list(engine: Any, attr: str) -> Any:
+    """Wrap an engine vector getter for lazy storage on ``SurvfitResult``."""
+
+    return _EngineLazyList(engine, attr)
+
+
+class _LazyKMField:
+    """Lazy descriptor on ``SurvfitResult`` matching ``CoxSurvfitResult._CurveField``."""
+
+    def __init__(self, name: str, default: Any) -> None:
+        self.name = name
+        self.default = default
+
+    def __get__(self, instance: Any, owner: type | None = None) -> Any:
+        if instance is None:
+            if self.default is _KM_NO_DEFAULT:
+                raise AttributeError(self.name)
+            return self.default
+        value = instance.__dict__.get(self.name)
+        return value.get() if isinstance(value, _EngineLazyList) else value
+
+    def __set__(self, instance: Any, value: Any) -> None:
+        instance.__dict__[self.name] = value
+
+
+def _install_km_lazy_fields(cls: type[SurvfitResult]) -> None:
+    defaults = {item.name: item.default for item in dataclasses.fields(cls)}
+    for name in _KM_LAZY_FIELDS:
+        default = defaults[name]
+        setattr(cls, name, _LazyKMField(name, _KM_NO_DEFAULT if default is MISSING else default))
+
+
+_install_km_lazy_fields(SurvfitResult)
+
+
 @dataclass(frozen=True)
 class _SurvfitData:
     """What ``survfit.formula`` extracts from its model frame before dispatching.
@@ -115,7 +205,7 @@ class _SurvfitData:
     """
 
     y: Surv
-    x_codes: Any
+    x_codes: np.ndarray | list[int] | None
     x_levels: list[str]
     weights: list[float] | None
     id: Sequence[Any] | None
@@ -130,7 +220,7 @@ class _SurvfitData:
         return len(self.x_levels)
 
     @property
-    def strata_codes(self) -> Any:
+    def strata_codes(self) -> np.ndarray | list[int] | None:
         return self.x_codes if self.n_curves > 1 else None
 
     def id_codes(self) -> list[int] | None:
@@ -172,15 +262,25 @@ class _SurvfitData:
 
 def _curve_factor(
     columns: dict[str, Any], n: int, *, shortlabel: bool = False
-) -> tuple[Any, list[str]]:
+) -> tuple[np.ndarray | list[int] | None, list[str]]:
     """``X <- strata(mf[ll])``, or ``factor(rep(1, n))`` for ``~ 1``."""
 
     if not columns:
-        return [0] * n, ["1"]
+        return None, ["1"]
+    if len(columns) == 1:
+        (name, source) = next(iter(columns.items()))
+        fast = _single_column_strata_arrays(name, source, shortlabel=shortlabel, na_group=False)
+        if fast is not None:
+            codes_i32, levels, _counts, has_na = fast
+            if len(codes_i32) != n:
+                raise ValueError("formula columns must have the same length as the Surv response")
+            if has_na:
+                raise ValueError("missing values in the grouping variables")
+            return codes_i32, levels
     factor = _strata(list(columns.items()), shortlabel=shortlabel)
     if len(factor) != n:
         raise ValueError("formula columns must have the same length as the Surv response")
-    return _complete_codes_fast(factor, "missing values in the grouping variables"), factor.levels
+    return _complete_codes_array(factor, "missing values in the grouping variables"), factor.levels
 
 
 def _engine_labels(values: Sequence[Any], name: str) -> list[int]:
@@ -664,9 +764,9 @@ def _km_engine(
     start = _start_time_value(start_time, allow_infinite=True)
     # The engine numbers the labels itself, but names influence rows by the label codes.
     engine = _core.survfitkm(
-        frame.y.time,
-        frame.y._event_codes(),
-        start=frame.y.start,
+        frame.y._time_array(),
+        frame.y._event_array(),
+        start=frame.y._start_array(),
         weights=frame.weights,
         strata=frame.strata_codes,
         id=frame.id_codes() if influence else frame.id_labels(),
@@ -753,20 +853,20 @@ def _km_result(
 
     return SurvfitResult(
         n=[int(value) for value in engine.n],
-        time=engine.time,
-        n_risk=engine.n_risk,
-        n_event=engine.n_event,
-        n_censor=engine.n_censor,
-        surv=engine.surv,
-        cumhaz=engine.cumhaz,
+        time=_lazy_km_list(engine, "time"),
+        n_risk=_lazy_km_list(engine, "n_risk"),
+        n_event=_lazy_km_list(engine, "n_event"),
+        n_censor=_lazy_km_list(engine, "n_censor"),
+        surv=_lazy_km_list(engine, "surv"),
+        cumhaz=_lazy_km_list(engine, "cumhaz"),
         type=engine.type,
         t0=engine.t0,
-        n_enter=engine.n_enter,
+        n_enter=_lazy_km_list(engine, "n_enter"),
         counts=engine.counts,
-        std_err=engine.std_err if se_fit else None,
-        std_chaz=engine.std_chaz if se_fit else None,
-        lower=engine.lower if se_fit else None,
-        upper=engine.upper if se_fit else None,
+        std_err=_lazy_km_list(engine, "std_err") if se_fit else None,
+        std_chaz=_lazy_km_list(engine, "std_chaz") if se_fit else None,
+        lower=_lazy_km_list(engine, "lower") if se_fit else None,
+        upper=_lazy_km_list(engine, "upper") if se_fit else None,
         strata=_strata_table(engine, labels),
         n_id=None if engine.n_id is None else [int(value) for value in engine.n_id],
         logse=engine.logse if se_fit else None,
@@ -829,10 +929,10 @@ def _survfitAJ(
         ):
             _warn_outside_package("an id value appears on more than one cluster")
     engine = _core.survfitaj(
-        list(frame.y.time),
-        frame.y._event_codes(),
+        frame.y._time_array(),
+        frame.y._event_array(),
         list(frame.y.states),
-        start=None if frame.y.start is None else list(frame.y.start),
+        start=frame.y._start_array(),
         weights=frame.weights,
         strata=frame.strata_codes,
         id=frame.id_labels(),
@@ -1404,13 +1504,34 @@ def _survfit0_arrays(
     ``survfit0_rows``: an inserted row (``-1 - s``) starts stratum ``s`` at its
     ``p0`` with no hazard."""
 
+    n_rows = len(rows)
+    if n_rows == 0:
+        return (
+            np.empty((0, *x.pstate.shape[1:]), dtype=np.float64),
+            None if x.cumhaz is None else np.empty((0, *x.cumhaz.shape[1:]), dtype=np.float64),
+        )
+    if int(rows.min()) >= 0:
+        return (
+            np.take(x.pstate, rows, axis=0),
+            None if x.cumhaz is None else np.take(x.cumhaz, rows, axis=0),
+        )
+    if x.pstate.shape[0] > 0:
+        inserted = np.flatnonzero(rows < 0)
+        safe = np.maximum(rows, 0)
+        pstate = np.take(x.pstate, safe, axis=0)
+        pstate[inserted] = np.asarray(x.p0, dtype=np.float64)[-1 - rows[inserted]][:, None, :]
+        cumhaz = None
+        if x.cumhaz is not None:
+            cumhaz = np.take(x.cumhaz, safe, axis=0)
+            cumhaz[inserted] = 0.0
+        return pstate, cumhaz
     copied = rows >= 0
-    pstate = np.empty((len(rows), *x.pstate.shape[1:]))
+    pstate = np.empty((n_rows, *x.pstate.shape[1:]))
     pstate[copied] = x.pstate[rows[copied]]
     pstate[~copied] = np.asarray(x.p0, dtype=np.float64)[-1 - rows[~copied]][:, None, :]
     cumhaz = None
     if x.cumhaz is not None:
-        cumhaz = np.zeros((len(rows), *x.cumhaz.shape[1:]))
+        cumhaz = np.zeros((n_rows, *x.cumhaz.shape[1:]))
         cumhaz[copied] = x.cumhaz[rows[copied]]
     return pstate, cumhaz
 
@@ -1475,7 +1596,7 @@ def _summary_coxms(
     pstate, cumhaz = _survfit0_arrays(x, rows)
     sizes = _coxms_strata(x, counts)
     strata = None if sizes is None else [name for name, size in sizes.items() for _ in range(size)]
-    time = [value / scale for value in counts.time]
+    time = counts.time if scale == 1.0 else [value / scale for value in counts.time]
     if data_frame:
         return _coxms_summary_frame(time, counts, pstate, strata, x.states, x.newdata)
     values, ends, columns = engine.mean_table_data(x.pstate, x.p0, scale=scale, rmean=rmean)

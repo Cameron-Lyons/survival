@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constants::PARALLEL_THRESHOLD_LARGE;
 
     fn assert_close(actual: f64, expected: f64) {
         let scale = actual.abs().max(expected.abs()).max(1.0);
@@ -19,10 +20,8 @@ mod tests {
         assert_close(actual.tied, expected.tied);
         assert_close(actual.total_weight, expected.total_weight);
         assert_eq!(actual.influence_sums.len(), expected.influence_sums.len());
-        for (&actual_value, &expected_value) in actual
-            .influence_sums
-            .iter()
-            .zip(&expected.influence_sums)
+        for (&actual_value, &expected_value) in
+            actual.influence_sums.iter().zip(&expected.influence_sums)
         {
             assert_close(actual_value, expected_value);
         }
@@ -265,18 +264,12 @@ mod tests {
         let err = uno_c_index(vec![1.0], vec![1], vec![0.5], Some(-1.0)).unwrap_err();
         assert!(err.to_string().contains("tau must be non-negative"));
 
-        let err = compare_uno_c_indices(
-            vec![1.0],
-            vec![1],
-            vec![0.5],
-            vec![f64::NAN],
-            None,
-        )
-        .unwrap_err();
+        let err =
+            compare_uno_c_indices(vec![1.0], vec![1], vec![0.5], vec![f64::NAN], None).unwrap_err();
         assert!(err.to_string().contains("risk_score_2 contains NaN"));
 
-        let err = c_index_decomposition(vec![1.0], vec![1], vec![0.5], Some(f64::INFINITY))
-            .unwrap_err();
+        let err =
+            c_index_decomposition(vec![1.0], vec![1], vec![0.5], Some(f64::INFINITY)).unwrap_err();
         assert!(err.to_string().contains("tau must be finite"));
     }
 
@@ -303,8 +296,7 @@ mod tests {
         let risk_score_1: Vec<f64> = (0..n).rev().map(|i| i as f64).collect();
         let risk_score_2: Vec<f64> = (0..n).map(|i| i as f64).collect();
 
-        let result =
-            compare_uno_c_indices_core(&time, &status, &risk_score_1, &risk_score_2, None);
+        let result = compare_uno_c_indices_core(&time, &status, &risk_score_1, &risk_score_2, None);
 
         assert!((result.c_index_1 - 1.0).abs() < 1e-12);
         assert!(result.c_index_2.abs() < 1e-12);
@@ -542,7 +534,10 @@ mod tests {
     #[test]
     fn test_gonen_heller_public_api_rejects_malformed_inputs() {
         let err = gonen_heller_concordance(vec![]).unwrap_err();
-        assert!(err.to_string().contains("linear_predictor must not be empty"));
+        assert!(
+            err.to_string()
+                .contains("linear_predictor must not be empty")
+        );
 
         let err = gonen_heller_concordance(vec![0.1, f64::NAN]).unwrap_err();
         assert!(err.to_string().contains("linear_predictor contains NaN"));

@@ -8,11 +8,12 @@ use super::survfit_confint::{ConfType, survfit_confint, validate_conf_int};
 #[cfg(feature = "python")]
 use super::survfit_summary::{RmeanOption, survfit0_aj_rows};
 use super::survfitkm::{
-    check_curve_indices, curve_ranges, rows_by_curve, select_items, strata_index, survflag,
+    aeq_counting_cow, check_curve_indices, curve_ranges, rows_by_curve, select_items, strata_index,
+    survflag,
 };
 use crate::constants::PARALLEL_THRESHOLD_LARGE;
 use crate::core::strata_order::validate_intervals;
-use crate::data_prep::{SubsetRenumbering, aeq_counting, first_appearance_codes};
+use crate::data_prep::{SubsetRenumbering, first_appearance_codes};
 use crate::error::{SurvivalError, SurvivalResult};
 #[cfg(feature = "python")]
 use crate::internal::numpy_utils::readonly_view;
@@ -26,6 +27,7 @@ use ndarray::{Array2, Array3, Axis, ShapeBuilder, s};
 use pyo3::prelude::*;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -568,23 +570,44 @@ pub(crate) fn survcheck2(
             .position(|s| s == name)
             .expect("state is listed")
     };
+    let istate_map: Vec<usize> = istate_levels
+        .iter()
+        .map(|level| state_index(level))
+        .collect();
     let cstate2: Vec<usize> = match istate {
-        Some(istate) => istate
-            .iter()
-            .map(|&level| state_index(&istate_levels[level]))
-            .collect(),
-        None => vec![state_index(&istate_levels[0]); n],
+        Some(istate) => istate.iter().map(|&level| istate_map[level]).collect(),
+        None => vec![istate_map[0]; n],
     };
+    let ystate_map: Vec<usize> = ystate.iter().map(|s| state_index(s) + 1).collect();
     let stat2: Vec<usize> = state
         .iter()
         .map(|&code| {
             if code == 0 {
                 0
             } else {
-                state_index(&ystate[code as usize - 1]) + 1
+                ystate_map[code as usize - 1]
             }
         })
         .collect();
+
+    // Fast path when every row belongs to a distinct subject (`id[i] == i`),
+    // eliminating the O(n log n) sort and gap/overlap tracking arrays.
+    let identity_ids = id.iter().enumerate().all(|(i, &val)| val == i);
+    if identity_ids {
+        let nstate = states.len();
+        let mut transitions = vec![vec![0.0; nstate + 1]; nstate];
+        for i in 0..n {
+            let to = if stat2[i] == 0 { nstate } else { stat2[i] - 1 };
+            transitions[cstate2[i]][to] += 1.0;
+        }
+        return Ok(SurvCheck {
+            states,
+            istate: cstate2,
+            stat2,
+            transitions,
+        });
+    }
+
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| {
         id[a]
@@ -668,6 +691,8 @@ pub(crate) fn survcheck2(
 
 struct AJKernelData<'a> {
     right: bool,
+    addcounts: bool,
+    dummy_time1: f64,
     time1: &'a [f64],
     time2: &'a [f64],
     state: &'a [usize],
@@ -675,6 +700,7 @@ struct AJKernelData<'a> {
     sort2: &'a [usize],
     utime: &'a [f64],
     cstate: &'a [usize],
+    default_cstate: usize,
     wt: &'a [f64],
     grp: &'a [usize],
     ngrp: usize,
@@ -686,6 +712,35 @@ struct AJKernelData<'a> {
     hindx: &'a Array2<Option<usize>>,
     trmat: &'a [(usize, usize)],
     t0: f64,
+}
+
+impl AJKernelData<'_> {
+    #[inline(always)]
+    pub(super) fn wt(&self, row: usize) -> f64 {
+        if self.wt.is_empty() {
+            1.0
+        } else {
+            self.wt[row]
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn cstate(&self, row: usize) -> usize {
+        if self.cstate.is_empty() {
+            self.default_cstate
+        } else {
+            self.cstate[row]
+        }
+    }
+
+    #[inline(always)]
+    fn pos(&self, row: usize) -> u8 {
+        if self.position.is_empty() {
+            3
+        } else {
+            self.position[row]
+        }
+    }
 }
 
 struct AJCurveFit {
@@ -720,11 +775,13 @@ impl AJInfluence {
         let nhaz = d.trmat.len();
         let mut u = Array2::<f64>::zeros((nstate, d.ngrp));
         let mut se1 = vec![0.0; nstate];
-        for j in 0..nstate {
-            for g in 0..d.ngrp {
-                u[[j, g]] = d.i0[[g, j]];
+        if d.i0.nrows() > 0 {
+            for j in 0..nstate {
+                for g in 0..d.ngrp {
+                    u[[j, g]] = d.i0[[g, j]];
+                }
+                se1[j] = u.row(j).iter().map(|v| v * v).sum::<f64>().sqrt();
             }
-            se1[j] = u.row(j).iter().map(|v| v * v).sum::<f64>().sqrt();
         }
         Self {
             u,
@@ -770,49 +827,152 @@ fn aj_kernel(d: &AJKernelData<'_>) -> AJCurveFit {
     let nhaz = d.trmat.len();
     let ngrp = d.ngrp;
 
-    let mut nrisk = Array2::<f64>::zeros((ntime, 2 * nstate));
+    let state_cols = if d.addcounts { 2 * nstate } else { nstate };
+    let haz_cols = if d.addcounts { 2 * nhaz } else { nhaz };
+    let mut nrisk = Array2::<f64>::zeros((ntime, state_cols));
     let mut nevent = Array2::<f64>::zeros((ntime, nstate));
-    let mut ntrans = Array2::<f64>::zeros((ntime, 2 * nhaz));
-    let mut ncensor = Array2::<f64>::zeros((ntime, 2 * nstate));
-    let mut nenter = d.entry.then(|| Array2::<f64>::zeros((ntime, 2 * nstate)));
+    let mut ntrans = Array2::<f64>::zeros((ntime, haz_cols));
+    let mut ncensor = Array2::<f64>::zeros((ntime, state_cols));
+    let mut nenter = d.entry.then(|| Array2::<f64>::zeros((ntime, state_cols)));
 
-    {
-        let mut ntemp = vec![0.0; 2 * nstate];
-        let mut person1 = nused;
+    if d.right && !d.addcounts && d.wt.is_empty() && d.cstate.is_empty() {
+        let origin = d.default_cstate;
+        let nrisk_s = nrisk.as_slice_mut().expect("standard layout");
+        let nevent_s = nevent.as_slice_mut().expect("standard layout");
+        let ntrans_s = ntrans.as_slice_mut().expect("standard layout");
+        let ncensor_s = ncensor.as_slice_mut().expect("standard layout");
+        let hindx_row: Vec<Option<usize>> = (0..nstate).map(|k| d.hindx[[origin, k]]).collect();
+        let sweep_range = |s: usize,
+                           len: usize,
+                           nr_c: &mut [f64],
+                           ne_c: &mut [f64],
+                           nt_c: &mut [f64],
+                           nc_c: &mut [f64],
+                           mut person2: usize,
+                           mut at_risk: f64| {
+            for local_i in (0..len).rev() {
+                let ctime = d.utime[s + local_i];
+                let s_base = local_i * nstate;
+                let h_base = local_i * nhaz;
+                while person2 > 0 {
+                    let i2 = d.sort2[person2 - 1];
+                    if d.time2[i2] < ctime {
+                        break;
+                    }
+                    at_risk += 1.0;
+                    let st = d.state[i2];
+                    if st > 0 {
+                        let k = st - 1;
+                        let jk = hindx_row[k].expect("observed transition is indexed");
+                        nt_c[h_base + jk] += 1.0;
+                        ne_c[s_base + k] += 1.0;
+                    } else {
+                        nc_c[s_base + origin] += 1.0;
+                    }
+                    person2 -= 1;
+                }
+                nr_c[s_base + origin] = if d.dummy_time1 >= ctime {
+                    at_risk - nused as f64
+                } else {
+                    at_risk
+                };
+            }
+        };
+        if ntime >= 32_768 && nstate > 0 && nhaz > 0 && rayon::current_num_threads() > 1 {
+            let chunk = (ntime / (rayon::current_num_threads() * 2)).max(4096);
+            nrisk_s
+                .par_chunks_mut(chunk * nstate)
+                .zip(nevent_s.par_chunks_mut(chunk * nstate))
+                .zip(ntrans_s.par_chunks_mut(chunk * nhaz))
+                .zip(ncensor_s.par_chunks_mut(chunk * nstate))
+                .enumerate()
+                .for_each(|(c, (((nr_c, ne_c), nt_c), nc_c))| {
+                    let s = c * chunk;
+                    let len = nr_c.len() / nstate;
+                    let e = s + len;
+                    let person2 = if e == ntime {
+                        nused
+                    } else {
+                        let next_t = d.utime[e];
+                        d.sort2.partition_point(|&row| d.time2[row] < next_t)
+                    };
+                    sweep_range(
+                        s,
+                        len,
+                        nr_c,
+                        ne_c,
+                        nt_c,
+                        nc_c,
+                        person2,
+                        (nused - person2) as f64,
+                    );
+                });
+        } else {
+            sweep_range(0, ntime, nrisk_s, nevent_s, ntrans_s, ncensor_s, nused, 0.0);
+        }
+    } else {
+        let mut ntemp = vec![0.0; state_cols];
+        let mut person1 = if d.right { 0 } else { nused };
+        let mut subtracted_right = false;
         let mut person2 = nused;
         for i in (0..ntime).rev() {
             let ctime = d.utime[i];
-            while person1 > 0 && d.time1[d.sort1[person1 - 1]] >= ctime {
-                let i1 = d.sort1[person1 - 1];
-                let j = d.cstate[i1];
-                ntemp[j] -= d.wt[i1];
-                ntemp[j + nstate] -= 1.0;
-                if let Some(nenter) = &mut nenter
-                    && d.position[i1] & 1 == 1
-                {
-                    nenter[[i, j]] += d.wt[i1];
-                    nenter[[i, j + nstate]] += 1.0;
+            if d.right {
+                if !subtracted_right && d.dummy_time1 >= ctime {
+                    for &i1 in d.sort2 {
+                        let j = d.cstate(i1);
+                        ntemp[j] -= d.wt(i1);
+                        if d.addcounts {
+                            ntemp[j + nstate] -= 1.0;
+                        }
+                    }
+                    subtracted_right = true;
                 }
-                person1 -= 1;
+            } else {
+                while person1 > 0 && d.time1[d.sort1[person1 - 1]] >= ctime {
+                    let i1 = d.sort1[person1 - 1];
+                    let j = d.cstate(i1);
+                    let w = d.wt(i1);
+                    ntemp[j] -= w;
+                    if d.addcounts {
+                        ntemp[j + nstate] -= 1.0;
+                    }
+                    if let Some(nenter) = &mut nenter
+                        && d.pos(i1) & 1 == 1
+                    {
+                        nenter[[i, j]] += w;
+                        if d.addcounts {
+                            nenter[[i, j + nstate]] += 1.0;
+                        }
+                    }
+                    person1 -= 1;
+                }
             }
             while person2 > 0 && d.time2[d.sort2[person2 - 1]] >= ctime {
                 let i2 = d.sort2[person2 - 1];
-                let j = d.cstate[i2];
-                ntemp[j] += d.wt[i2];
-                ntemp[j + nstate] += 1.0;
+                let j = d.cstate(i2);
+                let w = d.wt(i2);
+                ntemp[j] += w;
+                if d.addcounts {
+                    ntemp[j + nstate] += 1.0;
+                }
                 if d.state[i2] > 0 {
                     let k = d.state[i2] - 1;
                     let jk = d.hindx[[j, k]].expect("observed transition is indexed");
-                    ntrans[[i, jk]] += d.wt[i2];
-                    ntrans[[i, jk + nhaz]] += 1.0;
-                    nevent[[i, k]] += d.wt[i2];
-                } else if d.position[i2] > 1 {
-                    ncensor[[i, j]] += d.wt[i2];
-                    ncensor[[i, j + nstate]] += 1.0;
+                    ntrans[[i, jk]] += w;
+                    if d.addcounts {
+                        ntrans[[i, jk + nhaz]] += 1.0;
+                    }
+                    nevent[[i, k]] += w;
+                } else if d.pos(i2) > 1 {
+                    ncensor[[i, j]] += w;
+                    if d.addcounts {
+                        ncensor[[i, j + nstate]] += 1.0;
+                    }
                 }
                 person2 -= 1;
             }
-            for j in 0..2 * nstate {
+            for j in 0..state_cols {
                 nrisk[[i, j]] = ntemp[j];
             }
         }
@@ -847,6 +1007,7 @@ fn aj_kernel(d: &AJKernelData<'_>) -> AJCurveFit {
     let mut influence = se.then(|| AJInfluence::new(d));
 
     let mut person1 = 0;
+    let mut right_entered = false;
     let mut person2 = 0;
     for i in 0..ntime {
         let ctime = d.utime[i];
@@ -875,19 +1036,29 @@ fn aj_kernel(d: &AJKernelData<'_>) -> AJCurveFit {
                 delta,
                 se3,
             );
-            while person1 < nused {
-                let i1 = d.sort1[person1];
-                if d.time1[i1] < ctime {
-                    wg[[d.cstate[i1], d.grp[i1]]] += d.wt[i1];
-                    person1 += 1;
-                } else {
-                    break;
+            let grp_of = |row: usize| if d.grp.is_empty() { row } else { d.grp[row] };
+            if d.right {
+                if !right_entered && d.dummy_time1 < ctime {
+                    for &row in d.sort2 {
+                        wg[[d.cstate(row), grp_of(row)]] += d.wt(row);
+                    }
+                    right_entered = true;
+                }
+            } else {
+                while person1 < nused {
+                    let i1 = d.sort1[person1];
+                    if d.time1[i1] < ctime {
+                        wg[[d.cstate(i1), grp_of(i1)]] += d.wt(i1);
+                        person1 += 1;
+                    } else {
+                        break;
+                    }
                 }
             }
             while person2 < nused {
                 let i2 = d.sort2[person2];
                 if d.time2[i2] < ctime {
-                    wg[[d.cstate[i2], d.grp[i2]]] -= d.wt[i2];
+                    wg[[d.cstate(i2), grp_of(i2)]] -= d.wt(i2);
                     person2 += 1;
                 } else {
                     break;
@@ -901,14 +1072,15 @@ fn aj_kernel(d: &AJKernelData<'_>) -> AJCurveFit {
                 }
                 if d.time2[i2] == ctime && d.state[i2] > 0 {
                     tdeath += 1;
-                    let j = d.cstate[i2];
+                    let j = d.cstate(i2);
                     let k = d.state[i2] - 1;
                     let jk = d.hindx[[j, k]].expect("observed transition is indexed");
-                    let g = d.grp[i2];
-                    c[[jk, g]] += d.wt[i2] / nrisk[[i, j]];
+                    let g = grp_of(i2);
+                    let w = d.wt(i2);
+                    c[[jk, g]] += w / nrisk[[i, j]];
                     if j != k {
-                        h[[j, j]] -= d.wt[i2] / nrisk[[i, j]];
-                        h[[j, k]] += d.wt[i2] / nrisk[[i, j]];
+                        h[[j, j]] -= w / nrisk[[i, j]];
+                        h[[j, k]] += w / nrisk[[i, j]];
                     }
                 }
             }
@@ -942,11 +1114,11 @@ fn aj_kernel(d: &AJKernelData<'_>) -> AJCurveFit {
                         break;
                     }
                     if d.time2[i2] == ctime && d.state[i2] > 0 {
-                        let j = d.cstate[i2];
+                        let j = d.cstate(i2);
                         let k = d.state[i2] - 1;
-                        let g = d.grp[i2];
+                        let g = grp_of(i2);
                         if j != k {
-                            let term = d.wt[i2] * phat[j] / nrisk[[i, j]];
+                            let term = d.wt(i2) * phat[j] / nrisk[[i, j]];
                             u[[j, g]] -= term;
                             u[[k, g]] += term;
                         }
@@ -1015,47 +1187,60 @@ fn aj_kernel(d: &AJKernelData<'_>) -> AJCurveFit {
     }
 }
 
-fn rows_to_vec(matrix: &Array2<f64>, columns: std::ops::Range<usize>) -> Vec<Vec<f64>> {
-    matrix
-        .outer_iter()
-        .map(|row| row.slice(ndarray::s![columns.clone()]).to_vec())
-        .collect()
-}
-
-pub(crate) struct AJPrepared {
-    pub start: Option<Vec<f64>>,
-    pub time: Vec<f64>,
-    pub weights: Vec<f64>,
-    pub id: Vec<usize>,
-    pub check: SurvCheck,
-}
-
-pub(crate) fn aj_prepare(data: &SurvfitAJData, timefix: bool) -> SurvivalResult<AJPrepared> {
-    let n_all = data.time.len();
-    let counting = data.start.is_some();
-    let (start, time) = if timefix {
-        let (start, time) = aeq_counting(data.start.as_deref(), &data.time)?;
-        if let Some(start) = &start
-            && start.iter().zip(&time).any(|(s, t)| s == t)
-        {
-            return Err(SurvivalError::invalid_input(
-                "aeqSurv exception, an interval has effective length 0",
-            ));
-        }
-        (start, time)
-    } else {
-        (data.start.clone(), data.time.clone())
-    };
-    if counting && data.id.is_none() {
-        return Err(SurvivalError::invalid_input(
-            "an id statement is required for start,stop data",
-        ));
+fn append_matrix_rows(out: &mut Vec<Vec<f64>>, matrix: &Array2<f64>, cols: std::ops::Range<usize>) {
+    let width = cols.len();
+    if width == 0 {
+        out.resize_with(out.len() + matrix.nrows(), Vec::new);
+        return;
     }
-    let weights: Vec<f64> = data.weights.clone().unwrap_or_else(|| vec![1.0; n_all]);
-    let (id, _) = match &data.id {
-        Some(id) => first_appearance_codes(id),
-        None => ((0..n_all).collect(), (0..n_all as i64).collect()),
-    };
+    let ncols = matrix.ncols();
+    if let Some(data) = matrix.as_slice() {
+        let (s, e) = (cols.start, cols.end);
+        match width {
+            1 => out.extend(data.chunks_exact(ncols).map(|r| vec![r[s]])),
+            2 => out.extend(data.chunks_exact(ncols).map(|r| vec![r[s], r[s + 1]])),
+            3 => out.extend(
+                data.chunks_exact(ncols)
+                    .map(|r| vec![r[s], r[s + 1], r[s + 2]]),
+            ),
+            4 => out.extend(
+                data.chunks_exact(ncols)
+                    .map(|r| vec![r[s], r[s + 1], r[s + 2], r[s + 3]]),
+            ),
+            _ => out.extend(data.chunks_exact(ncols).map(|r| r[s..e].to_vec())),
+        }
+    } else {
+        out.extend(
+            matrix
+                .outer_iter()
+                .map(|row| row.slice(ndarray::s![cols.clone()]).to_vec()),
+        );
+    }
+}
+
+fn reshape_flat_rows(flat: &[f64], width: usize) -> Vec<Vec<f64>> {
+    let width = width.max(1);
+    match width {
+        1 => flat.iter().map(|&v| vec![v]).collect(),
+        2 => flat.chunks_exact(2).map(|c| vec![c[0], c[1]]).collect(),
+        3 => flat
+            .chunks_exact(3)
+            .map(|c| vec![c[0], c[1], c[2]])
+            .collect(),
+        4 => flat
+            .chunks_exact(4)
+            .map(|c| vec![c[0], c[1], c[2], c[3]])
+            .collect(),
+        _ => flat.chunks_exact(width).map(<[f64]>::to_vec).collect(),
+    }
+}
+
+fn run_survcheck_general(
+    data: &SurvfitAJData,
+    start: Option<&[f64]>,
+    time: &[f64],
+    id: &[usize],
+) -> SurvivalResult<SurvCheck> {
     let istate_levels: Vec<String> = match (&data.istate, &data.istate_levels) {
         (Some(_), Some(levels)) => levels.clone(),
         (Some(istate), None) => {
@@ -1077,15 +1262,51 @@ pub(crate) fn aj_prepare(data: &SurvfitAJData, timefix: bool) -> SurvivalResult<
             })
             .collect()
     });
-    let check = survcheck2(
-        start.as_deref(),
-        &time,
+    survcheck2(
+        start,
+        time,
         &data.state,
         &data.states,
-        &id,
+        id,
         istate_codes.as_deref(),
         &istate_levels,
-    )?;
+    )
+}
+
+pub(crate) struct AJPrepared {
+    pub start: Option<Vec<f64>>,
+    pub time: Vec<f64>,
+    pub weights: Vec<f64>,
+    pub id: Vec<usize>,
+    pub check: SurvCheck,
+}
+
+pub(crate) fn aj_prepare(data: &SurvfitAJData, timefix: bool) -> SurvivalResult<AJPrepared> {
+    let n_all = data.time.len();
+    let (start, time) = if timefix {
+        let (start, time) = aeq_counting_cow(data.start.as_deref(), &data.time)?;
+        if let Some(start) = &start
+            && start.iter().zip(time.iter()).any(|(s, t)| s == t)
+        {
+            return Err(SurvivalError::invalid_input(
+                "aeqSurv exception, an interval has effective length 0",
+            ));
+        }
+        (start.map(Cow::into_owned), time.into_owned())
+    } else {
+        (data.start.clone(), data.time.clone())
+    };
+    if data.start.is_some() && data.id.is_none() {
+        return Err(SurvivalError::invalid_input(
+            "an id statement is required for start,stop data",
+        ));
+    }
+    let weights = data.weights.clone().unwrap_or_else(|| vec![1.0; n_all]);
+    let (id, _) = match &data.id {
+        Some(id) => first_appearance_codes(id),
+        None => ((0..n_all).collect(), (0..n_all as i64).collect()),
+    };
+    let check = run_survcheck_general(data, start.as_deref(), &time, &id)?;
     Ok(AJPrepared {
         start,
         time,
@@ -1104,14 +1325,68 @@ pub fn survfitaj(
     let n_all = data.time.len();
     let counting = data.start.is_some();
     let has_id = data.id.is_some();
-    let AJPrepared {
-        start,
-        time,
-        weights,
-        id: id_codes,
-        check,
-    } = aj_prepare(data, options.timefix)?;
-    let states = check.states;
+    if counting && !has_id {
+        return Err(SurvivalError::invalid_input(
+            "an id statement is required for start,stop data",
+        ));
+    }
+    let (start_cow, time_cow) = if options.timefix {
+        let (s, t) = aeq_counting_cow(data.start.as_deref(), &data.time)?;
+        if let Some(start) = &s
+            && start.iter().zip(t.iter()).any(|(a, b)| a == b)
+        {
+            return Err(SurvivalError::invalid_input(
+                "aeqSurv exception, an interval has effective length 0",
+            ));
+        }
+        (s, t)
+    } else {
+        (
+            data.start.as_deref().map(Cow::Borrowed),
+            Cow::Borrowed(data.time.as_slice()),
+        )
+    };
+    let (states, stat2_all, istate_all, default_istate, transitions, id_codes_opt) =
+        if !counting && !has_id && data.istate.is_none() {
+            let mut states: Vec<String> = (!data.states.iter().any(|s| s == "(s0)"))
+                .then(|| "(s0)".to_string())
+                .into_iter()
+                .collect();
+            states.extend(data.states.iter().cloned());
+            let state_index = |name: &str| states.iter().position(|s| s == name).unwrap();
+            let origin = state_index("(s0)");
+            let ystate_map: Vec<usize> = data.states.iter().map(|s| state_index(s) + 1).collect();
+            let nstate = states.len();
+            let mut transitions = vec![vec![0.0; nstate + 1]; nstate];
+            let mut stat2 = Vec::with_capacity(n_all);
+            let trans_row = &mut transitions[origin];
+            for &code in &data.state {
+                if code == 0 {
+                    stat2.push(0);
+                    trans_row[nstate] += 1.0;
+                } else {
+                    let s2 = ystate_map[code as usize - 1];
+                    stat2.push(s2);
+                    trans_row[s2 - 1] += 1.0;
+                }
+            }
+            (states, stat2, Vec::new(), origin, transitions, None)
+        } else {
+            let (id, _) = match &data.id {
+                Some(id) => first_appearance_codes(id),
+                None => ((0..n_all).collect(), Vec::new()),
+            };
+            let check = run_survcheck_general(data, start_cow.as_deref(), &time_cow, &id)?;
+            let def = check.istate.first().copied().unwrap_or(0);
+            (
+                check.states,
+                check.stat2,
+                check.istate,
+                def,
+                check.transitions,
+                has_id.then_some(id),
+            )
+        };
     let nstate = states.len();
     if let Some(p0) = &options.p0 {
         if p0.len() != nstate {
@@ -1124,49 +1399,106 @@ pub fn survfitaj(
             ));
         }
     }
-    let (strata_levels, x_all) = strata_index(data.strata.as_deref(), n_all);
-    let rows: Vec<usize> = match options.start_time {
+    let (strata_levels, x_all) = if data.strata.is_none() && !counting {
+        (vec![0], Vec::new())
+    } else {
+        strata_index(data.strata.as_deref(), n_all)
+    };
+    let filtered_rows: Option<Vec<usize>> = match options.start_time {
         Some(start_time) => {
             if !start_time.is_finite() {
                 return Err(SurvivalError::invalid_input(
                     "start.time must be a single numeric value",
                 ));
             }
-            for keep in rows_by_curve(&x_all, strata_levels.len()) {
-                let cmax = keep.iter().map(|&i| time[i]).fold(f64::NAN, f64::max);
+            if strata_levels.len() == 1 {
+                let cmax = time_cow.iter().copied().fold(f64::NAN, f64::max);
                 if cmax <= start_time {
                     return Err(SurvivalError::invalid_input(
                         "start.time has removed all the observations from at least one curve",
                     ));
                 }
+            } else {
+                for keep in rows_by_curve(&x_all, strata_levels.len()) {
+                    let cmax = keep.iter().map(|&i| time_cow[i]).fold(f64::NAN, f64::max);
+                    if cmax <= start_time {
+                        return Err(SurvivalError::invalid_input(
+                            "start.time has removed all the observations from at least one curve",
+                        ));
+                    }
+                }
             }
-            (0..n_all).filter(|&i| time[i] >= start_time).collect()
+            let kept: Vec<usize> = (0..n_all).filter(|&i| time_cow[i] >= start_time).collect();
+            (kept.len() < n_all).then_some(kept)
         }
-        None => (0..n_all).collect(),
+        None => None,
     };
-    let n = rows.len();
-    let pick = |values: &[f64]| -> Vec<f64> { rows.iter().map(|&i| values[i]).collect() };
-    let time = pick(&time);
-    let stop_start = start.as_deref().map(pick);
-    let weights = pick(&weights);
-    let stat2: Vec<usize> = rows.iter().map(|&i| check.stat2[i]).collect();
-    let istate: Vec<usize> = rows.iter().map(|&i| check.istate[i]).collect();
-    let x: Vec<usize> = rows.iter().map(|&i| x_all[i]).collect();
-    let id: Vec<usize> = rows.iter().map(|&i| id_codes[i]).collect();
+    let (time, stop_start, weights, stat2, istate, x, id) = match &filtered_rows {
+        Some(rows) => {
+            let pick = |values: &[f64]| -> Vec<f64> { rows.iter().map(|&i| values[i]).collect() };
+            (
+                Cow::Owned(pick(&time_cow)),
+                start_cow.as_deref().map(|s| Cow::Owned(pick(s))),
+                data.weights.as_deref().map(|w| Cow::Owned(pick(w))),
+                rows.iter().map(|&i| stat2_all[i]).collect(),
+                if istate_all.is_empty() {
+                    Vec::new()
+                } else {
+                    rows.iter().map(|&i| istate_all[i]).collect()
+                },
+                if x_all.is_empty() {
+                    Vec::new()
+                } else {
+                    rows.iter().map(|&i| x_all[i]).collect()
+                },
+                match &id_codes_opt {
+                    Some(ids) => rows.iter().map(|&i| ids[i]).collect(),
+                    None => Vec::new(),
+                },
+            )
+        }
+        None => (
+            time_cow,
+            start_cow,
+            data.weights.as_deref().map(Cow::Borrowed),
+            stat2_all,
+            istate_all,
+            x_all,
+            id_codes_opt.unwrap_or_default(),
+        ),
+    };
+    let n = time.len();
+    let addcounts = weights
+        .as_deref()
+        .is_some_and(|w| w.iter().any(|&v| v != 1.0));
+    let wt_slice: &[f64] = match &weights {
+        Some(w) if addcounts => w.as_ref(),
+        _ => &[],
+    };
 
     let influence = options.influence && options.se_fit;
+    let implicit_unique_clusters = data.cluster.is_none() && data.id.is_none();
     let (cluster, n_clusters): (Vec<usize>, usize) =
         match data.cluster.as_ref().or(data.id.as_ref()) {
             Some(labels) => {
-                let subset: Vec<i64> = rows.iter().map(|&i| labels[i]).collect();
-                let (codes, unique) = first_appearance_codes(&subset);
+                let (codes, unique) = match &filtered_rows {
+                    Some(rows) => {
+                        let subset: Vec<i64> = rows.iter().map(|&i| labels[i]).collect();
+                        first_appearance_codes(&subset)
+                    }
+                    None => first_appearance_codes(labels),
+                };
                 (codes, unique.len())
             }
-            None => ((0..n).collect(), n),
+            None => (Vec::new(), n),
         };
 
     let (samestate, stemp) = if !counting {
-        (istate.iter().all(|&s| s == istate[0]), istate[0])
+        if istate.is_empty() {
+            (true, default_istate)
+        } else {
+            (istate.iter().all(|&s| s == istate[0]), istate[0])
+        }
     } else {
         let start = stop_start.as_deref().expect("counting data");
         let mut indx: Vec<usize> = (0..n).collect();
@@ -1219,23 +1551,25 @@ pub fn survfitaj(
             t0
         }
     };
-    let (time1, position, entry): (Vec<f64>, Vec<u8>, bool) = match &stop_start {
-        Some(start) => (
-            start.clone(),
-            survflag(start, &time, &id, &x),
-            options.entry && has_id,
-        ),
-        None => {
-            let min_y = time.iter().copied().fold(f64::INFINITY, f64::min);
-            let dummy = if min_y > 0.0 { 0.0 } else { 2.0 * min_y - 1.0 };
-            (vec![dummy; n], vec![3; n], false)
-        }
-    };
+    let (time1, dummy_time1, position, entry): (Cow<'_, [f64]>, f64, Vec<u8>, bool) =
+        match &stop_start {
+            Some(start) => (
+                Cow::Borrowed(start.as_ref()),
+                f64::NEG_INFINITY,
+                survflag(start, &time, &id, &x),
+                options.entry && has_id,
+            ),
+            None => {
+                let min_y = time.iter().copied().fold(f64::INFINITY, f64::min);
+                let dummy = if min_y > 0.0 { 0.0 } else { 2.0 * min_y - 1.0 };
+                (Cow::Borrowed(&[]), dummy, Vec::new(), false)
+            }
+        };
     let mut hindx = Array2::<Option<usize>>::from_elem((nstate, nstate), None);
     let mut trmat = Vec::new();
     for to in 0..nstate {
         for from in 0..nstate {
-            if check.transitions[from][to] > 0.0 {
+            if transitions[from][to] > 0.0 {
                 hindx[[from, to]] = Some(trmat.len());
                 trmat.push((from, to));
             }
@@ -1259,93 +1593,187 @@ pub fn survfitaj(
     let single = n_curves == 1;
     let min_start = (counting && p0_common.is_none())
         .then(|| time1.iter().copied().fold(f64::INFINITY, f64::min));
-    let mut c2 = vec![0usize; n];
-    let mut renumbering = SubsetRenumbering::new(n_clusters);
+    let mut c2 = if implicit_unique_clusters && single {
+        if sefit > 0 && (influence || counting || p0_common.is_none()) {
+            (0..n).collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        vec![0usize; n]
+    };
+    let mut renumbering = (!implicit_unique_clusters).then(|| SubsetRenumbering::new(n_clusters));
     let mut planned = Vec::with_capacity(n_curves);
     let mut row_offset = 0;
-    for (&code, keep) in strata_levels.iter().zip(rows_by_curve(&x, n_curves)) {
+    let curve_rows = if single {
+        vec![(0..n).collect()]
+    } else {
+        rows_by_curve(&x, n_curves)
+    };
+    for (&code, keep) in strata_levels.iter().zip(curve_rows) {
         let curve_offset = row_offset;
         row_offset += keep.len();
         if keep.is_empty() {
             continue;
         }
-        let (renumbered, unique) = renumbering.renumber(keep.iter().map(|&i| cluster[i]));
-        for (&i, code) in keep.iter().zip(renumbered) {
-            c2[i] = code;
-        }
-        let clusters: Vec<i64> = unique.iter().map(|&code| code as i64 + 1).collect();
-        planned.push((code, keep, curve_offset, clusters));
+        let (nclust, clusters) = if implicit_unique_clusters {
+            if !single {
+                for (local, &i) in keep.iter().enumerate() {
+                    c2[i] = local;
+                }
+            }
+            let clusters = if influence {
+                keep.iter().map(|&i| i as i64 + 1).collect()
+            } else {
+                Vec::new()
+            };
+            (keep.len(), clusters)
+        } else {
+            let renumbering = renumbering.as_mut().expect("explicit clusters");
+            let (renumbered, unique) = renumbering.renumber(keep.iter().map(|&i| cluster[i]));
+            for (&i, code) in keep.iter().zip(renumbered) {
+                c2[i] = code;
+            }
+            let clusters = if influence {
+                unique.iter().map(|&code| code as i64 + 1).collect()
+            } else {
+                Vec::new()
+            };
+            (unique.len(), clusters)
+        };
+        planned.push((code, keep, curve_offset, nclust, clusters));
     }
     // A curve reads only its own rows of `c2`, so the curves are fitted in parallel once
     // every curve's clusters are numbered (unless the fit is too small to repay waking the
     // threads).
-    let fit_curve = |(code, keep, curve_offset, clusters): (i32, Vec<usize>, usize, Vec<i64>)| {
-        let sort1 = ordered_subset(&keep, &time1, single);
-        let sort2 = ordered_subset(&keep, &time, single);
-        // Read in time order, so that sorting only merges the two sorted runs.
-        let mut utime: Vec<f64> = sort2
-            .iter()
-            .filter(|&&i| stat2[i] != 0 || position[i] > 1)
-            .map(|&i| time[i])
-            .collect();
-        if entry {
-            utime.extend(
+    let fit_curve = |(code, keep, curve_offset, nclust, clusters): (
+        i32,
+        Vec<usize>,
+        usize,
+        usize,
+        Vec<i64>,
+    )| {
+        let sort1_owned: Vec<usize>;
+        let sort1: &[usize] = if !counting {
+            &[]
+        } else if keep.windows(2).all(|w| time1[w[0]] <= time1[w[1]]) {
+            &keep
+        } else {
+            sort1_owned = ordered_subset(&keep, &time1, single);
+            &sort1_owned
+        };
+        let sort2_owned: Vec<usize>;
+        let sort2: &[usize] = if keep.windows(2).all(|w| time[w[0]] <= time[w[1]]) {
+            &keep
+        } else {
+            sort2_owned = ordered_subset(&keep, &time, single);
+            &sort2_owned
+        };
+        let utime: Vec<f64> = if !entry {
+            let mut ut = Vec::new();
+            let mut prev = f64::NAN;
+            if options.time0 {
+                ut.push(t0);
+                prev = t0;
+            }
+            for &i in sort2 {
+                if position.is_empty() || stat2[i] != 0 || position[i] > 1 {
+                    let tv = time[i];
+                    if (if options.time0 { tv > t0 } else { tv >= t0 }) && tv != prev {
+                        ut.push(tv);
+                        prev = tv;
+                    }
+                }
+            }
+            ut
+        } else {
+            let mut ut: Vec<f64> = sort2
+                .iter()
+                .filter(|&&i| stat2[i] != 0 || position[i] > 1)
+                .map(|&i| time[i])
+                .collect();
+            ut.extend(
                 sort1
                     .iter()
                     .filter(|&&i| position[i] & 1 == 1)
                     .map(|&i| time1[i]),
             );
-        }
-        utime.sort_by(f64::total_cmp);
-        utime.dedup();
-        let utime: Vec<f64> = if options.time0 {
-            std::iter::once(t0)
-                .chain(utime.into_iter().filter(|&t| t > t0))
-                .collect()
-        } else {
-            utime.into_iter().filter(|&t| t >= t0).collect()
+            ut.sort_by(f64::total_cmp);
+            ut.dedup();
+            if options.time0 {
+                std::iter::once(t0)
+                    .chain(ut.into_iter().filter(|&t| t > t0))
+                    .collect()
+            } else {
+                ut.into_iter().filter(|&t| t >= t0).collect()
+            }
         };
-        let nclust = clusters.len();
-        let n_id = {
+        let n_id = if !has_id {
+            keep.len()
+        } else {
             let mut ids: Vec<usize> = keep.iter().map(|&i| id[i]).collect();
             ids.sort_unstable();
             ids.dedup();
             ids.len()
         };
-        let mut u0 = Array2::<f64>::zeros((if sefit > 0 { nclust } else { 0 }, nstate).f());
+        let mut u0 = Array2::<f64>::zeros((0, nstate).f());
         let mut sd0 = None;
         let mut has_i0 = false;
         let p00: Vec<f64> = match &p0_common {
             Some(p0) => p0.clone(),
             None => {
                 let start = &time1;
-                let atrisk: Vec<usize> = keep
-                    .iter()
-                    .copied()
-                    .filter(|&i| {
-                        if !counting {
-                            true
-                        } else if Some(t0) == min_start {
-                            start[i] <= t0 && time[i] >= t0
-                        } else {
-                            start[i] < t0 && time[i] >= t0
-                        }
-                    })
-                    .collect();
+                let atrisk_owned: Vec<usize>;
+                let atrisk: &[usize] = if !counting {
+                    &keep
+                } else {
+                    atrisk_owned = keep
+                        .iter()
+                        .copied()
+                        .filter(|&i| {
+                            if Some(t0) == min_start {
+                                start[i] <= t0 && time[i] >= t0
+                            } else {
+                                start[i] < t0 && time[i] >= t0
+                            }
+                        })
+                        .collect();
+                    &atrisk_owned
+                };
                 if atrisk.is_empty() {
                     return Err(SurvivalError::invalid_input(
                         "no one at risk for one of the curves, at the default time 0; specify a start.time",
                     ));
                 }
-                let wtsum: f64 = atrisk.iter().map(|&i| weights[i]).sum();
-                let mut p00 = vec![0.0; nstate];
-                for &i in &atrisk {
-                    p00[istate[i]] += weights[i];
-                }
-                for value in &mut p00 {
-                    *value /= wtsum;
-                }
+                let wt_of = |row: usize| {
+                    if wt_slice.is_empty() {
+                        1.0
+                    } else {
+                        wt_slice[row]
+                    }
+                };
+                let (wtsum, p00) = if istate.is_empty() && wt_slice.is_empty() {
+                    let mut p = vec![0.0; nstate];
+                    p[default_istate] = 1.0;
+                    (atrisk.len() as f64, p)
+                } else {
+                    let wtsum: f64 = atrisk.iter().map(|&i| wt_of(i)).sum();
+                    let mut p = vec![0.0; nstate];
+                    for &i in atrisk {
+                        let st = if istate.is_empty() {
+                            default_istate
+                        } else {
+                            istate[i]
+                        };
+                        p[st] += wt_of(i);
+                    }
+                    for value in &mut p {
+                        *value /= wtsum;
+                    }
+                    (wtsum, p)
+                };
                 if p00.iter().all(|&p| p < 1.0) && sefit > 0 {
+                    u0 = Array2::<f64>::zeros((nclust, nstate).f());
                     // R reads the at-risk flag, weight and state at the curve's offset into
                     // the data rather than at the curve's own row; `atrisk` is sorted.
                     for (k, &curve_row) in keep.iter().enumerate() {
@@ -1353,9 +1781,15 @@ pub fn survfitaj(
                         if atrisk.binary_search(&row).is_err() {
                             continue;
                         }
+                        let st = if istate.is_empty() {
+                            default_istate
+                        } else {
+                            istate[row]
+                        };
+                        let w = wt_of(row);
                         for j in 0..nstate {
-                            let indicator = if istate[row] == j { 1.0 } else { 0.0 };
-                            u0[[c2[curve_row], j]] += weights[row] * (indicator - p00[j]) / wtsum;
+                            let indicator = if st == j { 1.0 } else { 0.0 };
+                            u0[[c2[curve_row], j]] += w * (indicator - p00[j]) / wtsum;
                         }
                     }
                     sd0 = Some(
@@ -1370,14 +1804,17 @@ pub fn survfitaj(
         };
         let kernel_data = AJKernelData {
             right: !counting,
+            addcounts,
+            dummy_time1,
             time1: &time1,
             time2: &time,
             state: &stat2,
-            sort1: &sort1,
-            sort2: &sort2,
+            sort1,
+            sort2,
             utime: &utime,
             cstate: &istate,
-            wt: &weights,
+            default_cstate: default_istate,
+            wt: wt_slice,
             grp: &c2,
             ngrp: nclust,
             p0: &p00,
@@ -1408,38 +1845,221 @@ pub fn survfitaj(
     } else {
         planned.into_iter().map(fit_curve).collect()
     };
-    let curves = curves?;
+    let mut curves = curves?;
 
     let total: usize = curves.iter().map(|c| c.utime.len()).sum();
-    let addcounts = weights.iter().any(|&w| w != 1.0);
-    let mut result = SurvfitAJResult {
-        n: curves.iter().map(|c| c.n).collect(),
-        time: Vec::with_capacity(total),
-        n_risk: Vec::with_capacity(total),
-        n_event: Vec::with_capacity(total),
-        n_censor: Vec::with_capacity(total),
-        n_enter: entry.then(|| Vec::with_capacity(total)),
-        n_transition: Vec::with_capacity(total),
-        counts: addcounts.then(|| SurvfitAJCounts {
-            n_risk: Vec::with_capacity(total),
-            n_transition: Vec::with_capacity(total),
-            n_censor: Vec::with_capacity(total),
-            n_enter: entry.then(|| Vec::with_capacity(total)),
-        }),
-        pstate: Vec::with_capacity(total),
-        cumhaz: Vec::with_capacity(total),
-        std_err: options.se_fit.then(|| Vec::with_capacity(total)),
-        std_chaz: options.se_fit.then(|| Vec::with_capacity(total)),
-        std_auc: options.se_fit.then(|| Vec::with_capacity(total)),
-        se0: None,
-        lower: None,
-        upper: None,
-        p0: curves.iter().map(|c| c.p0.clone()).collect(),
-        strata: (n_curves > 1).then(|| curves.iter().map(|c| c.utime.len()).collect()),
-        strata_codes: (n_curves > 1).then(|| curves.iter().map(|c| c.code).collect()),
-        n_id: curves.iter().map(|c| c.n_id).collect(),
-        states: states.clone(),
-        transitions: check.transitions.clone(),
+    let want_bands = options.se_fit && options.conf_type != ConfType::None;
+    let se0 = if options.se_fit && !options.time0 && curves.iter().all(|c| c.sd0.is_some()) {
+        Some(
+            curves
+                .iter()
+                .map(|c| c.sd0.clone().expect("checked"))
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    let n_vec: Vec<usize> = curves.iter().map(|c| c.n).collect();
+    let p0_vec: Vec<Vec<f64>> = curves.iter().map(|c| c.p0.clone()).collect();
+    let strata_vec = (n_curves > 1).then(|| curves.iter().map(|c| c.utime.len()).collect());
+    let strata_codes_vec = (n_curves > 1).then(|| curves.iter().map(|c| c.code).collect());
+    let n_id_vec: Vec<usize> = curves.iter().map(|c| c.n_id).collect();
+    let time_out = if curves.len() == 1 {
+        std::mem::take(&mut curves[0].utime)
+    } else {
+        let mut out = Vec::with_capacity(total);
+        for curve in &curves {
+            out.extend_from_slice(&curve.utime);
+        }
+        out
+    };
+
+    let collect_field = |select: fn(&AJCurveFit) -> &Array2<f64>, cols: std::ops::Range<usize>| {
+        let mut out = Vec::with_capacity(total);
+        for curve in &curves {
+            append_matrix_rows(&mut out, select(&curve.fit), cols.clone());
+        }
+        out
+    };
+    let collect_enter = |cols: std::ops::Range<usize>| {
+        let mut out = Vec::with_capacity(total);
+        for curve in &curves {
+            if let Some(source) = &curve.fit.n_enter {
+                append_matrix_rows(&mut out, source, cols.clone());
+            }
+        }
+        out
+    };
+    let collect_counts = || SurvfitAJCounts {
+        n_risk: collect_field(|f| &f.n_risk, nstate..2 * nstate),
+        n_transition: collect_field(|f| &f.n_transition, nhaz..2 * nhaz),
+        n_censor: collect_field(|f| &f.n_censor, nstate..2 * nstate),
+        n_enter: entry.then(|| collect_enter(nstate..2 * nstate)),
+    };
+
+    let compute_bands = || -> SurvivalResult<Option<super::survfit_confint::ConfidenceBands>> {
+        if !want_bands {
+            return Ok(None);
+        }
+        let (p_owned, se_owned);
+        let (p_slice, se_slice): (&[f64], &[f64]) = if curves.len() == 1 {
+            (
+                curves[0].fit.pstate.as_slice().expect("standard layout"),
+                curves[0]
+                    .fit
+                    .std_err
+                    .as_ref()
+                    .expect("se.fit keeps std.err")
+                    .as_slice()
+                    .expect("standard layout"),
+            )
+        } else {
+            let mut p = Vec::with_capacity(total * nstate);
+            let mut se = Vec::with_capacity(total * nstate);
+            for curve in &curves {
+                p.extend_from_slice(curve.fit.pstate.as_slice().expect("standard layout"));
+                se.extend_from_slice(
+                    curve
+                        .fit
+                        .std_err
+                        .as_ref()
+                        .expect("se.fit keeps std.err")
+                        .as_slice()
+                        .expect("standard layout"),
+                );
+            }
+            p_owned = p;
+            se_owned = se;
+            (&p_owned, &se_owned)
+        };
+        Ok(Some(survfit_confint(
+            p_slice,
+            se_slice,
+            false,
+            options.conf_type,
+            options.conf_int,
+            None,
+            true,
+        )?))
+    };
+
+    let mut n_risk = Vec::new();
+    let mut n_event = Vec::new();
+    let mut n_censor = Vec::new();
+    let mut n_transition = Vec::new();
+    let mut pstate = Vec::new();
+    let mut cumhaz = Vec::new();
+    let mut std_err = None;
+    let mut std_chaz = None;
+    let mut std_auc = None;
+    let mut lower = None;
+    let mut upper = None;
+    let mut n_enter = None;
+    let mut counts = None;
+
+    if total >= 4096 && rayon::current_num_threads() > 1 {
+        let mut bands_res: SurvivalResult<()> = Ok(());
+        rayon::scope(|s| {
+            s.spawn(|_| n_risk = collect_field(|f| &f.n_risk, 0..nstate));
+            s.spawn(|_| n_event = collect_field(|f| &f.n_event, 0..nstate));
+            s.spawn(|_| n_censor = collect_field(|f| &f.n_censor, 0..nstate));
+            s.spawn(|_| n_transition = collect_field(|f| &f.n_transition, 0..nhaz));
+            s.spawn(|_| pstate = collect_field(|f| &f.pstate, 0..nstate));
+            s.spawn(|_| cumhaz = collect_field(|f| &f.cumhaz, 0..nhaz));
+            if options.se_fit {
+                s.spawn(|_| {
+                    std_err = Some(collect_field(|f| f.std_err.as_ref().unwrap(), 0..nstate))
+                });
+                s.spawn(|_| {
+                    std_chaz = Some(collect_field(|f| f.std_chaz.as_ref().unwrap(), 0..nhaz))
+                });
+                s.spawn(|_| {
+                    std_auc = Some(collect_field(|f| f.std_auc.as_ref().unwrap(), 0..nstate))
+                });
+            }
+            if entry {
+                s.spawn(|_| n_enter = Some(collect_enter(0..nstate)));
+            }
+            if addcounts {
+                s.spawn(|_| counts = Some(collect_counts()));
+            }
+            if want_bands {
+                match compute_bands() {
+                    Ok(Some(b)) => {
+                        let (lo, hi) = rayon::join(
+                            || reshape_flat_rows(&b.lower, nstate),
+                            || reshape_flat_rows(&b.upper, nstate),
+                        );
+                        lower = Some(lo);
+                        upper = Some(hi);
+                    }
+                    Ok(None) => {}
+                    Err(e) => bands_res = Err(e),
+                }
+            }
+        });
+        bands_res?;
+    } else {
+        if let Some(b) = compute_bands()? {
+            lower = Some(reshape_flat_rows(&b.lower, nstate));
+            upper = Some(reshape_flat_rows(&b.upper, nstate));
+        }
+        n_risk = collect_field(|f| &f.n_risk, 0..nstate);
+        n_event = collect_field(|f| &f.n_event, 0..nstate);
+        n_censor = collect_field(|f| &f.n_censor, 0..nstate);
+        n_transition = collect_field(|f| &f.n_transition, 0..nhaz);
+        pstate = collect_field(|f| &f.pstate, 0..nstate);
+        cumhaz = collect_field(|f| &f.cumhaz, 0..nhaz);
+        if options.se_fit {
+            std_err = Some(collect_field(|f| f.std_err.as_ref().unwrap(), 0..nstate));
+            std_chaz = Some(collect_field(|f| f.std_chaz.as_ref().unwrap(), 0..nhaz));
+            std_auc = Some(collect_field(|f| f.std_auc.as_ref().unwrap(), 0..nstate));
+        }
+        if entry {
+            n_enter = Some(collect_enter(0..nstate));
+        }
+        if addcounts {
+            counts = Some(collect_counts());
+        }
+    }
+
+    let influence_pstate = influence.then(|| {
+        curves
+            .into_iter()
+            .filter_map(|curve| {
+                curve.fit.influence.map(|values| SurvfitAJInfluence {
+                    cluster: curve.clusters,
+                    values: Arc::new(values),
+                    i0: if options.time0 { None } else { curve.i0 },
+                })
+            })
+            .collect()
+    });
+
+    let result = SurvfitAJResult {
+        n: n_vec,
+        time: time_out,
+        n_risk,
+        n_event,
+        n_censor,
+        n_enter,
+        n_transition,
+        counts,
+        pstate,
+        cumhaz,
+        std_err,
+        std_chaz,
+        std_auc,
+        se0,
+        lower,
+        upper,
+        p0: p0_vec,
+        strata: strata_vec,
+        strata_codes: strata_codes_vec,
+        n_id: n_id_vec,
+        states,
+        transitions,
         hazard_from: trmat.iter().map(|&(from, _)| from).collect(),
         hazard_to: trmat.iter().map(|&(_, to)| to).collect(),
         logse: false,
@@ -1448,84 +2068,8 @@ pub fn survfitaj(
         type_: if counting { "mcounting" } else { "mright" }.to_string(),
         t0,
         start_time: options.start_time,
-        influence_pstate: influence.then(Vec::new),
+        influence_pstate,
     };
-    if options.se_fit && !options.time0 && curves.iter().all(|c| c.sd0.is_some()) {
-        result.se0 = Some(
-            curves
-                .iter()
-                .map(|c| c.sd0.clone().expect("checked"))
-                .collect(),
-        );
-    }
-    for curve in curves {
-        let fit = curve.fit;
-        result.time.extend_from_slice(&curve.utime);
-        result.n_risk.extend(rows_to_vec(&fit.n_risk, 0..nstate));
-        result.n_event.extend(rows_to_vec(&fit.n_event, 0..nstate));
-        result
-            .n_censor
-            .extend(rows_to_vec(&fit.n_censor, 0..nstate));
-        result
-            .n_transition
-            .extend(rows_to_vec(&fit.n_transition, 0..nhaz));
-        if let (Some(target), Some(source)) = (&mut result.n_enter, &fit.n_enter) {
-            target.extend(rows_to_vec(source, 0..nstate));
-        }
-        if let Some(counts) = &mut result.counts {
-            counts
-                .n_risk
-                .extend(rows_to_vec(&fit.n_risk, nstate..2 * nstate));
-            counts
-                .n_transition
-                .extend(rows_to_vec(&fit.n_transition, nhaz..2 * nhaz));
-            counts
-                .n_censor
-                .extend(rows_to_vec(&fit.n_censor, nstate..2 * nstate));
-            if let (Some(target), Some(source)) = (&mut counts.n_enter, &fit.n_enter) {
-                target.extend(rows_to_vec(source, nstate..2 * nstate));
-            }
-        }
-        result.pstate.extend(rows_to_vec(&fit.pstate, 0..nstate));
-        result.cumhaz.extend(rows_to_vec(&fit.cumhaz, 0..nhaz));
-        for (target, source) in [
-            (&mut result.std_err, &fit.std_err),
-            (&mut result.std_auc, &fit.std_auc),
-        ] {
-            if let (Some(target), Some(source)) = (target, source) {
-                target.extend(rows_to_vec(source, 0..nstate));
-            }
-        }
-        if let (Some(target), Some(source)) = (&mut result.std_chaz, &fit.std_chaz) {
-            target.extend(rows_to_vec(source, 0..nhaz));
-        }
-        if let (Some(list), Some(values)) = (&mut result.influence_pstate, fit.influence) {
-            list.push(SurvfitAJInfluence {
-                cluster: curve.clusters,
-                values: Arc::new(values),
-                i0: if options.time0 { None } else { curve.i0 },
-            });
-        }
-    }
-    if options.se_fit && options.conf_type != ConfType::None {
-        let std_err = result.std_err.as_ref().expect("se.fit keeps std.err");
-        let p: Vec<f64> = result.pstate.iter().flatten().copied().collect();
-        let se: Vec<f64> = std_err.iter().flatten().copied().collect();
-        let bands = survfit_confint(
-            &p,
-            &se,
-            false,
-            options.conf_type,
-            options.conf_int,
-            None,
-            true,
-        )?;
-        let reshape = |flat: Vec<f64>| -> Vec<Vec<f64>> {
-            flat.chunks(nstate.max(1)).map(<[f64]>::to_vec).collect()
-        };
-        result.lower = Some(reshape(bands.lower));
-        result.upper = Some(reshape(bands.upper));
-    }
     Ok(result)
 }
 
@@ -2536,5 +3080,104 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn istate_none_ignores_istate_levels_and_matches_aj_prepare() {
+        for levels in [Some(Vec::new()), Some(names(&["custom", "other"]))] {
+            let data = SurvfitAJData::try_new(
+                None,
+                vec![1.0, 2.0, 3.0, 4.0],
+                vec![1, 0, 2, 0],
+                names(&["a", "b"]),
+                None,
+                None,
+                None,
+                None,
+                levels,
+                None,
+            )
+            .unwrap();
+            let prep = aj_prepare(&data, true).unwrap();
+            let fit = survfitaj(&data, &SurvfitAJOptions::default()).unwrap();
+            assert_eq!(fit.states, prep.check.states);
+            assert_eq!(fit.states, names(&["(s0)", "a", "b"]));
+            assert_eq!(fit.transitions, prep.check.transitions);
+        }
+    }
+
+    #[test]
+    fn all_censored_large_grid_does_not_panic() {
+        let n = 35_000;
+        let data = SurvfitAJData::try_new(
+            None,
+            (1..=n).map(|i| i as f64).collect(),
+            vec![0; n],
+            names(&["event"]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let fit = survfitaj(&data, &SurvfitAJOptions::default()).unwrap();
+        assert_eq!(fit.time.len(), n);
+        assert!(fit.hazard_from.is_empty());
+        assert_eq!(fit.n_risk[0], vec![n as f64, 0.0]);
+        assert_eq!(fit.n_risk[n - 1], vec![1.0, 0.0]);
+        assert_eq!(fit.pstate[n - 1], vec![1.0, 0.0]);
+        assert_eq!(fit.std_err.as_ref().unwrap()[n - 1], vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn tiny_p0_preserves_nonzero_standard_errors() {
+        let data = SurvfitAJData::try_new(
+            None,
+            vec![1.0, 2.0, 3.0, 4.0],
+            vec![1, 0, 1, 0],
+            names(&["event"]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        for (p0_orig, expect_nonzero) in [(1e-152, true), (1e-200, false)] {
+            let p0 = Some(vec![p0_orig, 1.0]);
+            let fit = survfitaj(
+                &data,
+                &SurvfitAJOptions {
+                    p0: p0.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let reference = survfitaj(
+                &data,
+                &SurvfitAJOptions {
+                    p0,
+                    influence: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let se = fit.std_err.as_ref().unwrap();
+            let ref_se = reference.std_err.as_ref().unwrap();
+            if expect_nonzero {
+                assert!(se[0][0] > 0.0);
+            }
+            for (row, rrow) in se.iter().zip(ref_se) {
+                for (&a, &b) in row.iter().zip(rrow) {
+                    assert!(
+                        (a - b).abs() <= 1e-12 * b.abs().max(1e-300),
+                        "std_err mismatch for p0={p0_orig:e}: {a:.17e} vs {b:.17e}"
+                    );
+                }
+            }
+        }
     }
 }

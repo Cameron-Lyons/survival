@@ -1,7 +1,7 @@
 use super::survfit_confint::{ConfLower, ConfType, survfit_confint, validate_conf_int};
 use crate::constants::PARALLEL_THRESHOLD_LARGE;
 use crate::core::strata_order::validate_intervals;
-use crate::data_prep::{SubsetRenumbering, aeq_counting_cow, first_appearance_codes};
+use crate::data_prep::{DEFAULT_TOLERANCE, SubsetRenumbering, first_appearance_codes};
 use crate::error::{SurvivalError, SurvivalResult};
 #[cfg(feature = "python")]
 use crate::internal::numpy_utils::readonly_view;
@@ -18,6 +18,7 @@ use pyo3::prelude::*;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 mod robust;
@@ -162,6 +163,25 @@ impl SurvfitKMData {
 
     pub fn validate(&self) -> SurvivalResult<()> {
         validate_non_empty(&self.time, "time")?;
+        let n = self.time.len();
+        if n >= 16_384
+            && rayon::current_num_threads() > 1
+            && self.status.len() == n
+            && self.start.as_ref().is_none_or(|s| s.len() == n)
+            && self.weights.as_ref().is_none_or(|w| w.len() == n)
+            && self.strata.as_ref().is_none_or(|s| s.len() == n)
+            && self.id.as_ref().is_none_or(|s| s.len() == n)
+            && self.cluster.as_ref().is_none_or(|s| s.len() == n)
+            && validate_time_status_par(
+                &self.time,
+                &self.status,
+                self.start.as_deref(),
+                self.weights.as_deref(),
+                false,
+            )
+        {
+            return Ok(());
+        }
         validate_no_nan(&self.time, "time")?;
         validate_length(self.time.len(), self.status.len(), "status")?;
         validate_binary_i32(&self.status, "status")?;
@@ -175,14 +195,14 @@ impl SurvfitKMData {
             validate_finite(weights, "weights")?;
             validate_non_negative(weights, "weights")?;
         }
-        if let Some(strata) = &self.strata {
-            validate_length(self.time.len(), strata.len(), "strata")?;
-        }
-        if let Some(id) = &self.id {
-            validate_length(self.time.len(), id.len(), "id")?;
-        }
-        if let Some(cluster) = &self.cluster {
-            validate_length(self.time.len(), cluster.len(), "cluster")?;
+        for (name, len) in [
+            ("strata", self.strata.as_ref().map(Vec::len)),
+            ("id", self.id.as_ref().map(Vec::len)),
+            ("cluster", self.cluster.as_ref().map(Vec::len)),
+        ] {
+            if let Some(len) = len {
+                validate_length(self.time.len(), len, name)?;
+            }
         }
         Ok(())
     }
@@ -813,9 +833,11 @@ impl KernelData<'_> {
 struct KernelOptions {
     stype: SurvType,
     ctype: HazardType,
+    se_fit: bool,
     influence: InfluenceRequest,
     reverse: bool,
     entry: bool,
+    need_unweighted: bool,
 }
 
 struct CurveFit {
@@ -838,7 +860,7 @@ struct CurveFit {
 
 fn kernel_unique_times(data: &KernelData<'_>, rows: &CurveRows, entry: bool) -> Vec<f64> {
     let sort2 = &rows.sort2;
-    let mut dtime = Vec::new();
+    let mut dtime = Vec::with_capacity(sort2.len());
     match (entry, data.time1, &rows.sort1) {
         (true, Some(time1), Some(sort1)) => {
             let mut temp = time1[sort1[0]];
@@ -859,25 +881,1271 @@ fn kernel_unique_times(data: &KernelData<'_>, rows: &CurveRows, entry: bool) -> 
                 }
             }
         }
-        _ if data.position.is_none() => {
-            for &i2 in sort2 {
-                let t = data.time2[i2];
-                if dtime.last() != Some(&t) {
-                    dtime.push(t);
+        _ => match data.position {
+            Some(position) => {
+                for &i2 in sort2 {
+                    if (position[i2] > 1 || data.status[i2] > 0)
+                        && dtime.last() != Some(&data.time2[i2])
+                    {
+                        dtime.push(data.time2[i2]);
+                    }
+                }
+            }
+            None => {
+                let mut prev = f64::NAN;
+                for &i2 in sort2 {
+                    let t = data.time2[i2];
+                    if t != prev {
+                        dtime.push(t);
+                        prev = t;
+                    }
+                }
+            }
+        },
+    }
+    dtime
+}
+
+/// Compute time-aligned chunk boundaries in `sort2` so tied times never straddle a chunk.
+fn time_aligned_boundaries(time2: &[f64], sort2: &[usize], n_chunks: usize) -> Vec<usize> {
+    let nused = sort2.len();
+    let mut bounds = Vec::with_capacity(n_chunks + 1);
+    bounds.push(0);
+    for c in 1..n_chunks {
+        let mut b = c * nused / n_chunks;
+        if b <= *bounds.last().unwrap() {
+            continue;
+        }
+        let prev_t = time2[sort2[b - 1]];
+        while b < nused && time2[sort2[b]] == prev_t {
+            b += 1;
+        }
+        if b < nused && b > *bounds.last().unwrap() {
+            bounds.push(b);
+        }
+    }
+    bounds.push(nused);
+    bounds
+}
+
+macro_rules! take_uninit {
+    ($rem:ident, $len:expr) => {{
+        let (h, t) = $rem.split_at_mut($len);
+        $rem = t;
+        h
+    }};
+}
+
+pub(crate) fn validate_time_status_par(
+    time: &[f64],
+    status: &[i32],
+    start: Option<&[f64]>,
+    weights: Option<&[f64]>,
+    require_finite_time: bool,
+) -> bool {
+    let n = time.len();
+    let chunk = (n / (rayon::current_num_threads() * 2)).max(4096);
+    let n_chunks = n.div_ceil(chunk);
+    let time_ok = |t: f64| {
+        if require_finite_time {
+            t.is_finite()
+        } else {
+            !t.is_nan()
+        }
+    };
+    (0..n_chunks).into_par_iter().all(|c| {
+        let s = c * chunk;
+        let e = (s + chunk).min(n);
+        for i in s..e {
+            let ti = time[i];
+            if !time_ok(ti) || (status[i] != 0 && status[i] != 1) {
+                return false;
+            }
+            if let Some(st) = start
+                && (!time_ok(st[i]) || st[i] >= ti)
+            {
+                return false;
+            }
+            if let Some(w) = weights
+                && (!w[i].is_finite() || w[i] < 0.0)
+            {
+                return false;
+            }
+        }
+        true
+    })
+}
+
+/// Parallel fast path for large unweighted, right-censored, non-reverse Kaplan-Meier
+/// with Nelson-Aalen cumulative hazard.
+fn kernel_unweighted_right_parallel(
+    time2: &[f64],
+    status: &[i32],
+    sort2: &[usize],
+    se_fit: bool,
+) -> CurveFit {
+    let nused = sort2.len();
+    let n_chunks = (rayon::current_num_threads() * 2).min(nused / 4096).max(2);
+    let bounds = time_aligned_boundaries(time2, sort2, n_chunks);
+    let m_chunks = bounds.len() - 1;
+
+    struct UnwChunk {
+        dtime: Vec<f64>,
+        ev: Vec<f64>,
+        ce: Vec<f64>,
+        total_n: f64,
+    }
+    let chunks: Vec<UnwChunk> = (0..m_chunks)
+        .into_par_iter()
+        .map(|c| {
+            let (s, e) = (bounds[c], bounds[c + 1]);
+            let cap = e - s;
+            let (mut dtime, mut ev, mut ce) = (
+                Vec::with_capacity(cap),
+                Vec::with_capacity(cap),
+                Vec::with_capacity(cap),
+            );
+            let mut idx = s;
+            while idx < e {
+                let tk = time2[sort2[idx]];
+                let (mut n2, mut n3) = (0.0, 0.0);
+                while idx < e {
+                    let row = sort2[idx];
+                    if time2[row] != tk {
+                        break;
+                    }
+                    if status[row] == 1 {
+                        n2 += 1.0;
+                    } else {
+                        n3 += 1.0;
+                    }
+                    idx += 1;
+                }
+                dtime.push(tk);
+                ev.push(n2);
+                ce.push(n3);
+            }
+            UnwChunk {
+                dtime,
+                ev,
+                ce,
+                total_n: cap as f64,
+            }
+        })
+        .collect();
+
+    let mut t_offsets = Vec::with_capacity(m_chunks);
+    let mut chunk_lens = Vec::with_capacity(m_chunks);
+    let mut ntime = 0usize;
+    for ch in &chunks {
+        t_offsets.push(ntime);
+        chunk_lens.push(ch.dtime.len());
+        ntime += ch.dtime.len();
+    }
+    let mut suf_n = vec![0.0_f64; m_chunks];
+    let mut acc_n = 0.0_f64;
+    for c in (0..m_chunks).rev() {
+        suf_n[c] = acc_n;
+        acc_n += chunks[c].total_n;
+    }
+
+    let mut dtime_out = Vec::<f64>::with_capacity(ntime);
+    let mut n_risk_out = Vec::<f64>::with_capacity(ntime);
+    let mut n_event_out = Vec::<f64>::with_capacity(ntime);
+    let mut n_censor_out = Vec::<f64>::with_capacity(ntime);
+
+    let chunk_summaries: Vec<(f64, f64, f64, f64)> = {
+        let mut dt_rem = &mut dtime_out.spare_capacity_mut()[..ntime];
+        let mut nr_rem = &mut n_risk_out.spare_capacity_mut()[..ntime];
+        let mut ne_rem = &mut n_event_out.spare_capacity_mut()[..ntime];
+        let mut nc_rem = &mut n_censor_out.spare_capacity_mut()[..ntime];
+        let mut slices = Vec::with_capacity(m_chunks);
+        for (c, ch) in chunks.into_iter().enumerate() {
+            let len = ch.dtime.len();
+            slices.push((
+                c,
+                ch,
+                take_uninit!(dt_rem, len),
+                take_uninit!(nr_rem, len),
+                take_uninit!(ne_rem, len),
+                take_uninit!(nc_rem, len),
+            ));
+        }
+        slices
+            .into_par_iter()
+            .map(|(c, ch, dt_s, nr_s, ne_s, nc_s)| {
+                let mut n1 = suf_n[c];
+                for j in (0..ch.dtime.len()).rev() {
+                    let (d0, c0) = (ch.ev[j], ch.ce[j]);
+                    n1 += d0 + c0;
+                    dt_s[j].write(ch.dtime[j]);
+                    nr_s[j].write(n1);
+                    ne_s[j].write(d0);
+                    nc_s[j].write(c0);
+                }
+                let (mut km_p, mut nel, mut v1, mut v2) = (1.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+                for (&d0, nr_slot) in ch.ev.iter().zip(nr_s.iter()) {
+                    if d0 > 0.0 {
+                        // SAFETY: `nr_slot` was initialized in the loop immediately above.
+                        let nrisk = unsafe { nr_slot.assume_init() };
+                        nel += d0 / nrisk;
+                        km_p *= (nrisk - d0) / nrisk;
+                        if se_fit {
+                            v2 += d0 / (nrisk * nrisk);
+                            v1 += d0 / (nrisk * (nrisk - d0));
+                        }
+                    }
+                }
+                drop(ch);
+                (km_p, nel, v1, v2)
+            })
+            .collect()
+    };
+    // SAFETY: all `ntime` elements were initialized across all chunks above.
+    unsafe {
+        dtime_out.set_len(ntime);
+        n_risk_out.set_len(ntime);
+        n_event_out.set_len(ntime);
+        n_censor_out.set_len(ntime);
+    }
+
+    let mut start_state = Vec::with_capacity(m_chunks);
+    let (mut km_acc, mut nel_acc, mut v1_acc, mut v2_acc) = (1.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for &(kp, ns_c, v1_c, v2_c) in &chunk_summaries {
+        start_state.push((km_acc, nel_acc, v1_acc, v2_acc));
+        km_acc *= kp;
+        nel_acc += ns_c;
+        v1_acc += v1_c;
+        v2_acc += v2_c;
+    }
+
+    let mut surv = Vec::<f64>::with_capacity(ntime);
+    let mut cumhaz = Vec::<f64>::with_capacity(ntime);
+    let mut std_surv = if se_fit {
+        Vec::with_capacity(ntime)
+    } else {
+        Vec::new()
+    };
+    let mut std_chaz = if se_fit {
+        Vec::with_capacity(ntime)
+    } else {
+        Vec::new()
+    };
+
+    {
+        let mut s_rem = &mut surv.spare_capacity_mut()[..ntime];
+        let mut h_rem = &mut cumhaz.spare_capacity_mut()[..ntime];
+        let mut ss_rem = if se_fit {
+            &mut std_surv.spare_capacity_mut()[..ntime]
+        } else {
+            &mut [][..]
+        };
+        let mut sc_rem = if se_fit {
+            &mut std_chaz.spare_capacity_mut()[..ntime]
+        } else {
+            &mut [][..]
+        };
+        let mut tasks = Vec::with_capacity(m_chunks);
+        for c in 0..m_chunks {
+            let len = chunk_lens[c];
+            let (ss_h, sc_h) = if se_fit {
+                (take_uninit!(ss_rem, len), take_uninit!(sc_rem, len))
+            } else {
+                (&mut [][..], &mut [][..])
+            };
+            tasks.push((
+                c,
+                t_offsets[c],
+                take_uninit!(s_rem, len),
+                take_uninit!(h_rem, len),
+                ss_h,
+                sc_h,
+            ));
+        }
+        tasks
+            .into_par_iter()
+            .for_each(|(c, off, s_dst, h_dst, ss_dst, sc_dst)| {
+                let (start_km, start_nelson, start_v1, start_v2) = start_state[c];
+                let (mut local_km, mut local_nelson, mut local_v1, mut local_v2) =
+                    (1.0, 0.0, 0.0, 0.0);
+                let (mut km, mut nelson) = (start_km, start_nelson);
+                let (mut s1, mut s2) = if se_fit {
+                    (start_v1.sqrt(), start_v2.sqrt())
+                } else {
+                    (0.0, 0.0)
+                };
+                let nr_slice = &n_risk_out[off..off + s_dst.len()];
+                let ne_slice = &n_event_out[off..off + s_dst.len()];
+                for j in 0..s_dst.len() {
+                    let d0 = ne_slice[j];
+                    if d0 > 0.0 {
+                        let nrisk = nr_slice[j];
+                        local_nelson += d0 / nrisk;
+                        local_km *= (nrisk - d0) / nrisk;
+                        nelson = start_nelson + local_nelson;
+                        km = start_km * local_km;
+                        if se_fit {
+                            local_v2 += d0 / (nrisk * nrisk);
+                            local_v1 += d0 / (nrisk * (nrisk - d0));
+                            s1 = (start_v1 + local_v1).sqrt();
+                            s2 = (start_v2 + local_v2).sqrt();
+                        }
+                    }
+                    s_dst[j].write(km);
+                    h_dst[j].write(nelson);
+                    if se_fit {
+                        ss_dst[j].write(s1);
+                        sc_dst[j].write(s2);
+                    }
+                }
+            });
+    }
+    // SAFETY: all `ntime` elements were initialized above.
+    unsafe {
+        surv.set_len(ntime);
+        cumhaz.set_len(ntime);
+        if se_fit {
+            std_surv.set_len(ntime);
+            std_chaz.set_len(ntime);
+        }
+    }
+
+    CurveFit {
+        time: dtime_out,
+        n_risk: Vec::new(),
+        n_event: Vec::new(),
+        n_censor: Vec::new(),
+        n_enter: None,
+        wt_risk: n_risk_out,
+        wt_event: n_event_out,
+        wt_censor: n_censor_out,
+        wt_enter: None,
+        surv,
+        cumhaz,
+        std_surv,
+        std_chaz,
+        influence_surv: None,
+        influence_chaz: None,
+    }
+}
+
+/// Fast path for unweighted, right-censored, non-robust Kaplan-Meier (the common case):
+/// avoids allocating `weights`, `position`, duplicate `wt_*` vectors, and unused SE vectors.
+fn kernel_unweighted_right(
+    time2: &[f64],
+    status: &[i32],
+    sort2: &[usize],
+    options: KernelOptions,
+) -> CurveFit {
+    let nused = sort2.len();
+    if nused >= 32_768
+        && !options.reverse
+        && options.ctype == HazardType::NelsonAalen
+        && options.stype == SurvType::KaplanMeier
+        && rayon::current_num_threads() > 1
+    {
+        return kernel_unweighted_right_parallel(time2, status, sort2, options.se_fit);
+    }
+    let mut dtime = Vec::with_capacity(nused);
+    let mut prev = f64::NAN;
+    for &i2 in sort2 {
+        let t = time2[i2];
+        if t != prev {
+            dtime.push(t);
+            prev = t;
+        }
+    }
+    let ntime = dtime.len();
+    let mut n_risk = vec![0.0; ntime];
+    let mut n_event = vec![0.0; ntime];
+    let mut n_censor = vec![0.0; ntime];
+    let mut reverse_risk = options.reverse.then(|| vec![0.0; ntime]);
+
+    let mut person2 = nused;
+    let mut n1 = 0.0;
+    for k in (0..ntime).rev() {
+        let tk = dtime[k];
+        let mut n2 = 0.0;
+        let mut n3 = 0.0;
+        let mut censor_risk = n1;
+        while person2 > 0 {
+            let i2 = sort2[person2 - 1];
+            if time2[i2] < tk {
+                break;
+            }
+            n1 += 1.0;
+            if status[i2] == 1 {
+                n2 += 1.0;
+            } else {
+                censor_risk += 1.0;
+                n3 += 1.0;
+            }
+            person2 -= 1;
+        }
+        n_risk[k] = n1;
+        n_event[k] = n2;
+        n_censor[k] = n3;
+        if let Some(risk) = &mut reverse_risk {
+            risk[k] = censor_risk;
+        }
+    }
+
+    let mut surv = vec![0.0; ntime];
+    let mut cumhaz = vec![0.0; ntime];
+    let mut std_surv = if options.se_fit {
+        vec![0.0; ntime]
+    } else {
+        Vec::new()
+    };
+    let mut std_chaz = if options.se_fit {
+        vec![0.0; ntime]
+    } else {
+        Vec::new()
+    };
+
+    let mut nelson = 0.0_f64;
+    let mut km = 1.0_f64;
+    let mut v1 = 0.0_f64;
+    let mut v2 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    for i in 0..ntime {
+        let (d0, nrisk) = match &reverse_risk {
+            Some(risk) => (n_censor[i], risk[i]),
+            None => (n_event[i], n_risk[i]),
+        };
+        if d0 > 0.0 {
+            match options.ctype {
+                HazardType::NelsonAalen => {
+                    nelson += d0 / nrisk;
+                    if options.se_fit {
+                        v2 += d0 / (nrisk * nrisk);
+                        s2 = v2.sqrt();
+                    }
+                }
+                HazardType::FlemingHarrington => {
+                    let mut j = 0.0;
+                    while j < d0 {
+                        let dtemp = nrisk - j;
+                        nelson += 1.0 / dtemp;
+                        if options.se_fit {
+                            v2 += 1.0 / (dtemp * dtemp);
+                        }
+                        j += 1.0;
+                    }
+                    if options.se_fit {
+                        s2 = v2.sqrt();
+                    }
+                }
+            }
+            if options.stype == SurvType::KaplanMeier {
+                km *= (nrisk - d0) / nrisk;
+                if options.se_fit {
+                    v1 += d0 / (nrisk * (nrisk - d0));
+                    s1 = v1.sqrt();
                 }
             }
         }
-        _ => {
-            for &i2 in sort2 {
-                if (data.pos(i2) > 1 || data.status[i2] > 0)
-                    && dtime.last() != Some(&data.time2[i2])
-                {
-                    dtime.push(data.time2[i2]);
+        cumhaz[i] = nelson;
+        match options.stype {
+            SurvType::KaplanMeier => {
+                surv[i] = km;
+                if options.se_fit {
+                    std_surv[i] = s1;
+                    std_chaz[i] = s2;
+                }
+            }
+            SurvType::ExpCumhaz => {
+                surv[i] = (-nelson).exp();
+                if options.se_fit {
+                    std_surv[i] = s2;
+                    std_chaz[i] = s2;
                 }
             }
         }
     }
-    dtime
+
+    CurveFit {
+        time: dtime,
+        n_risk: Vec::new(),
+        n_event: Vec::new(),
+        n_censor: Vec::new(),
+        n_enter: None,
+        wt_risk: n_risk,
+        wt_event: n_event,
+        wt_censor: n_censor,
+        wt_enter: None,
+        surv,
+        cumhaz,
+        std_surv,
+        std_chaz,
+        influence_surv: None,
+        influence_chaz: None,
+    }
+}
+
+/// Parallel fast path for large weighted, right-censored, non-reverse, independent-cluster
+/// Kaplan-Meier with Nelson-Aalen hazard and normal-range weights.
+fn kernel_weighted_right_independent_parallel(
+    time2: &[f64],
+    status: &[i32],
+    wt: &[f64],
+    sort2: &[usize],
+    need_unweighted: bool,
+) -> Option<CurveFit> {
+    let nused = sort2.len();
+    let n_chunks = (rayon::current_num_threads() * 2).min(nused / 4096).max(2);
+    let bounds = time_aligned_boundaries(time2, sort2, n_chunks);
+    let m_chunks = bounds.len() - 1;
+
+    struct WtChunk {
+        dtime: Vec<f64>,
+        n_ev: Vec<f64>,
+        n_ce: Vec<f64>,
+        wt_ev: Vec<f64>,
+        wt_ce: Vec<f64>,
+        ev_w2: Vec<f64>,
+        ce_w2: Vec<f64>,
+        tot_n: f64,
+        tot_wt: f64,
+        tot_w2: f64,
+        min_pos_w: f64,
+        max_w: f64,
+    }
+
+    let chunks: Vec<WtChunk> = (0..m_chunks)
+        .into_par_iter()
+        .map(|c| {
+            let s = bounds[c];
+            let e = bounds[c + 1];
+            let cap = e - s;
+            let mut dtime = Vec::with_capacity(cap);
+            let mut n_ev = if need_unweighted {
+                Vec::with_capacity(cap)
+            } else {
+                Vec::new()
+            };
+            let mut n_ce = if need_unweighted {
+                Vec::with_capacity(cap)
+            } else {
+                Vec::new()
+            };
+            let mut wt_ev = Vec::with_capacity(cap);
+            let mut wt_ce = Vec::with_capacity(cap);
+            let mut ev_w2 = Vec::with_capacity(cap);
+            let mut ce_w2 = Vec::with_capacity(cap);
+            let mut tot_wt = 0.0_f64;
+            let mut tot_w2 = 0.0_f64;
+            let mut min_pos_w = f64::INFINITY;
+            let mut max_w = 0.0_f64;
+
+            let mut idx = s;
+            while idx < e {
+                let tk = time2[sort2[idx]];
+                let mut n2 = 0.0;
+                let mut n3 = 0.0;
+                let mut w2_e = 0.0;
+                let mut w2_c = 0.0;
+                let mut wt2 = 0.0;
+                let mut wt3 = 0.0;
+                while idx < e {
+                    let row = sort2[idx];
+                    if time2[row] != tk {
+                        break;
+                    }
+                    let w = wt[row];
+                    if w > max_w {
+                        max_w = w;
+                    }
+                    if w > 0.0 && w < min_pos_w {
+                        min_pos_w = w;
+                    }
+                    let ww = w * w;
+                    tot_wt += w;
+                    tot_w2 += ww;
+                    if status[row] == 1 {
+                        n2 += 1.0;
+                        wt2 += w;
+                        w2_e += ww;
+                    } else {
+                        n3 += 1.0;
+                        wt3 += w;
+                        w2_c += ww;
+                    }
+                    idx += 1;
+                }
+                dtime.push(tk);
+                if need_unweighted {
+                    n_ev.push(n2);
+                    n_ce.push(n3);
+                }
+                wt_ev.push(wt2);
+                wt_ce.push(wt3);
+                ev_w2.push(w2_e);
+                ce_w2.push(w2_c);
+            }
+            WtChunk {
+                dtime,
+                n_ev,
+                n_ce,
+                wt_ev,
+                wt_ce,
+                ev_w2,
+                ce_w2,
+                tot_n: (e - s) as f64,
+                tot_wt,
+                tot_w2,
+                min_pos_w,
+                max_w,
+            }
+        })
+        .collect();
+
+    let mut min_pos_w = f64::INFINITY;
+    let mut max_w = 0.0_f64;
+    for ch in &chunks {
+        min_pos_w = min_pos_w.min(ch.min_pos_w);
+        max_w = max_w.max(ch.max_w);
+    }
+    if !(max_w == 0.0 || (max_w <= 1e40 && min_pos_w >= 1e-40 && max_w <= min_pos_w * 1e12)) {
+        return None;
+    }
+
+    let mut t_offsets = Vec::with_capacity(m_chunks);
+    let mut chunk_lens = Vec::with_capacity(m_chunks);
+    let mut ntime = 0usize;
+    for ch in &chunks {
+        t_offsets.push(ntime);
+        chunk_lens.push(ch.dtime.len());
+        ntime += ch.dtime.len();
+    }
+    let mut suf_n = vec![0.0_f64; m_chunks];
+    let mut suf_wt = vec![0.0_f64; m_chunks];
+    let mut suf_w2 = vec![0.0_f64; m_chunks];
+    let (mut an, mut aw, mut aw2) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for c in (0..m_chunks).rev() {
+        suf_n[c] = an;
+        suf_wt[c] = aw;
+        suf_w2[c] = aw2;
+        an += chunks[c].tot_n;
+        aw += chunks[c].tot_wt;
+        aw2 += chunks[c].tot_w2;
+    }
+
+    let mut dtime_out = Vec::<f64>::with_capacity(ntime);
+    let mut n_risk_out = if need_unweighted {
+        Vec::<f64>::with_capacity(ntime)
+    } else {
+        Vec::new()
+    };
+    let mut n_event_out = if need_unweighted {
+        Vec::<f64>::with_capacity(ntime)
+    } else {
+        Vec::new()
+    };
+    let mut n_censor_out = if need_unweighted {
+        Vec::<f64>::with_capacity(ntime)
+    } else {
+        Vec::new()
+    };
+    let mut wt_risk_out = Vec::<f64>::with_capacity(ntime);
+    let mut wt_event_out = Vec::<f64>::with_capacity(ntime);
+    let mut wt_censor_out = Vec::<f64>::with_capacity(ntime);
+
+    // Stage 1b + Stage 2a fused: fill count outputs & compute per-chunk affine summaries.
+    struct AffineSummary {
+        km_prod: f64,
+        p_factor: f64,
+        nelson_sum: f64,
+        beta: f64,
+        gamma: f64,
+        last_nrisk: f64,
+        trailing_w2: f64,
+        has_event: bool,
+        risk_w2_after: Vec<f64>,
+    }
+
+    let summaries: Vec<AffineSummary> = {
+        let mut dt_rem = &mut dtime_out.spare_capacity_mut()[..ntime];
+        let mut nr_rem = if need_unweighted {
+            &mut n_risk_out.spare_capacity_mut()[..ntime]
+        } else {
+            &mut [][..]
+        };
+        let mut ne_rem = if need_unweighted {
+            &mut n_event_out.spare_capacity_mut()[..ntime]
+        } else {
+            &mut [][..]
+        };
+        let mut nc_rem = if need_unweighted {
+            &mut n_censor_out.spare_capacity_mut()[..ntime]
+        } else {
+            &mut [][..]
+        };
+        let mut wr_rem = &mut wt_risk_out.spare_capacity_mut()[..ntime];
+        let mut we_rem = &mut wt_event_out.spare_capacity_mut()[..ntime];
+        let mut wc_rem = &mut wt_censor_out.spare_capacity_mut()[..ntime];
+
+        let mut slices = Vec::with_capacity(m_chunks);
+        for (c, ch) in chunks.iter().enumerate() {
+            let len = ch.dtime.len();
+            let (nr_h, ne_h, nc_h) = if need_unweighted {
+                (
+                    take_uninit!(nr_rem, len),
+                    take_uninit!(ne_rem, len),
+                    take_uninit!(nc_rem, len),
+                )
+            } else {
+                (&mut [][..], &mut [][..], &mut [][..])
+            };
+            slices.push((
+                c,
+                ch,
+                take_uninit!(dt_rem, len),
+                nr_h,
+                ne_h,
+                nc_h,
+                take_uninit!(wr_rem, len),
+                take_uninit!(we_rem, len),
+                take_uninit!(wc_rem, len),
+            ));
+        }
+
+        slices
+            .into_par_iter()
+            .map(|(c, ch, dt_s, nr_s, ne_s, nc_s, wr_s, we_s, wc_s)| {
+                let len = ch.dtime.len();
+                let mut n1 = suf_n[c];
+                let mut wt1 = suf_wt[c];
+                let mut sum_w2 = suf_w2[c];
+                let mut rw2_after = vec![0.0; len];
+                for j in (0..len).rev() {
+                    rw2_after[j] = sum_w2;
+                    let we = ch.wt_ev[j];
+                    let wc = ch.wt_ce[j];
+                    wt1 += we + wc;
+                    sum_w2 += ch.ev_w2[j] + ch.ce_w2[j];
+                    dt_s[j].write(ch.dtime[j]);
+                    wr_s[j].write(wt1);
+                    we_s[j].write(we);
+                    wc_s[j].write(wc);
+                    if need_unweighted {
+                        let ne = ch.n_ev[j];
+                        let nc = ch.n_ce[j];
+                        n1 += ne + nc;
+                        nr_s[j].write(n1);
+                        ne_s[j].write(ne);
+                        nc_s[j].write(nc);
+                    }
+                }
+                // Compute affine forward summary for `(km, nelson, a_surv, a_chaz)` across chunk.
+                let mut km_prod = 1.0_f64;
+                let mut p_factor = 1.0_f64;
+                let mut nelson_sum = 0.0_f64;
+                let mut beta = 0.0_f64;
+                let mut gamma = 0.0_f64;
+                let mut last_nrisk = 0.0_f64;
+                let mut has_event = false;
+                let mut trailing_w2 = 0.0_f64;
+                for (j, (&d1, wr_slot)) in ch.wt_ev.iter().zip(wr_s.iter()).enumerate() {
+                    if d1 > 0.0 {
+                        // SAFETY: `wr_slot` was initialized in the backward loop above.
+                        let nrisk = unsafe { wr_slot.assume_init() };
+                        let hazard = d1 / nrisk;
+                        let factor = 1.0 - hazard;
+                        let factor_km = (nrisk - d1) / nrisk;
+                        let ratio_local = if !has_event || nrisk == last_nrisk {
+                            1.0
+                        } else {
+                            nrisk / last_nrisk
+                        };
+                        beta = beta * ratio_local * factor + km_prod * hazard;
+                        gamma = gamma * ratio_local - hazard;
+                        p_factor *= factor;
+                        km_prod *= factor_km;
+                        nelson_sum += hazard;
+                        last_nrisk = nrisk;
+                        has_event = true;
+                        trailing_w2 = 0.0;
+                    } else {
+                        trailing_w2 += ch.ev_w2[j] + ch.ce_w2[j];
+                    }
+                }
+                AffineSummary {
+                    km_prod,
+                    p_factor,
+                    nelson_sum,
+                    beta,
+                    gamma,
+                    last_nrisk,
+                    trailing_w2,
+                    has_event,
+                    risk_w2_after: rw2_after,
+                }
+            })
+            .collect()
+    };
+
+    // SAFETY: all `ntime` elements were initialized above.
+    unsafe {
+        dtime_out.set_len(ntime);
+        if need_unweighted {
+            n_risk_out.set_len(ntime);
+            n_event_out.set_len(ntime);
+            n_censor_out.set_len(ntime);
+        }
+        wt_risk_out.set_len(ntime);
+        wt_event_out.set_len(ntime);
+        wt_censor_out.set_len(ntime);
+    }
+
+    // Prefix scan across chunks for exact entry state `(km, nelson, a_surv, a_chaz, prev_risk, pending_w2)`.
+    struct ChunkEntry {
+        km: f64,
+        nelson: f64,
+        a_surv: f64,
+        a_chaz: f64,
+        prev_risk: f64,
+        pending_w2: f64,
+    }
+    let mut entries = Vec::with_capacity(m_chunks);
+    let mut cur_km = 1.0_f64;
+    let mut cur_nelson = 0.0_f64;
+    let mut cur_a_surv = 0.0_f64;
+    let mut cur_a_chaz = 0.0_f64;
+    let mut cur_prev_risk = f64::INFINITY;
+    let mut cur_pending_w2 = 0.0_f64;
+    for sum in &summaries {
+        entries.push(ChunkEntry {
+            km: cur_km,
+            nelson: cur_nelson,
+            a_surv: cur_a_surv,
+            a_chaz: cur_a_chaz,
+            prev_risk: cur_prev_risk,
+            pending_w2: cur_pending_w2,
+        });
+        if sum.has_event {
+            let r = if cur_prev_risk.is_infinite() {
+                0.0
+            } else if sum.last_nrisk == cur_prev_risk {
+                1.0
+            } else {
+                sum.last_nrisk / cur_prev_risk
+            };
+            cur_a_surv = cur_a_surv * r * sum.p_factor + cur_km * sum.beta;
+            cur_a_chaz = cur_a_chaz * r + sum.gamma;
+            cur_km *= sum.km_prod;
+            cur_nelson += sum.nelson_sum;
+            cur_prev_risk = sum.last_nrisk;
+            cur_pending_w2 = sum.trailing_w2;
+        } else {
+            cur_pending_w2 += sum.trailing_w2;
+        }
+    }
+
+    // Stage 2b: parallel local forward pass writing final `surv`, `cumhaz`, and un-merged variances.
+    struct ChunkVarEnd {
+        p_sq: f64,
+        dep_surv_end: f64,
+        dep_chaz_end: f64,
+        first_ev: usize,
+        last_ev_var_s: f64,
+        last_ev_var_c: f64,
+        local_p_sq_fallback: Vec<f64>,
+    }
+
+    let mut surv = Vec::<f64>::with_capacity(ntime);
+    let mut cumhaz = Vec::<f64>::with_capacity(ntime);
+    let mut std_surv = Vec::<f64>::with_capacity(ntime);
+    let mut std_chaz = Vec::<f64>::with_capacity(ntime);
+
+    let var_ends: Vec<ChunkVarEnd> = {
+        let mut s_rem = &mut surv.spare_capacity_mut()[..ntime];
+        let mut h_rem = &mut cumhaz.spare_capacity_mut()[..ntime];
+        let mut ss_rem = &mut std_surv.spare_capacity_mut()[..ntime];
+        let mut sc_rem = &mut std_chaz.spare_capacity_mut()[..ntime];
+        let mut tasks = Vec::with_capacity(m_chunks);
+        for (c, (ch, sum)) in chunks.into_iter().zip(summaries).enumerate() {
+            let len = chunk_lens[c];
+            tasks.push((
+                c,
+                ch,
+                sum,
+                take_uninit!(s_rem, len),
+                take_uninit!(h_rem, len),
+                take_uninit!(ss_rem, len),
+                take_uninit!(sc_rem, len),
+            ));
+        }
+        tasks
+            .into_par_iter()
+            .map(|(c, ch, sum, s_dst, h_dst, ss_dst, sc_dst)| {
+                let ent = &entries[c];
+                let off = t_offsets[c];
+                let len = chunk_lens[c];
+                let wr_slice = &wt_risk_out[off..off + len];
+                let rw2_slice = &sum.risk_w2_after;
+
+                let start_km = ent.km;
+                let start_nelson = ent.nelson;
+                let mut local_km = 1.0_f64;
+                let mut local_nelson = 0.0_f64;
+                let mut km = start_km;
+                let mut nelson = start_nelson;
+                let mut a_surv = ent.a_surv;
+                let mut a_chaz = ent.a_chaz;
+                let mut previous_risk = ent.prev_risk;
+                let mut inv_prev = if previous_risk.is_infinite() {
+                    0.0
+                } else {
+                    1.0 / previous_risk
+                };
+                let mut pending_w2 = ent.pending_w2;
+                let mut local_dep_surv = 0.0_f64;
+                let mut local_dep_chaz = 0.0_f64;
+                let mut local_p = 1.0_f64;
+                let mut cur_var_s = 0.0_f64;
+                let mut cur_var_c = 0.0_f64;
+                let mut first_ev = len;
+                let need_p_sq_vec = c > 0 && ent.km < 1e-80;
+                let mut local_p_sq_fallback = if need_p_sq_vec {
+                    Vec::with_capacity(len)
+                } else {
+                    Vec::new()
+                };
+
+                for j in 0..len {
+                    let d1 = ch.wt_ev[j];
+                    if d1 > 0.0 {
+                        if first_ev == len {
+                            first_ev = j;
+                        }
+                        if pending_w2 > 0.0 {
+                            let scale_s = a_surv * inv_prev;
+                            let scale_c = a_chaz * inv_prev;
+                            local_dep_surv += pending_w2 * (scale_s * scale_s);
+                            local_dep_chaz += pending_w2 * (scale_c * scale_c);
+                            pending_w2 = 0.0;
+                        }
+                        let nrisk = wr_slice[j];
+                        let inv_nrisk = 1.0 / nrisk;
+                        let hazard = d1 / nrisk;
+                        let factor = 1.0 - hazard;
+                        let ratio = if nrisk == previous_risk {
+                            1.0
+                        } else {
+                            nrisk * inv_prev
+                        };
+                        a_surv = a_surv * ratio * factor + km * hazard;
+                        a_chaz = a_chaz * ratio - hazard;
+                        previous_risk = nrisk;
+                        inv_prev = inv_nrisk;
+                        local_dep_surv *= factor * factor;
+                        local_p *= factor;
+
+                        let ev_s = (a_surv - km) * inv_nrisk;
+                        let ce_s = a_surv * inv_nrisk;
+                        let ev_c = (a_chaz + 1.0) * inv_nrisk;
+                        let ce_c = a_chaz * inv_nrisk;
+                        local_dep_surv += ch.ev_w2[j] * (ev_s * ev_s) + ch.ce_w2[j] * (ce_s * ce_s);
+                        local_dep_chaz += ch.ev_w2[j] * (ev_c * ev_c) + ch.ce_w2[j] * (ce_c * ce_c);
+
+                        local_nelson += hazard;
+                        local_km *= (nrisk - d1) / nrisk;
+                        nelson = start_nelson + local_nelson;
+                        km = start_km * local_km;
+                        let rq = rw2_slice[j] * (inv_nrisk * inv_nrisk);
+                        cur_var_s = local_dep_surv + rq * (a_surv * a_surv);
+                        cur_var_c = local_dep_chaz + rq * (a_chaz * a_chaz);
+                    } else {
+                        pending_w2 += ch.ev_w2[j] + ch.ce_w2[j];
+                    }
+                    s_dst[j].write(km);
+                    h_dst[j].write(nelson);
+                    if c == 0 {
+                        ss_dst[j].write(cur_var_s.sqrt());
+                        sc_dst[j].write(cur_var_c.sqrt());
+                    } else {
+                        ss_dst[j].write(cur_var_s);
+                        sc_dst[j].write(cur_var_c);
+                        if need_p_sq_vec {
+                            local_p_sq_fallback.push(local_p * local_p);
+                        }
+                    }
+                }
+
+                drop(ch);
+                drop(sum);
+                ChunkVarEnd {
+                    p_sq: local_p * local_p,
+                    dep_surv_end: local_dep_surv,
+                    dep_chaz_end: local_dep_chaz,
+                    first_ev,
+                    last_ev_var_s: cur_var_s,
+                    last_ev_var_c: cur_var_c,
+                    local_p_sq_fallback,
+                }
+            })
+            .collect()
+    };
+
+    // SAFETY: all `ntime` elements were initialized above.
+    unsafe {
+        surv.set_len(ntime);
+        cumhaz.set_len(ntime);
+        std_surv.set_len(ntime);
+        std_chaz.set_len(ntime);
+    }
+
+    // Prefix scan across chunks for `dep_surv_start`, `dep_chaz_start`, and carried-in SE.
+    let mut dep_starts = Vec::with_capacity(m_chunks);
+    let mut dep_s = 0.0_f64;
+    let mut dep_c = 0.0_f64;
+    let mut last_se_s = 0.0_f64;
+    let mut last_se_c = 0.0_f64;
+    for (c, ve) in var_ends.iter().enumerate() {
+        dep_starts.push((dep_s, dep_c, last_se_s, last_se_c));
+        let next_dep_s = dep_s * ve.p_sq + ve.dep_surv_end;
+        let next_dep_c = dep_c + ve.dep_chaz_end;
+        if ve.first_ev < chunk_lens[c] {
+            last_se_s = (ve.last_ev_var_s + dep_s * ve.p_sq).sqrt();
+            last_se_c = (ve.last_ev_var_c + dep_c).sqrt();
+        }
+        dep_s = next_dep_s;
+        dep_c = next_dep_c;
+    }
+
+    // Stage 2c: parallel vectorized variance merge + `sqrt` for chunks 1..
+    if m_chunks > 1 {
+        let mut ss_rem = &mut std_surv[chunk_lens[0]..];
+        let mut sc_rem = &mut std_chaz[chunk_lens[0]..];
+        let mut merge_tasks = Vec::with_capacity(m_chunks - 1);
+        for (c, &len) in chunk_lens.iter().enumerate().take(m_chunks).skip(1) {
+            let (ss_h, ss_t) = ss_rem.split_at_mut(len);
+            ss_rem = ss_t;
+            let (sc_h, sc_t) = sc_rem.split_at_mut(len);
+            sc_rem = sc_t;
+            merge_tasks.push((c, ss_h, sc_h));
+        }
+        merge_tasks.into_par_iter().for_each(|(c, ss_c, sc_c)| {
+            let (dep_s_in, dep_c_in, carry_se_s, carry_se_c) = dep_starts[c];
+            let ve = &var_ends[c];
+            let fe = ve.first_ev;
+            for j in 0..fe {
+                ss_c[j] = carry_se_s;
+                sc_c[j] = carry_se_c;
+            }
+            if fe < ss_c.len() {
+                if ve.local_p_sq_fallback.is_empty() {
+                    let inv_km0 = 1.0 / entries[c].km;
+                    let off = t_offsets[c];
+                    let surv_c = &surv[off..off + ss_c.len()];
+                    for j in fe..ss_c.len() {
+                        let ratio = surv_c[j] * inv_km0;
+                        ss_c[j] = (ss_c[j] + dep_s_in * (ratio * ratio)).sqrt();
+                        sc_c[j] = (sc_c[j] + dep_c_in).sqrt();
+                    }
+                } else {
+                    for j in fe..ss_c.len() {
+                        ss_c[j] = (ss_c[j] + dep_s_in * ve.local_p_sq_fallback[j]).sqrt();
+                        sc_c[j] = (sc_c[j] + dep_c_in).sqrt();
+                    }
+                }
+            }
+        });
+    }
+
+    Some(CurveFit {
+        time: dtime_out,
+        n_risk: n_risk_out,
+        n_event: n_event_out,
+        n_censor: n_censor_out,
+        n_enter: None,
+        wt_risk: wt_risk_out,
+        wt_event: wt_event_out,
+        wt_censor: wt_censor_out,
+        wt_enter: None,
+        surv,
+        cumhaz,
+        std_surv,
+        std_chaz,
+        influence_surv: None,
+        influence_chaz: None,
+    })
+}
+
+/// Fast path for weighted, right-censored, non-reverse, independent-cluster
+/// Kaplan-Meier with Nelson-Aalen hazard and normal-range weights.
+fn kernel_weighted_right_independent(
+    time2: &[f64],
+    status: &[i32],
+    wt: &[f64],
+    sort2: &[usize],
+    options: KernelOptions,
+) -> Option<CurveFit> {
+    let nused = sort2.len();
+    if nused >= 16_384 && rayon::current_num_threads() > 1 {
+        return kernel_weighted_right_independent_parallel(
+            time2,
+            status,
+            wt,
+            sort2,
+            options.need_unweighted,
+        );
+    }
+    let mut dtime = Vec::with_capacity(nused);
+    let mut prev = f64::NAN;
+    for &i2 in sort2 {
+        let t = time2[i2];
+        if t != prev {
+            dtime.push(t);
+            prev = t;
+        }
+    }
+    let ntime = dtime.len();
+    let mut n_risk = if options.need_unweighted {
+        vec![0.0; ntime]
+    } else {
+        Vec::new()
+    };
+    let mut n_event = if options.need_unweighted {
+        vec![0.0; ntime]
+    } else {
+        Vec::new()
+    };
+    let mut n_censor = if options.need_unweighted {
+        vec![0.0; ntime]
+    } else {
+        Vec::new()
+    };
+    let mut wt_risk = vec![0.0; ntime];
+    let mut wt_event = vec![0.0; ntime];
+    let mut wt_censor = vec![0.0; ntime];
+    let mut ev_w2 = vec![0.0; ntime];
+    let mut ce_w2 = vec![0.0; ntime];
+    let mut risk_w2_after = vec![0.0; ntime];
+
+    let (mut min_pos_w, mut max_w) = (f64::INFINITY, 0.0_f64);
+    {
+        let (mut person2, mut n1, mut wt1, mut sum_w2) = (nused, 0.0, 0.0, 0.0);
+        for k in (0..ntime).rev() {
+            let tk = dtime[k];
+            risk_w2_after[k] = sum_w2;
+            let (mut n2, mut n3, mut wt2, mut wt3, mut ew2, mut cw2) =
+                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            while person2 > 0 {
+                let i2 = sort2[person2 - 1];
+                if time2[i2] < tk {
+                    break;
+                }
+                let w = wt[i2];
+                if w > max_w {
+                    max_w = w;
+                }
+                if w > 0.0 && w < min_pos_w {
+                    min_pos_w = w;
+                }
+                let ww = w * w;
+                n1 += 1.0;
+                wt1 += w;
+                sum_w2 += ww;
+                if status[i2] == 1 {
+                    n2 += 1.0;
+                    wt2 += w;
+                    ew2 += ww;
+                } else {
+                    n3 += 1.0;
+                    wt3 += w;
+                    cw2 += ww;
+                }
+                person2 -= 1;
+            }
+            if options.need_unweighted {
+                n_risk[k] = n1;
+                n_event[k] = n2;
+                n_censor[k] = n3;
+            }
+            wt_risk[k] = wt1;
+            wt_event[k] = wt2;
+            wt_censor[k] = wt3;
+            ev_w2[k] = ew2;
+            ce_w2[k] = cw2;
+        }
+    }
+    if !(max_w == 0.0 || (max_w <= 1e40 && min_pos_w >= 1e-40 && max_w <= min_pos_w * 1e12)) {
+        return None;
+    }
+
+    let mut surv = vec![0.0; ntime];
+    let mut cumhaz = vec![0.0; ntime];
+    let mut std_surv = vec![0.0; ntime];
+    let mut std_chaz = vec![0.0; ntime];
+
+    let (mut previous_risk, mut inv_prev) = (f64::INFINITY, 0.0_f64);
+    let (mut a_surv, mut a_chaz, mut pending_w2) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut departed_surv, mut departed_chaz) = (0.0_f64, 0.0_f64);
+    let (mut s_surv, mut s_chaz, mut km, mut nelson) = (0.0_f64, 0.0_f64, 1.0_f64, 0.0_f64);
+
+    for i in 0..ntime {
+        let d1 = wt_event[i];
+        if d1 > 0.0 {
+            if pending_w2 > 0.0 {
+                let (scale_s, scale_c) = (a_surv * inv_prev, a_chaz * inv_prev);
+                departed_surv += pending_w2 * (scale_s * scale_s);
+                departed_chaz += pending_w2 * (scale_c * scale_c);
+                pending_w2 = 0.0;
+            }
+            let nrisk = wt_risk[i];
+            let inv_nrisk = 1.0 / nrisk;
+            let hazard = d1 / nrisk;
+            let factor = 1.0 - hazard;
+            let ratio = if nrisk == previous_risk {
+                1.0
+            } else {
+                nrisk * inv_prev
+            };
+            a_surv = a_surv * ratio * factor + km * hazard;
+            a_chaz = a_chaz * ratio - hazard;
+            previous_risk = nrisk;
+            inv_prev = inv_nrisk;
+            departed_surv *= factor * factor;
+
+            let (ev_s, ce_s) = ((a_surv - km) * inv_nrisk, a_surv * inv_nrisk);
+            let (ev_c, ce_c) = ((a_chaz + 1.0) * inv_nrisk, a_chaz * inv_nrisk);
+            departed_surv += ev_w2[i] * (ev_s * ev_s) + ce_w2[i] * (ce_s * ce_s);
+            departed_chaz += ev_w2[i] * (ev_c * ev_c) + ce_w2[i] * (ce_c * ce_c);
+
+            nelson += hazard;
+            km *= (nrisk - d1) / nrisk;
+            let rq = risk_w2_after[i] * (inv_nrisk * inv_nrisk);
+            s_surv = (departed_surv + rq * (a_surv * a_surv)).sqrt();
+            s_chaz = (departed_chaz + rq * (a_chaz * a_chaz)).sqrt();
+        } else {
+            pending_w2 += ev_w2[i] + ce_w2[i];
+        }
+        surv[i] = km;
+        cumhaz[i] = nelson;
+        std_surv[i] = s_surv;
+        std_chaz[i] = s_chaz;
+    }
+
+    Some(CurveFit {
+        time: dtime,
+        n_risk,
+        n_event,
+        n_censor,
+        n_enter: None,
+        wt_risk,
+        wt_event,
+        wt_censor,
+        wt_enter: None,
+        surv,
+        cumhaz,
+        std_surv,
+        std_chaz,
+        influence_surv: None,
+        influence_chaz: None,
+    })
 }
 
 fn kernel(data: &KernelData<'_>, rows: &CurveRows, options: KernelOptions) -> CurveFit {
@@ -1076,48 +2344,76 @@ fn kernel(data: &KernelData<'_>, rows: &CurveRows, options: KernelOptions) -> Cu
         }
     };
 
+    let compute_se = options.se_fit || data.cluster.is_some();
     let mut surv = vec![0.0; ntime];
     let mut cumhaz = vec![0.0; ntime];
-    let mut std_surv = vec![0.0; ntime];
-    let mut std_chaz = vec![0.0; ntime];
+    let mut std_surv = if compute_se {
+        vec![0.0; ntime]
+    } else {
+        Vec::new()
+    };
+    let mut std_chaz = if compute_se {
+        vec![0.0; ntime]
+    } else {
+        Vec::new()
+    };
     {
         let mut nelson = 0.0;
         let mut km = 1.0;
         let mut v1 = 0.0;
         let mut v2 = 0.0;
+        let mut s1 = 0.0;
+        let mut s2 = 0.0;
+        let need_model_se = options.se_fit && data.cluster.is_none();
         for i in 0..ntime {
             let (d0, d1, nrisk) = event_terms(i);
-            match options.ctype {
-                HazardType::NelsonAalen => {
-                    if d0 > 0.0 && d1 > 0.0 {
+            if d0 > 0.0 && d1 > 0.0 {
+                match options.ctype {
+                    HazardType::NelsonAalen => {
                         nelson += d1 / nrisk;
-                        v2 += d1 / (nrisk * nrisk);
+                        if need_model_se {
+                            v2 += d1 / (nrisk * nrisk);
+                            s2 = v2.sqrt();
+                        }
+                    }
+                    HazardType::FlemingHarrington => {
+                        let mut j = 0.0;
+                        while j < d0 {
+                            let dtemp = nrisk - j * d1 / d0;
+                            nelson += d1 / (d0 * dtemp);
+                            if need_model_se {
+                                v2 += d1 / (d0 * dtemp * dtemp);
+                            }
+                            j += 1.0;
+                        }
+                        if need_model_se {
+                            s2 = v2.sqrt();
+                        }
                     }
                 }
-                HazardType::FlemingHarrington => {
-                    let mut j = 0.0;
-                    while j < d0 {
-                        let dtemp = nrisk - j * d1 / d0;
-                        nelson += d1 / (d0 * dtemp);
-                        v2 += d1 / (d0 * dtemp * dtemp);
-                        j += 1.0;
+                if options.stype == SurvType::KaplanMeier {
+                    km *= (nrisk - d1) / nrisk;
+                    if need_model_se {
+                        v1 += d1 / (nrisk * (nrisk - d1));
+                        s1 = v1.sqrt();
                     }
                 }
             }
             cumhaz[i] = nelson;
-            std_chaz[i] = v2.sqrt();
             match options.stype {
                 SurvType::KaplanMeier => {
-                    if d0 > 0.0 && d1 > 0.0 {
-                        km *= (nrisk - d1) / nrisk;
-                        v1 += d1 / (nrisk * (nrisk - d1));
-                    }
                     surv[i] = km;
-                    std_surv[i] = v1.sqrt();
+                    if need_model_se {
+                        std_surv[i] = s1;
+                        std_chaz[i] = s2;
+                    }
                 }
                 SurvType::ExpCumhaz => {
                     surv[i] = (-nelson).exp();
-                    std_surv[i] = std_chaz[i];
+                    if need_model_se {
+                        std_surv[i] = s2;
+                        std_chaz[i] = s2;
+                    }
                 }
             }
         }
@@ -1299,6 +2595,13 @@ fn kernel(data: &KernelData<'_>, rows: &CurveRows, options: KernelOptions) -> Cu
         influence_chaz = imat2.map(column_major);
     }
 
+    if !options.need_unweighted {
+        n_risk = Vec::new();
+        n_event = Vec::new();
+        n_censor = Vec::new();
+        n_enter = None;
+    }
+
     CurveFit {
         time: dtime,
         n_risk,
@@ -1364,22 +2667,96 @@ pub(crate) fn strata_index(strata: Option<&[i32]>, n: usize) -> (Vec<i32>, Vec<u
     let Some(codes) = strata else {
         return (vec![0], vec![0; n]);
     };
+    if codes.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let use_par = codes.len() >= 16_384 && rayon::current_num_threads() > 1;
+    let scan_slice = |ch: &[i32]| {
+        let (mut lo, mut hi, mut mask) = (ch[0], ch[0], 0u64);
+        for &c in ch {
+            lo = lo.min(c);
+            hi = hi.max(c);
+            if (c as u32) < 64 {
+                mask |= 1u64 << (c as u32);
+            }
+        }
+        (lo, hi, mask)
+    };
+    let (min_v, max_v, small_mask) = if use_par {
+        let chunk = (codes.len() / (rayon::current_num_threads() * 2)).max(4096);
+        codes.par_chunks(chunk).map(scan_slice).reduce(
+            || (i32::MAX, i32::MIN, 0u64),
+            |(lo1, hi1, m1), (lo2, hi2, m2)| (lo1.min(lo2), hi1.max(hi2), m1 | m2),
+        )
+    } else {
+        scan_slice(codes)
+    };
+    if min_v == max_v {
+        return (vec![min_v], vec![0; codes.len()]);
+    }
+    let map_codes = |f: &(dyn Fn(i32) -> usize + Sync)| -> Vec<usize> {
+        if use_par {
+            codes.par_iter().map(|&c| f(c)).collect()
+        } else {
+            codes.iter().map(|&c| f(c)).collect()
+        }
+    };
+    if min_v >= 0 && max_v < 64 {
+        let mut table = [0u32; 64];
+        let mut levels = Vec::with_capacity(small_mask.count_ones() as usize);
+        let mut bits = small_mask;
+        while bits != 0 {
+            let v = bits.trailing_zeros() as usize;
+            table[v] = levels.len() as u32;
+            levels.push(v as i32);
+            bits &= bits - 1;
+        }
+        return (levels, map_codes(&|c| table[c as usize] as usize));
+    }
+    let span = (max_v as i64 - min_v as i64) as u64 + 1;
+    if span <= codes.len().max(4096) as u64 && span <= 262_144 {
+        let min_i64 = min_v as i64;
+        let mut table = vec![u32::MAX; span as usize];
+        for &c in codes {
+            table[(c as i64 - min_i64) as usize] = 0;
+        }
+        let mut levels = Vec::new();
+        for (offset, slot) in table.iter_mut().enumerate() {
+            if *slot == 0 {
+                *slot = levels.len() as u32;
+                levels.push((min_i64 + offset as i64) as i32);
+            }
+        }
+        return (
+            levels,
+            map_codes(&|c| table[(c as i64 - min_i64) as usize] as usize),
+        );
+    }
+
     let mut levels = codes.to_vec();
-    levels.sort_unstable();
+    if use_par {
+        levels.par_sort_unstable();
+    } else {
+        levels.sort_unstable();
+    }
     levels.dedup();
-    let index = codes
-        .iter()
-        .map(|code| {
-            levels
-                .binary_search(code)
-                .expect("strata code is one of its own levels")
-        })
-        .collect();
+    let index = map_codes(&|code| {
+        levels
+            .binary_search(&code)
+            .expect("strata code is one of its own levels")
+    });
     (levels, index)
 }
 
 pub(crate) fn rows_by_curve(x: &[usize], n_curves: usize) -> Vec<Vec<usize>> {
-    let mut rows = vec![Vec::new(); n_curves];
+    if n_curves == 1 {
+        return vec![(0..x.len()).collect()];
+    }
+    let mut counts = vec![0usize; n_curves];
+    for &curve in x {
+        counts[curve] += 1;
+    }
+    let mut rows: Vec<Vec<usize>> = counts.into_iter().map(Vec::with_capacity).collect();
     for (i, &curve) in x.iter().enumerate() {
         rows[curve].push(i);
     }
@@ -1401,7 +2778,13 @@ fn curve_inputs(
     reverse: bool,
 ) -> Vec<CurveInput> {
     let Some(x) = x else {
-        let sort1 = start.map(sorted_indices_by);
+        let sort1 = start.map(|start| {
+            if start.windows(2).all(|w| w[0] <= w[1]) {
+                (0..n).collect()
+            } else {
+                sorted_indices_by(start)
+            }
+        });
         let sort2 = if reverse {
             let mut sort2: Vec<usize> = (0..n).collect();
             sort2.sort_by(|&a, &b| {
@@ -1411,6 +2794,8 @@ fn curve_inputs(
                     .then_with(|| status[b].cmp(&status[a]))
             });
             sort2
+        } else if time.windows(2).all(|w| w[0] <= w[1]) {
+            (0..n).collect()
         } else {
             sorted_indices_by(time)
         };
@@ -1422,7 +2807,13 @@ fn curve_inputs(
     let buckets = rows_by_curve(x, n_curves);
     let single = n_curves == 1;
     let prepare = |keep: Vec<usize>| {
-        let sort1 = start.map(|start| ordered_subset(&keep, start, single));
+        let sort1 = start.map(|start| {
+            if keep.windows(2).all(|w| start[w[0]] <= start[w[1]]) {
+                keep.clone()
+            } else {
+                ordered_subset(&keep, start, single)
+            }
+        });
         let sort2 = if reverse {
             let mut sort2 = keep.clone();
             sort2.sort_by(|&a, &b| {
@@ -1432,6 +2823,8 @@ fn curve_inputs(
                     .then_with(|| status[b].cmp(&status[a]))
             });
             sort2
+        } else if keep.windows(2).all(|w| time[w[0]] <= time[w[1]]) {
+            keep.clone()
         } else {
             ordered_subset(&keep, time, single)
         };
@@ -1442,7 +2835,7 @@ fn curve_inputs(
     };
     // Small stratified fits cannot repay dispatching their row sorts to workers.
     // Match the threshold used when fitting the prepared curves below.
-    if single || x.len() <= PARALLEL_THRESHOLD_LARGE {
+    if single || time.len() <= PARALLEL_THRESHOLD_LARGE {
         buckets.into_iter().map(prepare).collect()
     } else {
         buckets.into_par_iter().map(prepare).collect()
@@ -1457,12 +2850,54 @@ fn count_unique(values: impl Iterator<Item = usize>) -> usize {
 }
 
 fn has_nonunit_weights(weights: &[f64]) -> bool {
+    let tolerance = f64::EPSILON.sqrt();
+    if weights.len() >= 16_384 && rayon::current_num_threads() > 1 {
+        let chunk = (weights.len() / (rayon::current_num_threads() * 2)).max(4096);
+        let (count, abs_sum, diff_sum) = weights
+            .par_chunks(chunk)
+            .map(|ch| {
+                let mut c = 0usize;
+                let mut a = 0.0_f64;
+                let mut d = 0.0_f64;
+                for &w in ch {
+                    if w != 1.0 {
+                        c += 1;
+                        a += w.abs();
+                        d += (w - 1.0).abs();
+                    }
+                }
+                (c, a, d)
+            })
+            .reduce(
+                || (0usize, 0.0, 0.0),
+                |(c1, a1, d1), (c2, a2, d2)| (c1 + c2, a1 + a2, d1 + d2),
+            );
+        if count == 0 {
+            return false;
+        }
+        if abs_sum.is_finite() && diff_sum.is_finite() {
+            let n = count as f64;
+            let scale = abs_sum / n;
+            let scale = if scale.is_finite() && scale > tolerance {
+                scale
+            } else {
+                1.0
+            };
+            let difference = (diff_sum / scale) / n;
+            // Only fall back to exact sequential summation if near the decision boundary.
+            if difference > tolerance * 1.01 {
+                return true;
+            }
+            if difference < tolerance * 0.99 {
+                return false;
+            }
+        }
+    }
     let n = weights.iter().filter(|&&weight| weight != 1.0).count();
     if n == 0 {
         return false;
     }
     let n = n as f64;
-    let tolerance = f64::EPSILON.sqrt();
     let scale: f64 = weights
         .iter()
         .filter(|&&weight| weight != 1.0)
@@ -1485,32 +2920,61 @@ fn has_nonunit_weights(weights: &[f64]) -> bool {
 /// original units for broadly spread weights if scaling would underflow their
 /// squared risk totals after larger subjects leave.
 fn curve_weight_scale(rows: Option<&[usize]>, weights: &[f64]) -> f64 {
-    let (count, largest) = match rows {
-        Some(rows) => (
-            rows.len(),
-            rows.iter().map(|&row| weights[row]).fold(0.0, f64::max),
-        ),
-        None => (weights.len(), weights.iter().copied().fold(0.0, f64::max)),
-    };
-    let n = count as f64;
+    let n = rows.map_or(weights.len(), <[usize]>::len) as f64;
     // A tied hazard variance can multiply a squared risk total by n.
     let largest_safe = (f64::MAX / n).sqrt() / n;
     let smallest_safe = f64::MIN_POSITIVE.sqrt();
+    let (largest, smallest) = match rows {
+        None if weights.len() >= 16_384 && rayon::current_num_threads() > 1 => {
+            let chunk = (weights.len() / (rayon::current_num_threads() * 2)).max(4096);
+            weights
+                .par_chunks(chunk)
+                .map(|ch| {
+                    let mut hi = 0.0_f64;
+                    let mut lo = f64::INFINITY;
+                    for &w in ch {
+                        if w > hi {
+                            hi = w;
+                        }
+                        if w > 0.0 && w < lo {
+                            lo = w;
+                        }
+                    }
+                    (hi, lo)
+                })
+                .reduce(
+                    || (0.0, f64::INFINITY),
+                    |(h1, l1), (h2, l2)| (h1.max(h2), l1.min(l2)),
+                )
+        }
+        None => {
+            let largest = weights.iter().copied().fold(0.0, f64::max);
+            if largest == 0.0 || (smallest_safe..=largest_safe).contains(&largest) {
+                return 1.0;
+            }
+            let smallest = weights
+                .iter()
+                .copied()
+                .filter(|&weight| weight > 0.0)
+                .fold(f64::INFINITY, f64::min);
+            (largest, smallest)
+        }
+        Some(rows) => {
+            let largest = rows.iter().map(|&row| weights[row]).fold(0.0, f64::max);
+            if largest == 0.0 || (smallest_safe..=largest_safe).contains(&largest) {
+                return 1.0;
+            }
+            let smallest = rows
+                .iter()
+                .map(|&row| weights[row])
+                .filter(|&weight| weight > 0.0)
+                .fold(f64::INFINITY, f64::min);
+            (largest, smallest)
+        }
+    };
     if largest == 0.0 || (smallest_safe..=largest_safe).contains(&largest) {
         return 1.0;
     }
-    let smallest = match rows {
-        Some(rows) => rows
-            .iter()
-            .map(|&row| weights[row])
-            .filter(|&weight| weight > 0.0)
-            .fold(f64::INFINITY, f64::min),
-        None => weights
-            .iter()
-            .copied()
-            .filter(|&weight| weight > 0.0)
-            .fold(f64::INFINITY, f64::min),
-    };
     // Pick the largest power of two that keeps the smallest squared risk normal.
     // Dividing subnormal inputs by MIN_POSITIVE yields at least 2^-52.
     let limit = largest.max(f64::MIN_POSITIVE).min(smallest / smallest_safe);
@@ -1520,6 +2984,476 @@ fn curve_weight_scale(rows: Option<&[usize]>, weights: &[f64]) -> f64 {
     } else {
         1.0
     }
+}
+
+/// Bijective order-preserving map from `f64` (matching `f64::total_cmp`) to `u64`.
+#[inline(always)]
+pub(crate) fn f64_to_sortable_u64(x: f64) -> u64 {
+    let bits = x.to_bits();
+    let mask = ((bits as i64) >> 63) as u64 | (1u64 << 63);
+    bits ^ mask
+}
+
+#[inline(always)]
+pub(crate) fn sortable_u64_to_f64(key: u64) -> f64 {
+    let mask = (((!key) as i64) >> 63) as u64 | (1u64 << 63);
+    f64::from_bits(key ^ mask)
+}
+
+pub(crate) struct AeqSortedStats {
+    pub unique_count: usize,
+    pub total_abs: f64,
+    pub min_dy: f64,
+    pub first_finite: f64,
+    pub last_finite: f64,
+}
+
+/// Parallel (for large inputs) scan of sorted `(sortable_u64, u32)` pairs computing
+/// unique finite count, sum of absolute unique finite values, min adjacent diff, and endpoints.
+pub(crate) fn scan_sorted_aeq_stats<T: Sync>(
+    items: &[T],
+    key: impl Fn(&T) -> u64 + Sync,
+) -> AeqSortedStats {
+    let scan_slice = |start: usize, end: usize| {
+        let mut prev_finite = (start > 0)
+            .then(|| sortable_u64_to_f64(key(&items[start - 1])))
+            .filter(|v| v.is_finite());
+        let (mut unique, mut total_abs, mut min_dy) = (0usize, 0.0_f64, f64::INFINITY);
+        let (mut first_f, mut last_f) = (None, None);
+        for item in &items[start..end] {
+            let v = sortable_u64_to_f64(key(item));
+            if v.is_finite() && prev_finite != Some(v) {
+                if let Some(pf) = prev_finite {
+                    min_dy = min_dy.min(v - pf);
+                }
+                if first_f.is_none() {
+                    first_f = Some(v);
+                }
+                last_f = Some(v);
+                prev_finite = Some(v);
+                unique += 1;
+                total_abs += v.abs();
+            }
+        }
+        (unique, total_abs, min_dy, first_f, last_f)
+    };
+    let n = items.len();
+    if n >= 16_384 && rayon::current_num_threads() > 1 {
+        let chunk = (n / (rayon::current_num_threads() * 2)).max(4096);
+        let parts: Vec<_> = (0..n.div_ceil(chunk))
+            .into_par_iter()
+            .map(|c| scan_slice(c * chunk, ((c + 1) * chunk).min(n)))
+            .collect();
+        let (mut unique_count, mut total_abs, mut min_dy) = (0usize, 0.0_f64, f64::INFINITY);
+        let (mut first_finite, mut last_finite, mut seen) = (0.0_f64, 0.0_f64, false);
+        for (u, ta, md, ff, lf) in parts {
+            unique_count += u;
+            total_abs += ta;
+            min_dy = min_dy.min(md);
+            if let Some(f) = ff {
+                if !seen {
+                    first_finite = f;
+                    seen = true;
+                }
+                last_finite = lf.unwrap();
+            }
+        }
+        return AeqSortedStats {
+            unique_count,
+            total_abs,
+            min_dy,
+            first_finite,
+            last_finite,
+        };
+    }
+    let (unique_count, total_abs, min_dy, first_f, last_f) = scan_slice(0, n);
+    AeqSortedStats {
+        unique_count,
+        total_abs,
+        min_dy,
+        first_finite: first_f.unwrap_or(0.0),
+        last_finite: last_f.unwrap_or(0.0),
+    }
+}
+
+pub(crate) fn exact_aeq_mean_abs<T>(
+    items: &[T],
+    stats: &AeqSortedStats,
+    key: impl Fn(&T) -> u64,
+) -> f64 {
+    if stats.total_abs.is_finite() {
+        let mut total_abs = 0.0_f64;
+        let mut prev: Option<f64> = None;
+        for item in items {
+            let v = sortable_u64_to_f64(key(item));
+            if v.is_finite() && prev != Some(v) {
+                total_abs += v.abs();
+                prev = Some(v);
+            }
+        }
+        if total_abs.is_finite() {
+            return total_abs / stats.unique_count as f64;
+        }
+    }
+    let largest = stats.first_finite.abs().max(stats.last_finite.abs());
+    let mut scaled_sum = 0.0_f64;
+    let mut prev = None;
+    for item in items {
+        let v = sortable_u64_to_f64(key(item));
+        if v.is_finite() && prev != Some(v) {
+            scaled_sum += v.abs() / largest;
+            prev = Some(v);
+        }
+    }
+    (scaled_sum / stats.unique_count as f64) * largest
+}
+
+/// Returns `Some((mean_abs, stats))` when sorted `items` contain at least one near-tie
+/// within `DEFAULT_TOLERANCE`; returns `None` when no snapping is required.
+pub(crate) fn resolve_aeq_mean_abs<T: Sync>(
+    items: &[T],
+    key: impl Fn(&T) -> u64 + Sync,
+) -> Option<(f64, AeqSortedStats)> {
+    let tol = DEFAULT_TOLERANCE;
+    let stats = scan_sorted_aeq_stats(items, &key);
+    if stats.unique_count < 2 {
+        return None;
+    }
+    let mut mean_abs = if stats.total_abs.is_finite() {
+        stats.total_abs / stats.unique_count as f64
+    } else {
+        exact_aeq_mean_abs(items, &stats, &key)
+    };
+    if stats.min_dy > tol {
+        let ratio = stats.min_dy / mean_abs;
+        if (ratio - tol).abs() <= tol * 1e-10 {
+            mean_abs = exact_aeq_mean_abs(items, &stats, &key);
+        }
+    }
+    (stats.min_dy <= tol || stats.min_dy / mean_abs <= tol).then_some((mean_abs, stats))
+}
+
+#[inline]
+fn snap_to_cuts(x: f64, cuts: &[f64]) -> f64 {
+    if !x.is_finite() {
+        return x;
+    }
+    let index = cuts.partition_point(|&cut| cut <= x);
+    if index == 0 {
+        f64::NAN
+    } else {
+        cuts[index - 1]
+    }
+}
+
+pub(crate) type AeqCowPair<'a> = (Option<Cow<'a, [f64]>>, Cow<'a, [f64]>);
+
+/// Exact-semantics, zero-copy fast path for `aeq_counting(start, stop)`.
+pub(crate) fn aeq_counting_cow<'a>(
+    start: Option<&'a [f64]>,
+    stop: &'a [f64],
+) -> SurvivalResult<AeqCowPair<'a>> {
+    const SAFE_INT_LIMIT: f64 = 60_000_000.0;
+    let tol = DEFAULT_TOLERANCE;
+
+    let is_safe_ints = |s: &[f64]| {
+        s.iter()
+            .all(|&v| !v.is_finite() || (v == v.trunc() && v.abs() <= SAFE_INT_LIMIT))
+    };
+    if is_safe_ints(stop) && start.is_none_or(is_safe_ints) {
+        return Ok((start.map(Cow::Borrowed), Cow::Borrowed(stop)));
+    }
+
+    if start.is_none() {
+        let mut sorted = true;
+        let mut prev = f64::NEG_INFINITY;
+        let mut prev_finite: Option<f64> = None;
+        let (mut unique_count, mut total_abs, mut min_dy) = (0usize, 0.0_f64, f64::INFINITY);
+        for &v in stop {
+            if v < prev {
+                sorted = false;
+                break;
+            }
+            prev = v;
+            if v.is_finite() && prev_finite != Some(v) {
+                if let Some(pf) = prev_finite {
+                    min_dy = min_dy.min(v - pf);
+                }
+                prev_finite = Some(v);
+                unique_count += 1;
+                total_abs += v.abs();
+            }
+        }
+        if sorted {
+            if unique_count < 2 {
+                return Ok((None, Cow::Borrowed(stop)));
+            }
+            if total_abs.is_finite() {
+                let mean_abs = total_abs / unique_count as f64;
+                if min_dy > tol && min_dy / mean_abs > tol {
+                    return Ok((None, Cow::Borrowed(stop)));
+                }
+            }
+        }
+    }
+
+    let total_len = stop.len() + start.map_or(0, <[f64]>::len);
+    let mut keys: Vec<u64> = Vec::with_capacity(total_len);
+    for slice in start.into_iter().chain(std::iter::once(stop)) {
+        keys.extend(
+            slice
+                .iter()
+                .filter(|v| v.is_finite())
+                .map(|&v| f64_to_sortable_u64(v)),
+        );
+    }
+    if keys.len() >= 8192 && rayon::current_num_threads() > 1 {
+        keys.par_sort_unstable();
+    } else {
+        keys.sort_unstable();
+    }
+
+    let Some((_, stats)) = resolve_aeq_mean_abs(&keys, |&k| k) else {
+        return Ok((start.map(Cow::Borrowed), Cow::Borrowed(stop)));
+    };
+    let mean_abs = exact_aeq_mean_abs(&keys, &stats, |&k| k);
+
+    let mut cuts = Vec::with_capacity(stats.unique_count);
+    let mut prev: Option<f64> = None;
+    for &k in &keys {
+        let v = sortable_u64_to_f64(k);
+        if prev != Some(v) {
+            if prev.is_none_or(|pf| {
+                let dy = v - pf;
+                !(dy <= tol || dy / mean_abs <= tol)
+            }) {
+                cuts.push(v);
+            }
+            prev = Some(v);
+        }
+    }
+    let use_par = total_len >= 8192 && rayon::current_num_threads() > 1;
+    let map_snap = |s: &[f64]| -> Vec<f64> {
+        if use_par {
+            s.par_iter().map(|&t| snap_to_cuts(t, &cuts)).collect()
+        } else {
+            s.iter().map(|&t| snap_to_cuts(t, &cuts)).collect()
+        }
+    };
+    let new_stop = map_snap(stop);
+    let new_start = start.map(map_snap);
+    if let (Some(orig_s), Some(ns)) = (start, &new_start)
+        && orig_s
+            .iter()
+            .zip(stop)
+            .zip(ns.iter().zip(&new_stop))
+            .any(|((&os, &orig_t), (&s, &t))| s == t && os != orig_t)
+    {
+        return Err(SurvivalError::invalid_input(
+            "aeqSurv exception, an interval has effective length 0",
+        ));
+    }
+    Ok((new_start.map(Cow::Owned), Cow::Owned(new_stop)))
+}
+
+/// Fused single-sort `aeq_counting` + ascending stable order for right-censored data
+/// (both unstratified `strata = None` and stratified `strata = Some(...)`).
+pub(crate) fn aeq_and_order_right_stratified<'a>(
+    stop: &'a [f64],
+    strata: Option<&[usize]>,
+    n_curves: usize,
+    timefix: bool,
+) -> (Cow<'a, [f64]>, Vec<Vec<usize>>) {
+    let n = stop.len();
+    let single = n_curves <= 1 || strata.is_none_or(<[usize]>::is_empty);
+    if n == 0 {
+        return (Cow::Borrowed(stop), vec![Vec::new(); n_curves.max(1)]);
+    }
+    if stop.windows(2).all(|w| w[1] >= w[0]) {
+        let mut buckets = if single {
+            vec![(0..n).collect()]
+        } else {
+            rows_by_curve(strata.unwrap(), n_curves)
+        };
+        if !timefix {
+            return (Cow::Borrowed(stop), buckets);
+        }
+        let (_, fixed) = aeq_counting_cow(None, stop).expect("right-censored aeq never errors");
+        if matches!(fixed, Cow::Borrowed(_)) {
+            return (fixed, buckets);
+        }
+        for bucket in &mut buckets {
+            *bucket = ordered_subset(bucket, &fixed, single);
+        }
+        return (fixed, buckets);
+    }
+
+    if n <= u32::MAX as usize && n_curves <= u32::MAX as usize {
+        // Pack `stratum` into the 4 padding bytes of `(u64, u32)` (still 16 bytes).
+        #[repr(C)]
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        struct StrataPair {
+            key: u64,
+            idx: u32,
+            stratum: u32,
+        }
+
+        let use_par = n >= 16_384 && rayon::current_num_threads() > 1;
+        let strata_slice = strata.unwrap_or(&[]);
+        let make_pair = |i: usize| StrataPair {
+            key: f64_to_sortable_u64(stop[i]),
+            idx: i as u32,
+            stratum: if single { 0 } else { strata_slice[i] as u32 },
+        };
+        let mut pairs: Vec<StrataPair> = if use_par {
+            (0..n).into_par_iter().map(make_pair).collect()
+        } else {
+            (0..n).map(make_pair).collect()
+        };
+        if n >= 8192 && rayon::current_num_threads() > 1 {
+            pairs.par_sort_unstable();
+        } else {
+            pairs.sort_unstable();
+        }
+
+        let snapped = if timefix && let Some((_, stats)) = resolve_aeq_mean_abs(&pairs, |p| p.key) {
+            let tol = DEFAULT_TOLERANCE;
+            let mean_abs = exact_aeq_mean_abs(&pairs, &stats, |p| p.key);
+            let mut new_stop = stop.to_vec();
+            let (mut cur_cut, mut prev, mut started) =
+                (stats.first_finite, stats.first_finite, false);
+            for p in &pairs {
+                let v = sortable_u64_to_f64(p.key);
+                if !v.is_finite() {
+                    continue;
+                }
+                if !started {
+                    started = true;
+                    cur_cut = v;
+                    prev = v;
+                } else if v != prev {
+                    let dy = v - prev;
+                    if !(dy <= tol || dy / mean_abs <= tol) {
+                        cur_cut = v;
+                    }
+                    prev = v;
+                }
+                new_stop[p.idx as usize] = cur_cut;
+            }
+            Some(new_stop)
+        } else {
+            None
+        };
+
+        if let Some(new_stop) = snapped {
+            let mut buckets = if single {
+                vec![(0..n).collect()]
+            } else {
+                rows_by_curve(strata_slice, n_curves)
+            };
+            if single {
+                buckets[0] = ordered_subset(&buckets[0], &new_stop, true);
+            } else if use_par {
+                buckets
+                    .par_iter_mut()
+                    .for_each(|b| *b = ordered_subset(b, &new_stop, false));
+            } else {
+                for b in &mut buckets {
+                    *b = ordered_subset(b, &new_stop, false);
+                }
+            }
+            return (Cow::Owned(new_stop), buckets);
+        }
+
+        if single {
+            let order: Vec<usize> = if use_par {
+                pairs.par_iter().map(|p| p.idx as usize).collect()
+            } else {
+                pairs.into_iter().map(|p| p.idx as usize).collect()
+            };
+            return (Cow::Borrowed(stop), vec![order]);
+        }
+
+        if use_par && n_curves <= 64 {
+            let n_chunks = (rayon::current_num_threads() * 2).min(n / 4096).max(2);
+            let chunk_size = n.div_ceil(n_chunks);
+            let chunk_counts: Vec<[usize; 64]> = pairs
+                .par_chunks(chunk_size)
+                .map(|ch| {
+                    let mut c = [0usize; 64];
+                    for p in ch {
+                        c[p.stratum as usize] += 1;
+                    }
+                    c
+                })
+                .collect();
+            let mut totals = vec![0usize; n_curves];
+            for cc in &chunk_counts {
+                for s in 0..n_curves {
+                    totals[s] += cc[s];
+                }
+            }
+            let mut buckets: Vec<Vec<usize>> =
+                totals.iter().map(|&len| Vec::with_capacity(len)).collect();
+            {
+                let mut rem: Vec<&mut [MaybeUninit<usize>]> = buckets
+                    .iter_mut()
+                    .zip(&totals)
+                    .map(|(b, &len)| &mut b.spare_capacity_mut()[..len])
+                    .collect();
+                let mut tasks = Vec::with_capacity(chunk_counts.len());
+                for (ch, cc) in pairs.chunks(chunk_size).zip(&chunk_counts) {
+                    let slices: Vec<_> = (0..n_curves)
+                        .map(|s| {
+                            let full = std::mem::take(&mut rem[s]);
+                            let (head, tail) = full.split_at_mut(cc[s]);
+                            rem[s] = tail;
+                            head
+                        })
+                        .collect();
+                    tasks.push((ch, slices));
+                }
+                tasks.into_par_iter().for_each(|(ch, mut slices)| {
+                    let mut pos = [0usize; 64];
+                    for p in ch {
+                        let s = p.stratum as usize;
+                        slices[s][pos[s]].write(p.idx as usize);
+                        pos[s] += 1;
+                    }
+                });
+            }
+            for (b, &len) in buckets.iter_mut().zip(&totals) {
+                // SAFETY: every slot in `0..len` was written across the chunks above.
+                unsafe { b.set_len(len) };
+            }
+            return (Cow::Borrowed(stop), buckets);
+        }
+
+        let mut counts = vec![0usize; n_curves];
+        for &s in strata_slice {
+            counts[s] += 1;
+        }
+        let mut buckets: Vec<Vec<usize>> = counts.into_iter().map(Vec::with_capacity).collect();
+        for p in &pairs {
+            buckets[p.stratum as usize].push(p.idx as usize);
+        }
+        return (Cow::Borrowed(stop), buckets);
+    }
+
+    let (_, fixed) = if timefix {
+        aeq_counting_cow(None, stop).expect("right-censored aeq never errors")
+    } else {
+        (None, Cow::Borrowed(stop))
+    };
+    let mut buckets = if single {
+        vec![(0..n).collect()]
+    } else {
+        rows_by_curve(strata.unwrap(), n_curves)
+    };
+    for bucket in &mut buckets {
+        *bucket = ordered_subset(bucket, &fixed, single);
+    }
+    (fixed, buckets)
 }
 
 pub fn survfitkm(
@@ -1548,16 +3482,35 @@ fn fit_with_counts_validated(
     validate_conf_int(options.conf_int)?;
     let n_all = data.n();
     let counting = data.start.is_some();
-    let (start_cow, time_cow) = if options.timefix {
-        aeq_counting_cow(data.start.as_deref(), &data.time)?
+    let (strata_levels, curve_of) = match data.strata.as_deref() {
+        Some(strata) => strata_index(Some(strata), n_all),
+        None => (vec![0], Vec::new()),
+    };
+    let n_curves = strata_levels.len();
+    let fused_right = !counting && options.start_time.is_none() && !options.reverse;
+    let (start_cow, time_cow, precomputed_buckets) = if fused_right
+        && (n_curves == 1
+            || (options.timefix && n_curves <= 256 && data.cluster.is_none() && data.id.is_none()))
+    {
+        let (time_c, buckets) = aeq_and_order_right_stratified(
+            &data.time,
+            (n_curves > 1).then_some(curve_of.as_slice()),
+            n_curves,
+            options.timefix,
+        );
+        (None, time_c, Some(buckets))
+    } else if options.timefix {
+        let (s, t) = aeq_counting_cow(data.start.as_deref(), &data.time)?;
+        (s, t, None)
     } else {
         (
             data.start.as_deref().map(Cow::Borrowed),
             Cow::Borrowed(data.time.as_slice()),
+            None,
         )
     };
-    let start = start_cow.as_deref();
-    let time = time_cow.as_ref();
+    let start: Option<&[f64]> = start_cow.as_deref();
+    let time: &[f64] = time_cow.as_ref();
 
     let t0 = match options.start_time {
         Some(start_time) => {
@@ -1568,11 +3521,22 @@ fn fit_with_counts_validated(
             }
             start_time
         }
-        None => start
-            .into_iter()
-            .flatten()
-            .chain(time)
-            .fold(0.0_f64, |acc, &t| acc.min(t)),
+        None => {
+            if start.is_none()
+                && let Some(buckets) = &precomputed_buckets
+            {
+                buckets
+                    .iter()
+                    .filter_map(|b| b.first().map(|&idx| time[idx]))
+                    .fold(0.0_f64, f64::min)
+            } else {
+                start
+                    .into_iter()
+                    .flatten()
+                    .chain(time)
+                    .fold(0.0_f64, |acc, &t| acc.min(t))
+            }
+        }
     };
     let rows = options.start_time.and_then(|_| {
         let kept: Vec<_> = (0..n_all).filter(|&i| time[i] >= t0).collect();
@@ -1590,15 +3554,10 @@ fn fit_with_counts_validated(
     let status = retained_rows(&data.status, rows);
     let mut weights: Option<Cow<'_, [f64]>> =
         data.weights.as_deref().map(|w| retained_rows(w, rows));
-    let (strata_levels, curve_of_buf);
-    let x: Option<Cow<'_, [usize]>> = if data.strata.is_some() {
-        let (levels, curve_of) = strata_index(data.strata.as_deref(), n_all);
-        strata_levels = levels;
-        curve_of_buf = curve_of;
-        Some(retained_rows(&curve_of_buf, rows))
-    } else {
-        strata_levels = vec![0];
+    let x: Option<Cow<'_, [usize]>> = if curve_of.is_empty() {
         None
+    } else {
+        Some(retained_rows(&curve_of, rows))
     };
 
     let ids = data
@@ -1618,7 +3577,7 @@ fn fit_with_counts_validated(
                 || data.cluster.is_some()
                 || weights
                     .as_deref()
-                    .is_some_and(|w| w.iter().any(|w| *w != w.floor()))
+                    .is_some_and(|w| w.iter().any(|v| *v != v.floor()))
                 || ids.as_ref().is_some_and(|(codes, labels)| {
                     let mut seen = vec![false; labels.len()];
                     codes
@@ -1627,6 +3586,11 @@ fn fit_with_counts_validated(
                         .any(|(&id, &event)| event == 1 && std::mem::replace(&mut seen[id], true))
                 })
         });
+    let implicit_independent_robust = robust
+        && !counting
+        && influence == InfluenceRequest::None
+        && data.cluster.is_none()
+        && ids.is_none();
     let cluster_data;
     let cluster = if !robust {
         influence = InfluenceRequest::None;
@@ -1636,6 +3600,8 @@ fn fit_with_counts_validated(
         Some(&cluster_data)
     } else if ids.is_some() {
         ids.as_ref()
+    } else if implicit_independent_robust {
+        None
     } else {
         cluster_data = ((0..n).collect(), (1..=n as i64).collect());
         Some(&cluster_data)
@@ -1655,27 +3621,26 @@ fn fit_with_counts_validated(
         _ => None,
     };
 
-    let kernel_options = KernelOptions {
-        stype: options.stype,
-        ctype: options.ctype,
-        influence,
-        reverse: options.reverse,
-        entry,
+    let inputs = if let Some(buckets) = precomputed_buckets {
+        buckets
+            .into_iter()
+            .map(|sort2| CurveInput {
+                keep: None,
+                rows: CurveRows { sort1: None, sort2 },
+            })
+            .collect()
+    } else {
+        curve_inputs(
+            x.as_deref(),
+            n,
+            n_curves,
+            start.as_deref(),
+            &time,
+            &status,
+            options.reverse,
+        )
     };
-    let n_curves = strata_levels.len();
-    let inputs = curve_inputs(
-        x.as_deref(),
-        n,
-        n_curves,
-        start.as_deref(),
-        &time,
-        &status,
-        options.reverse,
-    );
-    let n_used: Vec<usize> = inputs
-        .iter()
-        .map(|input| input.keep.as_ref().map_or(n, Vec::len))
-        .collect();
+    let n_used: Vec<usize> = inputs.iter().map(|input| input.rows.sort2.len()).collect();
     let mut n_id = ids.as_ref().map(|_| vec![0usize; n_curves]);
     let mut ctemp: Cow<'_, [usize]> = match cluster {
         Some((codes, _)) if n_curves == 1 => Cow::Borrowed(codes),
@@ -1692,22 +3657,31 @@ fn fit_with_counts_validated(
             has_nonunit_weights(w)
         }
     });
+    let kernel_options = KernelOptions {
+        stype: options.stype,
+        ctype: options.ctype,
+        se_fit: options.se_fit,
+        influence,
+        reverse: options.reverse,
+        entry,
+        need_unweighted: addcounts,
+    };
     let mut weight_scales = Vec::new();
     let mut curves = Vec::with_capacity(n_curves);
     for (curve, CurveInput { keep, rows }) in inputs.into_iter().enumerate() {
-        let curve_n = keep.as_ref().map_or(n, Vec::len);
-        if curve_n == 0 {
+        if rows.sort2.is_empty() {
             continue;
         }
+        let curve_rows_opt = (n_curves > 1).then(|| keep.as_deref().unwrap_or(&rows.sort2));
         if let Some(weights) = &mut weights {
-            let scale = curve_weight_scale(keep.as_deref(), weights);
+            let scale = curve_weight_scale(curve_rows_opt, weights);
             if scale != 1.0 {
                 weight_scales.resize(n_curves, 1.0);
                 weight_scales[curve] = scale;
                 let weights = weights.to_mut();
-                match &keep {
-                    Some(keep) => {
-                        for &row in keep {
+                match curve_rows_opt {
+                    Some(curve_rows) => {
+                        for &row in curve_rows {
                             weights[row] /= scale;
                         }
                     }
@@ -1723,16 +3697,17 @@ fn fit_with_counts_validated(
             n_id[curve] = if n_curves == 1 {
                 labels.len()
             } else {
-                let keep = keep.as_deref().expect("multi-curve input has row indices");
-                count_unique(keep.iter().map(|&i| codes[i]))
+                let curve_rows = curve_rows_opt.expect("multi-curve input has row indices");
+                count_unique(curve_rows.iter().map(|&i| codes[i]))
             };
         }
         let curve_clusters = match (cluster, &mut renumbering) {
             (Some((codes, labels)), Some(renumbering)) => {
-                let keep = keep.as_deref().expect("multi-curve input has row indices");
-                let (renumbered, unique) = renumbering.renumber(keep.iter().map(|&i| codes[i]));
+                let curve_rows = curve_rows_opt.expect("multi-curve input has row indices");
+                let (renumbered, unique) =
+                    renumbering.renumber(curve_rows.iter().map(|&i| codes[i]));
                 let ctemp = ctemp.to_mut();
-                for (&i, code) in keep.iter().zip(renumbered) {
+                for (&i, code) in curve_rows.iter().zip(renumbered) {
                     ctemp[i] = code;
                 }
                 Some(Cow::Owned(select_items(labels, &unique)))
@@ -1742,21 +3717,56 @@ fn fit_with_counts_validated(
         };
         curves.push((curve, rows, curve_clusters));
     }
+
+    let unweighted_right_fast = !counting && weights.is_none() && !robust && position.is_none();
+    let weighted_right_independent_fast = !counting
+        && weights.is_some()
+        && robust
+        && position.is_none()
+        && !options.reverse
+        && influence == InfluenceRequest::None
+        && options.stype == SurvType::KaplanMeier
+        && options.ctype == HazardType::NelsonAalen
+        && options.se_fit;
+
     // A curve's kernel reads only its own rows of `ctemp`, so the curves are fitted in
     // parallel once every curve's clusters are numbered (unless the fit is too small to
     // repay waking the threads).
     let fit_curve = |(curve, rows, curve_clusters): (usize, CurveRows, Option<Cow<'_, [i64]>>)| {
-        let kernel_data = KernelData {
-            time1: start.as_deref(),
-            time2: &time,
-            status: &status,
-            wt: weights.as_deref(),
-            position: position.as_deref(),
-            cluster: curve_clusters
-                .as_ref()
-                .map(|names| (ctemp.as_ref(), names.len())),
+        let fit = if unweighted_right_fast {
+            kernel_unweighted_right(&time, &status, &rows.sort2, kernel_options)
+        } else {
+            let kernel_cluster = if implicit_independent_robust {
+                Some((&[][..], rows.sort2.len()))
+            } else {
+                curve_clusters
+                    .as_ref()
+                    .map(|names| (ctemp.as_ref(), names.len()))
+            };
+            if weighted_right_independent_fast
+                && kernel_cluster.is_some_and(|(_, nid)| nid == rows.sort2.len())
+                && let Some(w) = weights.as_deref()
+                && let Some(fast_fit) = kernel_weighted_right_independent(
+                    &time,
+                    &status,
+                    w,
+                    &rows.sort2,
+                    kernel_options,
+                )
+            {
+                fast_fit
+            } else {
+                let kernel_data = KernelData {
+                    time1: start.as_deref(),
+                    time2: &time,
+                    status: &status,
+                    wt: weights.as_deref(),
+                    position: position.as_deref(),
+                    cluster: kernel_cluster,
+                };
+                kernel(&kernel_data, &rows, kernel_options)
+            }
         };
-        let fit = kernel(&kernel_data, &rows, kernel_options);
         (
             curve,
             fit,
@@ -1781,7 +3791,6 @@ fn fit_with_counts_validated(
                       influence_chaz: &mut Option<Vec<SurvfitInfluence>>| {
         let scale = weight_scales.get(curve).copied().unwrap_or(1.0);
         if scale != 1.0 && !robust {
-            // Model variances are inversely proportional to case weight.
             let root_scale = scale.sqrt();
             for se in fit.std_surv.iter_mut().chain(&mut fit.std_chaz) {
                 *se /= root_scale;
@@ -1795,7 +3804,7 @@ fn fit_with_counts_validated(
                         fit.surv
                             .iter()
                             .zip(&fit.wt_risk)
-                            .map(|(s, n)| ((1.0 - s) / n).sqrt() / root_scale),
+                            .map(|(s, nr)| ((1.0 - s) / nr).sqrt() / root_scale),
                     );
                 }
                 ConfLower::Modified => {
@@ -1853,7 +3862,7 @@ fn fit_with_counts_validated(
         && options.conf_type != ConfType::None
         && options.conf_lower != ConfLower::Usual)
         .then(|| Vec::with_capacity(total));
-    let logse = cluster.is_none() || options.ctype == HazardType::FlemingHarrington;
+    let logse = !robust || options.ctype == HazardType::FlemingHarrington;
     let mut result = if fits.len() == 1 {
         let (curve, mut fit, curve_clusters) = fits.into_iter().next().unwrap();
         adjust_fit(
@@ -3559,5 +5568,210 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn aeq_counting_cow_matches_reference_bitwise() {
+        let cases: Vec<(Option<Vec<f64>>, Vec<f64>)> = vec![
+            (None, vec![1.0, 2.0, 3.0, 4.0, 5.0]),
+            (None, vec![5.0, 1.0, 3.0, 2.0, 4.0]),
+            (None, vec![0.0, -0.0, 1.0, 1.0 + 1e-12, 2.0]),
+            (
+                None,
+                vec![-0.0, 0.0, 1e308, 1e308, f64::INFINITY, f64::NEG_INFINITY],
+            ),
+            (
+                Some(vec![0.0, 0.5, 1.0, 1.0 + 1e-12]),
+                vec![1.0, 2.0, 3.0, 4.0],
+            ),
+            (
+                Some(
+                    (0..10_000)
+                        .map(|i| (i as f64) * 0.25 + (i % 7) as f64 * 1e-10)
+                        .collect(),
+                ),
+                (0..10_000).map(|i| (i as f64) * 0.25 + 1.0).collect(),
+            ),
+        ];
+        for (start, stop) in cases {
+            let (ref_s, ref_t) = crate::data_prep::aeq_counting(start.as_deref(), &stop).unwrap();
+            let (got_s, got_t) = aeq_counting_cow(start.as_deref(), &stop).unwrap();
+            assert_eq!(got_t.len(), ref_t.len());
+            for (&a, &b) in got_t.iter().zip(&ref_t) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            assert_eq!(got_s.is_some(), ref_s.is_some());
+            if let (Some(gs), Some(rs)) = (got_s, ref_s) {
+                for (&a, &b) in gs.iter().zip(&rs) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+        }
+        // Zero-length collapsed interval must return error like aeq_counting.
+        let s = vec![1.0];
+        let t = vec![1.0 + 1e-12];
+        assert!(aeq_counting_cow(Some(&s), &t).is_err());
+    }
+
+    #[test]
+    fn extreme_weight_ratio_independent_variance_matches_explicit_influences() {
+        for (time, status, weights) in [
+            (vec![1.0, 1.0], vec![1, 0], vec![1e-20, 1e100]),
+            (
+                vec![1.0, 1.0, 2.0],
+                vec![1, 0, 0],
+                vec![1e-20, 1e100, 1e100],
+            ),
+        ] {
+            let data = SurvfitKMData::try_new(None, time, status, Some(weights), None, None, None)
+                .unwrap();
+            let fast = survfitkm(
+                &data,
+                &SurvfitKMOptions {
+                    robust: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let reference = survfitkm(
+                &data,
+                &SurvfitKMOptions {
+                    robust: Some(true),
+                    influence: InfluenceRequest::Both,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(fast.surv, reference.surv);
+            assert_eq!(fast.cumhaz, reference.cumhaz);
+            for (a, b) in fast
+                .std_err
+                .as_ref()
+                .unwrap()
+                .iter()
+                .zip(reference.std_err.as_ref().unwrap())
+            {
+                assert!(
+                    (a - b).abs() <= 1e-12 * b.abs().max(1e-300),
+                    "std_err mismatch: {a:.17e} vs {b:.17e}"
+                );
+            }
+            for (a, b) in fast
+                .std_chaz
+                .as_ref()
+                .unwrap()
+                .iter()
+                .zip(reference.std_chaz.as_ref().unwrap())
+            {
+                assert!(
+                    (a - b).abs() <= 1e-12 * b.abs().max(1e-300),
+                    "std_chaz mismatch: {a:.17e} vs {b:.17e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_unweighted_and_weighted_km_match_serial_and_stay_monotone() {
+        let n = 40_000;
+        let mut seed = 0x1234_5678_9abc_def0_u64;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+        let mut time = Vec::with_capacity(n);
+        let mut status = Vec::with_capacity(n);
+        let mut weights = Vec::with_capacity(n);
+        for i in 0..n {
+            let u = (next_u64() >> 11) as f64 / ((1u64 << 53) as f64);
+            // Mix distinct times with occasional ties.
+            let t = if i % 17 == 0 {
+                (i / 17) as f64 + 0.5
+            } else {
+                -((1.0 - u).max(1e-12)).ln() * 100.0 + 0.01
+            };
+            time.push(t);
+            status.push(i32::from(next_u64() % 3 != 0));
+            weights.push(0.5 + 3.0 * ((next_u64() >> 11) as f64 / ((1u64 << 53) as f64)));
+        }
+
+        let single_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+
+        let unw_data = SurvfitKMData::right_censored(time.clone(), status.clone()).unwrap();
+        let unw_par = survfitkm(&unw_data, &SurvfitKMOptions::default()).unwrap();
+        let unw_ser = single_pool
+            .install(|| survfitkm(&unw_data, &SurvfitKMOptions::default()))
+            .unwrap();
+        assert_eq!(unw_par.time, unw_ser.time);
+        assert_eq!(unw_par.n_risk, unw_ser.n_risk);
+        assert_eq!(unw_par.n_event, unw_ser.n_event);
+        assert_eq!(unw_par.n_censor, unw_ser.n_censor);
+        assert!(unw_par.cumhaz.windows(2).all(|w| w[0] <= w[1]));
+        assert!(unw_par.surv.windows(2).all(|w| w[0] >= w[1]));
+        for i in 0..unw_par.time.len() {
+            assert!((unw_par.surv[i] - unw_ser.surv[i]).abs() <= 1e-12);
+            assert!((unw_par.cumhaz[i] - unw_ser.cumhaz[i]).abs() <= 1e-12);
+            assert!(
+                (unw_par.std_err.as_ref().unwrap()[i] - unw_ser.std_err.as_ref().unwrap()[i]).abs()
+                    <= 1e-11
+            );
+            assert!(
+                (unw_par.std_chaz.as_ref().unwrap()[i] - unw_ser.std_chaz.as_ref().unwrap()[i])
+                    .abs()
+                    <= 1e-11
+            );
+        }
+
+        let wt_data =
+            SurvfitKMData::try_new(None, time, status, Some(weights), None, None, None).unwrap();
+        let wt_par = survfitkm(&wt_data, &SurvfitKMOptions::default()).unwrap();
+        let wt_ser = single_pool
+            .install(|| survfitkm(&wt_data, &SurvfitKMOptions::default()))
+            .unwrap();
+        assert_eq!(wt_par.time, wt_ser.time);
+        assert!(wt_par.cumhaz.windows(2).all(|w| w[0] <= w[1]));
+        assert!(wt_par.surv.windows(2).all(|w| w[0] >= w[1]));
+        for i in 0..wt_par.time.len() {
+            assert!((wt_par.surv[i] - wt_ser.surv[i]).abs() <= 1e-12);
+            assert!((wt_par.cumhaz[i] - wt_ser.cumhaz[i]).abs() <= 1e-12);
+            assert!(
+                (wt_par.std_err.as_ref().unwrap()[i] - wt_ser.std_err.as_ref().unwrap()[i]).abs()
+                    <= 1e-11 * wt_ser.std_err.as_ref().unwrap()[i].abs().max(1.0)
+            );
+            assert!(
+                (wt_par.std_chaz.as_ref().unwrap()[i] - wt_ser.std_chaz.as_ref().unwrap()[i]).abs()
+                    <= 1e-11 * wt_ser.std_chaz.as_ref().unwrap()[i].abs().max(1.0)
+            );
+        }
+    }
+
+    #[test]
+    fn strata_index_parallel_matches_serial_across_ranges() {
+        let single_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let cases: Vec<Vec<i32>> = vec![
+            (0..20_000).map(|i| i * 7 % 50).collect(),
+            (0..20_000).map(|i| i % 200 - 100).collect(),
+            (0..20_000)
+                .map(|i| match i % 4 {
+                    0 => -500_000,
+                    1 => 0,
+                    2 => 1_000_000,
+                    _ => 42,
+                })
+                .collect(),
+        ];
+        for codes in cases {
+            let par = strata_index(Some(&codes), codes.len());
+            let ser = single_pool.install(|| strata_index(Some(&codes), codes.len()));
+            assert_eq!(par, ser);
+        }
     }
 }

@@ -1,12 +1,15 @@
 use super::aeq_surv::aeq_surv;
 #[cfg(feature = "python")]
 use super::id_value::IdValue;
-use super::id_value::{SubjectId, first_appearance_codes};
+use super::id_value::{FxHashMap, SubjectId, first_appearance_codes};
 use crate::error::{SurvivalError, SurvivalResult};
+#[cfg(feature = "python")]
+use crate::internal::numpy_utils::{FloatVec, IntVec};
 use crate::internal::risk_weight::{RiskWeight, needs_exact_updates};
 use crate::internal::validation::{validate_finite, validate_length, validate_non_negative};
 use pyo3::prelude::*;
-use std::collections::BTreeMap;
+use rayon::prelude::*;
+use std::borrow::Cow;
 
 pub struct RttrightInput<'a, I> {
     pub start: Option<&'a [f64]>,
@@ -75,43 +78,61 @@ fn add_censorings(
     }
 }
 
-fn censoring_curve<const LOG_SCALE: bool>(
+type StopOrder = Vec<(f64, bool, usize)>;
+
+fn censoring_curve_with_order<const LOG_SCALE: bool>(
     rows: &[usize],
     start: Option<&[f64]>,
     stop: &[f64],
     censor: &[bool],
     weight: &[f64],
-) -> CensoringCurve {
+    prebuilt_by_stop: Option<StopOrder>,
+) -> (CensoringCurve, Option<StopOrder>) {
     let initial = if LOG_SCALE { 0.0 } else { 1.0 };
     let mut times = Vec::new();
     let mut surv = vec![initial];
     if !rows.iter().any(|&row| censor[row]) {
-        return CensoringCurve {
-            times,
-            surv,
-            log_scale: LOG_SCALE,
-        };
+        return (
+            CensoringCurve {
+                times,
+                surv,
+                log_scale: LOG_SCALE,
+            },
+            prebuilt_by_stop,
+        );
     }
-    let mut by_stop = rows.to_vec();
-    by_stop.sort_by(|&a, &b| {
-        stop[a]
-            .partial_cmp(&stop[b])
-            .expect("validated finite stop times")
-            .then(censor[a].cmp(&censor[b]))
-    });
+    let by_stop = match prebuilt_by_stop {
+        Some(v) => v,
+        None => {
+            let mut v: Vec<(f64, bool, usize)> =
+                rows.iter().map(|&r| (stop[r], censor[r], r)).collect();
+            v.sort_unstable_by(|a, b| {
+                a.0.partial_cmp(&b.0)
+                    .expect("validated finite stop times")
+                    .then(a.1.cmp(&b.1))
+                    .then(a.2.cmp(&b.2))
+            });
+            v
+        }
+    };
     let entry = start.map(|s| {
-        let mut by_start = rows.to_vec();
-        by_start.sort_by(|&a, &b| s[a].total_cmp(&s[b]));
-        (s, by_start)
+        let mut by_start: Vec<(f64, usize)> = rows.iter().map(|&r| (s[r], r)).collect();
+        by_start.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        by_start
     });
-    let mut next_entry = entry.as_ref().map_or(0, |(_, order)| order.len());
+    let mut next_entry = entry.as_ref().map_or(0, Vec::len);
     let mut at_risk = 0.0;
     let mut exact = RiskWeight::default();
-    let y2_times = by_stop.chunk_by(|&a, &b| stop[a] == stop[b] && censor[a] == censor[b]);
-    for group in y2_times.rev() {
-        let (time, censored) = (stop[group[0]], censor[group[0]]);
+    let mut idx = by_stop.len();
+    while idx > 0 {
+        let (time, censored, _) = by_stop[idx - 1];
+        let end = idx;
+        while idx > 0 && by_stop[idx - 1].0 == time && by_stop[idx - 1].1 == censored {
+            idx -= 1;
+        }
+        let group = &by_stop[idx..end];
         let mut censored_weight = 0.0;
-        for &row in group.iter().rev() {
+        for &(_, _, row) in group.iter().rev() {
             let w = weight[row];
             if !LOG_SCALE {
                 at_risk += w;
@@ -122,13 +143,13 @@ fn censoring_curve<const LOG_SCALE: bool>(
                 censored_weight += w;
             }
         }
-        if let Some((s, by_start)) = &entry {
+        if let Some(by_start) = &entry {
             while next_entry > 0 {
-                let entered = s[by_start[next_entry - 1]];
+                let (entered, leave_row) = by_start[next_entry - 1];
                 if entered < time || (censored && entered == time) {
                     break;
                 }
-                let leaving = weight[by_start[next_entry - 1]];
+                let leaving = weight[leave_row];
                 if LOG_SCALE {
                     exact.add(-leaving);
                 } else {
@@ -141,7 +162,8 @@ fn censoring_curve<const LOG_SCALE: bool>(
             let step = if censored_weight == 0.0 {
                 initial
             } else if LOG_SCALE {
-                add_censorings(&mut exact, group, weight, censored_weight)
+                let group_rows: Vec<usize> = group.iter().map(|&(_, _, r)| r).collect();
+                add_censorings(&mut exact, &group_rows, weight, censored_weight)
             } else {
                 (at_risk - censored_weight) / at_risk
             };
@@ -169,16 +191,37 @@ fn censoring_curve<const LOG_SCALE: bool>(
         // Repeated censoring in successive intervals can exhaust the exponent
         // range even when every subject has the same small case weight.
         if !LOG_SCALE && g > 0.0 && *step > 0.0 && next < f64::MIN_POSITIVE {
-            return censoring_curve::<true>(rows, start, stop, censor, weight);
+            return censoring_curve_with_order::<true>(
+                rows,
+                start,
+                stop,
+                censor,
+                weight,
+                Some(by_stop),
+            );
         }
         g = next;
         *step = g;
     }
-    CensoringCurve {
-        times,
-        surv,
-        log_scale: LOG_SCALE,
-    }
+    (
+        CensoringCurve {
+            times,
+            surv,
+            log_scale: LOG_SCALE,
+        },
+        Some(by_stop),
+    )
+}
+
+#[cfg(test)]
+fn censoring_curve<const LOG_SCALE: bool>(
+    rows: &[usize],
+    start: Option<&[f64]>,
+    stop: &[f64],
+    censor: &[bool],
+    weight: &[f64],
+) -> CensoringCurve {
+    censoring_curve_with_order::<LOG_SCALE>(rows, start, stop, censor, weight, None).0
 }
 
 fn divide_by_log2(weight: f64, denominator: f64) -> f64 {
@@ -205,15 +248,11 @@ pub fn rttright<I: SubjectId>(input: RttrightInput<'_, I>) -> SurvivalResult<Rtt
             "status must be 0 (censored) or a positive event code",
         ));
     }
-    let mut casewt = match input.weights {
-        Some(w) => {
-            validate_length(n, w.len(), "weights")?;
-            validate_finite(w, "weights")?;
-            validate_non_negative(w, "weights")?;
-            w.to_vec()
-        }
-        None => vec![1.0; n],
-    };
+    if let Some(w) = input.weights {
+        validate_length(n, w.len(), "weights")?;
+        validate_finite(w, "weights")?;
+        validate_non_negative(w, "weights")?;
+    }
     if let Some(strata) = input.strata {
         validate_length(n, strata.len(), "strata")?;
     }
@@ -235,13 +274,17 @@ pub fn rttright<I: SubjectId>(input: RttrightInput<'_, I>) -> SurvivalResult<Rtt
         }
     }
 
-    let (start, stop) = match (input.start, input.timefix) {
+    let (start, stop): (Option<Cow<'_, [f64]>>, Cow<'_, [f64]>) = match (input.start, input.timefix)
+    {
         (Some(s), true) => {
             let fixed = aeq_surv(s, Some(input.time), None)?;
-            (Some(fixed.time), fixed.time2.unwrap_or_default())
+            (
+                Some(Cow::Owned(fixed.time)),
+                Cow::Owned(fixed.time2.unwrap_or_default()),
+            )
         }
-        (None, true) => (None, aeq_surv(input.time, None, None)?.time),
-        (s, false) => (s.map(<[f64]>::to_vec), input.time.to_vec()),
+        (None, true) => (None, Cow::Owned(aeq_surv(input.time, None, None)?.time)),
+        (s, false) => (s.map(Cow::Borrowed), Cow::Borrowed(input.time)),
     };
 
     let subjects = match input.id {
@@ -252,17 +295,19 @@ pub fn rttright<I: SubjectId>(input: RttrightInput<'_, I>) -> SurvivalResult<Rtt
         }
         None => None,
     };
-    let mut last = vec![true; n];
+    let mut last_opt: Option<Vec<bool>> = None;
     if let Some((codes, n_subjects)) = &subjects {
-        let mut weight_range = vec![(f64::INFINITY, f64::NEG_INFINITY); *n_subjects];
-        for i in 0..n {
-            let (lo, hi) = weight_range[codes[i]];
-            weight_range[codes[i]] = (lo.min(casewt[i]), hi.max(casewt[i]));
-        }
-        if weight_range.iter().any(|(lo, hi)| hi - lo > 0.0) {
-            return Err(SurvivalError::invalid_input(
-                "there are subjects with multiple weights",
-            ));
+        if let Some(w) = input.weights {
+            let mut weight_range = vec![(f64::INFINITY, f64::NEG_INFINITY); *n_subjects];
+            for i in 0..n {
+                let (lo, hi) = weight_range[codes[i]];
+                weight_range[codes[i]] = (lo.min(w[i]), hi.max(w[i]));
+            }
+            if weight_range.iter().any(|(lo, hi)| hi - lo > 0.0) {
+                return Err(SurvivalError::invalid_input(
+                    "there are subjects with multiple weights",
+                ));
+            }
         }
         if let Some(s) = &start {
             let mut last_row = vec![usize::MAX; *n_subjects];
@@ -281,58 +326,106 @@ pub fn rttright<I: SubjectId>(input: RttrightInput<'_, I>) -> SurvivalResult<Rtt
                     "function not defined for delayed entry or multistate data",
                 ));
             }
-            last = vec![false; n];
+            let mut last = vec![false; n];
             for &row in &last_row {
                 last[row] = true;
             }
+            last_opt = Some(last);
         }
     }
-    let censor: Vec<bool> = (0..n).map(|i| last[i] && input.status[i] == 0).collect();
-    let has_weight: Vec<bool> = (0..n).map(|i| last[i] && input.status[i] > 0).collect();
+    let last_ref = last_opt.as_deref();
+    let in_weights = input.weights;
+    let in_status = input.status;
 
     let stratum_rows: Vec<Vec<usize>> = match input.strata {
         Some(strata) => {
-            let mut groups = BTreeMap::<usize, Vec<usize>>::new();
-            for (row, &label) in strata.iter().enumerate() {
-                groups.entry(label).or_default().push(row);
+            if n == 0 {
+                Vec::new()
+            } else {
+                let (mut lo, mut hi) = (usize::MAX, 0usize);
+                for &s in strata {
+                    lo = lo.min(s);
+                    hi = hi.max(s);
+                }
+                let span = hi - lo;
+                if span < n.saturating_mul(4).max(256) {
+                    let mut counts = vec![0usize; span + 1];
+                    for &label in strata {
+                        counts[label - lo] += 1;
+                    }
+                    let mut slot = vec![usize::MAX; span + 1];
+                    let mut groups: Vec<Vec<usize>> = Vec::new();
+                    for (idx, &c) in counts.iter().enumerate() {
+                        if c > 0 {
+                            slot[idx] = groups.len();
+                            groups.push(Vec::with_capacity(c));
+                        }
+                    }
+                    for (row, &label) in strata.iter().enumerate() {
+                        groups[slot[label - lo]].push(row);
+                    }
+                    groups
+                } else {
+                    let mut map: FxHashMap<usize, usize> =
+                        FxHashMap::with_capacity_and_hasher(n.min(4096), Default::default());
+                    let mut groups: Vec<Vec<usize>> = Vec::new();
+                    for (row, &label) in strata.iter().enumerate() {
+                        let g = *map.entry(label).or_insert_with(|| {
+                            let idx = groups.len();
+                            groups.push(Vec::new());
+                            idx
+                        });
+                        groups[g].push(row);
+                    }
+                    groups
+                }
             }
-            groups.into_values().collect()
         }
         None => vec![(0..n).collect()],
     };
     let query_times = input.times.unwrap_or_default();
     let n_columns = input.times.map_or(1, <[f64]>::len);
-    let mut weights = vec![vec![0.0; n_columns]; n];
-    let mut counted_in = vec![
-        usize::MAX;
-        subjects
-            .as_ref()
-            .filter(|_| input.renorm)
-            .map_or(0, |(_, k)| *k)
-    ];
-    for (s, rows) in stratum_rows.iter().enumerate() {
+    let renorm = input.renorm;
+    let has_times = input.times.is_some();
+    let start_ref = start.as_deref();
+    let stop_ref = stop.as_ref();
+    let subjects_ref = subjects.as_ref();
+
+    let process_stratum = |rows: &[usize]| -> SurvivalResult<Vec<(usize, Vec<f64>)>> {
         if rows.is_empty() {
-            continue;
+            return Ok(Vec::new());
         }
-        // A log ratio can remain representable even when either the stratum
-        // total overflows or the normalized case weight underflows.
-        let log_scale =
-            input.weights.is_some() && needs_exact_updates(rows, &casewt, start.is_some());
+        let log_scale = match in_weights {
+            Some(w) => needs_exact_updates(rows, w, start_ref.is_some()),
+            None => false,
+        };
         let mut total = 0.0;
         let mut exact = RiskWeight::default();
-        if input.renorm {
-            for &i in rows {
-                if let Some((codes, _)) = &subjects {
-                    if counted_in[codes[i]] == s {
+        if renorm {
+            if let Some((codes, _)) = subjects_ref {
+                let mut seen: FxHashMap<usize, ()> =
+                    FxHashMap::with_capacity_and_hasher(rows.len(), Default::default());
+                for &i in rows {
+                    if seen.insert(codes[i], ()).is_some() {
                         continue;
                     }
-                    counted_in[codes[i]] = s;
+                    let w = in_weights.map_or(1.0, |ws| ws[i]);
+                    if log_scale {
+                        exact.add(w);
+                    } else {
+                        total += w;
+                    }
                 }
-                if log_scale {
-                    exact.add(casewt[i]);
-                } else {
-                    total += casewt[i];
+            } else if let Some(ws) = in_weights {
+                for &i in rows {
+                    if log_scale {
+                        exact.add(ws[i]);
+                    } else {
+                        total += ws[i];
+                    }
                 }
+            } else {
+                total = rows.len() as f64;
             }
             total = if log_scale { exact.log2_total() } else { total };
             if (log_scale && total == f64::NEG_INFINITY) || (!log_scale && total == 0.0) {
@@ -342,20 +435,49 @@ pub fn rttright<I: SubjectId>(input: RttrightInput<'_, I>) -> SurvivalResult<Rtt
             }
         }
         if n_columns == 0 {
-            continue;
+            return Ok(rows.iter().map(|&i| (i, Vec::new())).collect());
         }
-        if !log_scale && input.renorm {
-            for &i in rows {
-                casewt[i] /= total;
+
+        let m = rows.len();
+        let l_wt: Vec<f64> = if !log_scale && renorm {
+            match in_weights {
+                Some(ws) => rows.iter().map(|&r| ws[r] / total).collect(),
+                None => vec![1.0 / total; m],
             }
-        }
-        let curve = if log_scale {
-            censoring_curve::<true>(rows, start.as_deref(), &stop, &censor, &casewt)
         } else {
-            censoring_curve::<false>(rows, start.as_deref(), &stop, &censor, &casewt)
+            match in_weights {
+                Some(ws) => rows.iter().map(|&r| ws[r]).collect(),
+                None => vec![1.0; m],
+            }
         };
-        // The ordinary path has already normalized its weights if a small
-        // censoring product triggered a retry on the log scale.
+        let wt_slice = l_wt.as_slice();
+        let l_start: Option<Vec<f64>> = start_ref.map(|s| rows.iter().map(|&r| s[r]).collect());
+        let l_stop: Vec<f64> = rows.iter().map(|&r| stop_ref[r]).collect();
+        let l_censor: Vec<bool> = match last_ref {
+            Some(last) => rows.iter().map(|&r| last[r] && in_status[r] == 0).collect(),
+            None => rows.iter().map(|&r| in_status[r] == 0).collect(),
+        };
+        let l_indices: Vec<usize> = (0..m).collect();
+
+        let (curve, by_stop) = if log_scale {
+            censoring_curve_with_order::<true>(
+                &l_indices,
+                l_start.as_deref(),
+                &l_stop,
+                &l_censor,
+                wt_slice,
+                None,
+            )
+        } else {
+            censoring_curve_with_order::<false>(
+                &l_indices,
+                l_start.as_deref(),
+                &l_stop,
+                &l_censor,
+                wt_slice,
+                None,
+            )
+        };
         let log_total = if log_scale { total } else { 0.0 };
         let adjust = |w: f64, g: f64| {
             if curve.log_scale {
@@ -364,30 +486,76 @@ pub fn rttright<I: SubjectId>(input: RttrightInput<'_, I>) -> SurvivalResult<Rtt
                 w / g
             }
         };
-        if input.times.is_none() {
-            for &i in rows {
-                if has_weight[i] {
-                    weights[i][0] = adjust(casewt[i], curve.before(stop[i]));
-                }
+        let row_has_weight = |orig: usize| match last_ref {
+            Some(last) => last[orig] && in_status[orig] > 0,
+            None => in_status[orig] > 0,
+        };
+        let gwt: Vec<f64> = if has_times {
+            query_times.iter().map(|&t| curve.before(t)).collect()
+        } else {
+            Vec::new()
+        };
+        let emit_row = |li: usize, st: f64, g_row: f64| -> (usize, Vec<f64>) {
+            let orig = rows[li];
+            let w = wt_slice[li];
+            if !has_times {
+                let val = if row_has_weight(orig) {
+                    adjust(w, g_row)
+                } else {
+                    0.0
+                };
+                return (orig, vec![val]);
             }
-            continue;
-        }
-        let gwt: Vec<f64> = query_times.iter().map(|&t| curve.before(t)).collect();
-        for &i in rows {
-            let row = &mut weights[i];
-            let w = casewt[i];
-            if has_weight[i] {
-                let g_row = curve.before(stop[i]);
-                for (value, &g_col) in row.iter_mut().zip(&gwt) {
+            let mut row_vals = vec![0.0; n_columns];
+            if row_has_weight(orig) {
+                for (value, &g_col) in row_vals.iter_mut().zip(&gwt) {
                     *value = adjust(w, g_row.max(g_col));
                 }
             } else {
-                for ((value, &t), &g_col) in row.iter_mut().zip(query_times).zip(&gwt) {
-                    if stop[i] >= t && start.as_ref().is_none_or(|s| s[i] < t) {
+                for ((value, &t), &g_col) in row_vals.iter_mut().zip(query_times).zip(&gwt) {
+                    if st >= t && l_start.as_ref().is_none_or(|s| s[li] < t) {
                         *value = adjust(w, g_col);
                     }
                 }
             }
+            (orig, row_vals)
+        };
+
+        let mut out_rows = Vec::with_capacity(m);
+        if let Some(order) = by_stop {
+            let mut ck = 0usize;
+            let ct = &curve.times;
+            for (st, _, li) in order {
+                while ck < ct.len() && ct[ck] < st {
+                    ck += 1;
+                }
+                out_rows.push(emit_row(li, st, curve.surv[ck]));
+            }
+        } else {
+            let g0 = curve.surv[0];
+            for (li, &st) in l_stop.iter().enumerate() {
+                out_rows.push(emit_row(li, st, g0));
+            }
+        }
+        Ok(out_rows)
+    };
+
+    let per_stratum: Vec<Vec<(usize, Vec<f64>)>> = if stratum_rows.len() >= 2 && n >= 4096 {
+        stratum_rows
+            .par_iter()
+            .map(|rows| process_stratum(rows))
+            .collect::<SurvivalResult<Vec<_>>>()?
+    } else {
+        stratum_rows
+            .iter()
+            .map(|rows| process_stratum(rows))
+            .collect::<SurvivalResult<Vec<_>>>()?
+    };
+
+    let mut weights = vec![Vec::new(); n];
+    for chunk in per_stratum {
+        for (orig, row_vals) in chunk {
+            weights[orig] = row_vals;
         }
     }
     Ok(RttrightResult {
@@ -402,13 +570,13 @@ pub fn rttright<I: SubjectId>(input: RttrightInput<'_, I>) -> SurvivalResult<Rtt
 #[pyo3(signature = (time, status, start=None, strata=None, weights=None, id=None, times=None, timefix=true, renorm=true))]
 pub(crate) fn rttright_py(
     py: Python<'_>,
-    time: Vec<f64>,
-    status: Vec<i32>,
-    start: Option<Vec<f64>>,
+    time: FloatVec,
+    status: IntVec,
+    start: Option<FloatVec>,
     strata: Option<Vec<usize>>,
-    weights: Option<Vec<f64>>,
+    weights: Option<FloatVec>,
     id: Option<Vec<IdValue>>,
-    times: Option<Vec<f64>>,
+    times: Option<FloatVec>,
     timefix: bool,
     renorm: bool,
 ) -> PyResult<RttrightResult> {

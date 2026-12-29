@@ -1,4 +1,3 @@
-
 #[derive(Debug, Clone)]
 #[pyclass(module = "survival._survival", from_py_object)]
 pub struct BayesianModelAveragingConfig {
@@ -63,233 +62,193 @@ pub fn bayesian_model_averaging_cox(
         ));
     }
 
-    let mut rng = match config.seed {
-        Some(s) => crate::internal::rng::Rng::with_seed(s),
-        None => crate::internal::rng::Rng::new(),
-    };
+    let config = config.clone();
 
-    let mut included = vec![true; n_covariates];
-    let mut beta = vec![0.0; n_covariates];
+    Ok(crate::bayesian::detach_gil(move || {
+        let mut rng = match config.seed {
+            Some(s) => crate::internal::rng::Rng::with_seed(s),
+            None => crate::internal::rng::Rng::new(),
+        };
 
-    let mut inclusion_counts = vec![0usize; n_covariates];
-    let mut beta_samples: Vec<Vec<f64>> = Vec::new();
-    let mut model_counts: std::collections::HashMap<Vec<bool>, usize> =
-        std::collections::HashMap::new();
+        let data = SortedCoxData::new(&time, &event, &covariates, n_covariates);
+        let n_active = data.n_active;
+        let mut eta_full = vec![0.0; n_active];
+        let mut exp_eta_full = vec![1.0; n_active];
+        let mut eta_inc = vec![0.0; n_active];
 
-    for iter in 0..config.n_iter {
-        for j in 0..n_covariates {
-            let current_loglik =
-                compute_cox_loglik(&time, &event, &beta, &included, &covariates, n_covariates);
+        let mut included = vec![true; n_covariates];
+        let mut beta = vec![0.0; n_covariates];
 
-            let mut proposed_included = included.clone();
-            proposed_included[j] = !proposed_included[j];
+        let mut inclusion_counts = vec![0usize; n_covariates];
+        let mut beta_sum = vec![0.0; n_covariates];
+        let mut beta_sq_sum = vec![0.0; n_covariates];
+        let mut model_counts: std::collections::HashMap<Vec<bool>, usize> =
+            std::collections::HashMap::new();
 
-            let proposed_loglik = compute_cox_loglik(
-                &time,
-                &event,
-                &beta,
-                &proposed_included,
-                &covariates,
-                n_covariates,
-            );
+        let log_prior_add =
+            (config.prior_inclusion_prob / (1.0 - config.prior_inclusion_prob)).ln();
+        let log_prior_drop =
+            ((1.0 - config.prior_inclusion_prob) / config.prior_inclusion_prob).ln();
 
-            let prior_ratio = if proposed_included[j] {
-                config.prior_inclusion_prob / (1.0 - config.prior_inclusion_prob)
-            } else {
-                (1.0 - config.prior_inclusion_prob) / config.prior_inclusion_prob
-            };
+        let mut current_loglik = data.loglik_from_eta_and_exp(&eta_full, &exp_eta_full);
 
-            let log_accept = proposed_loglik - current_loglik + prior_ratio.ln();
-
-            if log_accept > 0.0 || rng.f64() < log_accept.exp() {
-                included[j] = proposed_included[j];
+        for iter in 0..config.n_iter {
+            if iter > 0 && iter % 256 == 0 {
+                data.recompute_eta(&beta, &mut eta_full, &mut exp_eta_full);
+                current_loglik = data.loglik_from_eta_and_exp(&eta_full, &exp_eta_full);
             }
-        }
 
-        let active_vars: Vec<usize> = (0..n_covariates).filter(|&j| included[j]).collect();
+            // At the start of each iteration, every `!included[j]` has `beta[j] == 0.0`,
+            // so `eta_inc == eta_full` and `current_loglik` is already up to date.
+            eta_inc.copy_from_slice(&eta_full);
 
-        if !active_vars.is_empty() {
-            for &j in &active_vars {
-                let (grad, hess) = compute_gradient_hessian_single(
-                    &time,
-                    &event,
-                    &covariates,
-                    n_covariates,
-                    &beta,
-                    j,
-                );
+            for j in 0..n_covariates {
+                let proposed = !included[j];
+                let bj = beta[j];
+                let delta = if bj == 0.0 {
+                    0.0
+                } else if proposed {
+                    bj
+                } else {
+                    -bj
+                };
 
+                let proposed_loglik = if delta == 0.0 {
+                    current_loglik
+                } else {
+                    data.loglik_with_delta(&eta_inc, j, delta)
+                };
+
+                let log_prior_ratio = if proposed {
+                    log_prior_add
+                } else {
+                    log_prior_drop
+                };
+                let log_accept = proposed_loglik - current_loglik + log_prior_ratio;
+
+                if log_accept > 0.0 || rng.f64() < log_accept.exp() {
+                    included[j] = proposed;
+                    if delta != 0.0 {
+                        let x_j = data.col(j);
+                        for pos in 0..n_active {
+                            eta_inc[pos] += delta * x_j[pos];
+                        }
+                        current_loglik = proposed_loglik;
+                    }
+                }
+            }
+
+            // Update active coefficients using full `beta` (matching original semantics where
+            // newly excluded variables are zeroed after the active-variable update loop).
+            for j in 0..n_covariates {
+                if !included[j] {
+                    continue;
+                }
+                let (grad, hess) = data.grad_hess_single(&exp_eta_full, j);
                 if hess.abs() > 1e-10 {
                     let prior_var = 10.0;
                     let posterior_var = 1.0 / (hess.abs() + 1.0 / prior_var);
-                    let posterior_mean = posterior_var * (hess * beta[j] + grad);
+                    let b_j = beta[j];
+                    let posterior_mean = posterior_var * (hess * b_j + grad);
 
-                    beta[j] = posterior_mean + sample_normal(&mut rng) * posterior_var.sqrt();
+                    let new_b = posterior_mean + sample_normal(&mut rng) * posterior_var.sqrt();
+                    beta[j] = new_b;
+                    data.update_eta(&mut eta_full, &mut exp_eta_full, j, new_b - b_j);
+                }
+            }
+
+            // Zero out coefficients for excluded variables in batch, calling `exp` at most once.
+            let mut any_zeroed = false;
+            for j in 0..n_covariates {
+                if !included[j] && beta[j] != 0.0 {
+                    let old_b = beta[j];
+                    beta[j] = 0.0;
+                    let x_j = data.col(j);
+                    for pos in 0..n_active {
+                        eta_full[pos] -= old_b * x_j[pos];
+                    }
+                    any_zeroed = true;
+                }
+            }
+            if any_zeroed {
+                for pos in 0..n_active {
+                    exp_eta_full[pos] = eta_full[pos].clamp(-500.0, 500.0).exp();
+                }
+            }
+
+            current_loglik = data.loglik_from_eta_and_exp(&eta_full, &exp_eta_full);
+
+            if iter >= config.burnin {
+                for j in 0..n_covariates {
+                    if included[j] {
+                        inclusion_counts[j] += 1;
+                    }
+                    let bj = beta[j];
+                    beta_sum[j] += bj;
+                    beta_sq_sum[j] += bj * bj;
+                }
+                if let Some(cnt) = model_counts.get_mut(&included) {
+                    *cnt += 1;
+                } else {
+                    model_counts.insert(included.clone(), 1);
                 }
             }
         }
 
-        for j in 0..n_covariates {
-            if !included[j] {
-                beta[j] = 0.0;
-            }
+        let n_post = (config.n_iter - config.burnin) as f64;
+        let inv_n_post = 1.0 / n_post;
+
+        let posterior_inclusion_prob: Vec<f64> = inclusion_counts
+            .iter()
+            .map(|&c| c as f64 * inv_n_post)
+            .collect();
+
+        let posterior_mean_coef: Vec<f64> = beta_sum.iter().map(|&s| s * inv_n_post).collect();
+
+        let posterior_sd_coef: Vec<f64> = (0..n_covariates)
+            .map(|j| {
+                let mean = posterior_mean_coef[j];
+                (beta_sq_sum[j] * inv_n_post - mean * mean).max(0.0).sqrt()
+            })
+            .collect();
+
+        let total_model_counts: usize = model_counts.values().sum();
+        let inv_total_models = 1.0 / total_model_counts as f64;
+        let mut model_probs: Vec<(Vec<bool>, f64)> = model_counts
+            .iter()
+            .map(|(m, &c)| (m.clone(), c as f64 * inv_total_models))
+            .collect();
+        model_probs.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let best_model = if !model_probs.is_empty() {
+            model_probs[0].0.clone()
+        } else {
+            vec![false; n_covariates]
+        };
+
+        let best_model_indices: Vec<usize> = (0..n_covariates).filter(|&j| best_model[j]).collect();
+
+        let model_posterior_probs: Vec<f64> =
+            model_probs.iter().take(10).map(|(_, p)| *p).collect();
+
+        let prior_odds = config.prior_inclusion_prob / (1.0 - config.prior_inclusion_prob);
+        let bayes_factor_vs_null: Vec<f64> = (0..n_covariates)
+            .map(|j| {
+                let pip = posterior_inclusion_prob[j];
+                let posterior_odds = pip / (1.0 - pip + 1e-10);
+                posterior_odds / prior_odds
+            })
+            .collect();
+
+        BayesianModelAveragingResult {
+            posterior_inclusion_prob,
+            posterior_mean_coef,
+            posterior_sd_coef,
+            model_posterior_probs,
+            best_model_indices,
+            bayes_factor_vs_null,
+            n_models_visited: model_counts.len(),
+            n_vars: n_covariates,
         }
-
-        if iter >= config.burnin {
-            for j in 0..n_covariates {
-                if included[j] {
-                    inclusion_counts[j] += 1;
-                }
-            }
-            beta_samples.push(beta.clone());
-            *model_counts.entry(included.clone()).or_insert(0) += 1;
-        }
-    }
-
-    let n_post = (config.n_iter - config.burnin) as f64;
-    let posterior_inclusion_prob: Vec<f64> = inclusion_counts
-        .iter()
-        .map(|&c| c as f64 / n_post)
-        .collect();
-
-    let posterior_mean_coef: Vec<f64> = (0..n_covariates)
-        .map(|j| beta_samples.iter().map(|b| b[j]).sum::<f64>() / n_post)
-        .collect();
-
-    let posterior_sd_coef: Vec<f64> = (0..n_covariates)
-        .map(|j| {
-            let mean = posterior_mean_coef[j];
-            let var: f64 = beta_samples
-                .iter()
-                .map(|b| (b[j] - mean).powi(2))
-                .sum::<f64>()
-                / n_post;
-            var.sqrt()
-        })
-        .collect();
-
-    let total_model_counts: usize = model_counts.values().sum();
-    let mut model_probs: Vec<(Vec<bool>, f64)> = model_counts
-        .iter()
-        .map(|(m, &c)| (m.clone(), c as f64 / total_model_counts as f64))
-        .collect();
-    model_probs.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-    let best_model = if !model_probs.is_empty() {
-        model_probs[0].0.clone()
-    } else {
-        vec![false; n_covariates]
-    };
-
-    let best_model_indices: Vec<usize> = (0..n_covariates).filter(|&j| best_model[j]).collect();
-
-    let model_posterior_probs: Vec<f64> = model_probs.iter().take(10).map(|(_, p)| *p).collect();
-
-    let bayes_factor_vs_null: Vec<f64> = (0..n_covariates)
-        .map(|j| {
-            let pip = posterior_inclusion_prob[j];
-            let prior_odds = config.prior_inclusion_prob / (1.0 - config.prior_inclusion_prob);
-            let posterior_odds = pip / (1.0 - pip + 1e-10);
-            posterior_odds / prior_odds
-        })
-        .collect();
-
-    Ok(BayesianModelAveragingResult {
-        posterior_inclusion_prob,
-        posterior_mean_coef,
-        posterior_sd_coef,
-        model_posterior_probs,
-        best_model_indices,
-        bayes_factor_vs_null,
-        n_models_visited: model_counts.len(),
-        n_vars: n_covariates,
-    })
-}
-
-fn compute_cox_loglik(
-    time: &[f64],
-    event: &[i32],
-    beta: &[f64],
-    included: &[bool],
-    covariates: &[f64],
-    n_covariates: usize,
-) -> f64 {
-    let n = time.len();
-
-    let eta: Vec<f64> = (0..n)
-        .map(|i| {
-            let mut e = 0.0;
-            for j in 0..n_covariates {
-                if included[j] {
-                    e += covariates[i * n_covariates + j] * beta[j];
-                }
-            }
-            e.clamp(-500.0, 500.0)
-        })
-        .collect();
-
-    let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
-
-    let mut sorted_indices: Vec<usize> = (0..n).collect();
-    sorted_indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
-
-    let mut log_lik = 0.0;
-    let mut risk_sum = 0.0;
-
-    for &i in &sorted_indices {
-        risk_sum += exp_eta[i];
-        if event[i] == 1 && risk_sum > 0.0 {
-            log_lik += eta[i] - risk_sum.ln();
-        }
-    }
-
-    log_lik
-}
-
-fn compute_gradient_hessian_single(
-    time: &[f64],
-    event: &[i32],
-    covariates: &[f64],
-    n_covariates: usize,
-    beta: &[f64],
-    var_idx: usize,
-) -> (f64, f64) {
-    let n = time.len();
-
-    let eta: Vec<f64> = (0..n)
-        .map(|i| {
-            let mut e = 0.0;
-            for j in 0..n_covariates {
-                e += covariates[i * n_covariates + j] * beta[j];
-            }
-            e.clamp(-500.0, 500.0)
-        })
-        .collect();
-
-    let exp_eta: Vec<f64> = eta.iter().map(|&e| e.exp()).collect();
-
-    let mut sorted_indices: Vec<usize> = (0..n).collect();
-    sorted_indices.sort_by(|&a, &b| time[b].total_cmp(&time[a]));
-
-    let mut gradient = 0.0;
-    let mut hessian = 0.0;
-    let mut risk_sum = 0.0;
-    let mut weighted_x = 0.0;
-    let mut weighted_xx = 0.0;
-
-    for &i in &sorted_indices {
-        let x_j = covariates[i * n_covariates + var_idx];
-        risk_sum += exp_eta[i];
-        weighted_x += exp_eta[i] * x_j;
-        weighted_xx += exp_eta[i] * x_j * x_j;
-
-        if event[i] == 1 && risk_sum > 0.0 {
-            let x_bar = weighted_x / risk_sum;
-            let xx_bar = weighted_xx / risk_sum;
-            gradient += x_j - x_bar;
-            hessian -= xx_bar - x_bar * x_bar;
-        }
-    }
-
-    (gradient, hessian)
+    }))
 }

@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use pyo3::prelude::*;
 
 pub(crate) fn recurrent_value_error(message: impl Into<String>) -> PyErr {
@@ -127,18 +125,22 @@ pub(crate) fn validate_subject_ids_within_count(
 }
 
 pub(crate) fn unique_subject_count(subject_id: &[usize]) -> usize {
-    compact_subject_index(subject_id).len()
-}
-
-pub(crate) fn compact_subject_index(subject_id: &[usize]) -> HashMap<usize, usize> {
     let mut unique_ids = subject_id.to_vec();
     unique_ids.sort_unstable();
     unique_ids.dedup();
-    unique_ids
-        .into_iter()
-        .enumerate()
-        .map(|(idx, subject)| (subject, idx))
-        .collect()
+    unique_ids.len()
+}
+
+pub(crate) fn compact_subject_ids(subject_id: &[usize]) -> (Vec<usize>, usize) {
+    let mut unique_ids = subject_id.to_vec();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+    let n_subjects = unique_ids.len();
+    let compact: Vec<usize> = subject_id
+        .iter()
+        .map(|id| unique_ids.binary_search(id).unwrap())
+        .collect();
+    (compact, n_subjects)
 }
 
 fn validate_lengths(

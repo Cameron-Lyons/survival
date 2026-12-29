@@ -5,6 +5,177 @@ use crate::internal::numpy_utils::{FloatArray3, FloatMatrix};
 use crate::internal::validation::validate_length;
 use ndarray::{Array2, Array3};
 use pyo3::prelude::*;
+use rayon::prelude::*;
+use std::cmp::Ordering;
+
+const PARALLEL_WORK_THRESHOLD: usize = 16_384;
+const DIRECT_TABLE_LIMIT: usize = 262_144;
+const NEG_ZERO_BITS: u64 = (-0.0_f64).to_bits();
+
+/// Floyd-Rivest selection on a NaN-free, `-0.0`-free slice of `f64` using hardware FP `<`.
+fn floyd_rivest_select(slice: &mut [f64], k: usize) {
+    let mut left = 0usize;
+    let mut right = slice.len() - 1;
+    while right > left {
+        if right - left > 600 {
+            let n = (right - left + 1) as f64;
+            let i = (k - left + 1) as f64;
+            let z = n.ln();
+            let s = 0.5 * (2.0 * z / 3.0).exp();
+            let sd = 0.5 * (z * s * (n - s) / n).sqrt() * if i < n / 2.0 { -1.0 } else { 1.0 };
+            let new_left = (k as f64 - i * s / n + sd).floor().max(left as f64) as usize;
+            let new_right = (k as f64 + (n - i) * s / n + sd).floor().min(right as f64) as usize;
+            floyd_rivest_select(&mut slice[new_left..=new_right], k - new_left);
+            // Fall through to partition around slice[k].
+        } else {
+            let sub = &mut slice[left..=right];
+            sub.select_nth_unstable_by(k - left, |a, b| {
+                if a < b {
+                    Ordering::Less
+                } else if a > b {
+                    Ordering::Greater
+                } else {
+                    Ordering::Equal
+                }
+            });
+            return;
+        }
+
+        let t = slice[k];
+        let mut i = left;
+        let mut j = right;
+        slice.swap(left, k);
+        if slice[right] > t {
+            slice.swap(left, right);
+        }
+        while i < j {
+            slice.swap(i, j);
+            i += 1;
+            j -= 1;
+            while slice[i] < t {
+                i += 1;
+            }
+            while slice[j] > t {
+                j -= 1;
+            }
+        }
+        if slice[left] == t {
+            slice.swap(left, j);
+        } else {
+            j += 1;
+            slice.swap(j, right);
+        }
+        if j <= k {
+            left = j + 1;
+        }
+        if k <= j {
+            right = j.saturating_sub(1);
+        }
+    }
+}
+
+fn fast_median(values: &mut [f64], has_nan: bool, has_neg_zero: bool) -> f64 {
+    if has_nan {
+        return f64::NAN;
+    }
+    let half = values.len() / 2;
+    let even = values.len().is_multiple_of(2);
+    if has_neg_zero {
+        let (lower, middle, _) = values.select_nth_unstable_by(half, f64::total_cmp);
+        if even {
+            let lower = lower
+                .iter()
+                .copied()
+                .max_by(f64::total_cmp)
+                .expect("an even group has a lower middle value");
+            (lower + *middle) / 2.0
+        } else {
+            *middle
+        }
+    } else {
+        floyd_rivest_select(values, half);
+        let middle = values[half];
+        if even {
+            let lower = values[..half]
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            (lower + middle) / 2.0
+        } else {
+            middle
+        }
+    }
+}
+
+const MAX_SAFE_NORMAL: f64 = f64::MAX / 4.0;
+
+#[derive(Clone, Copy)]
+struct NormalAcc {
+    sum: f64,
+    correction: f64,
+    /// Bit 0: saw positive, Bit 1: saw negative, Bit 2: saw subnormal/non-finite/oversized.
+    flags: u32,
+}
+
+impl NormalAcc {
+    const ZERO: Self = Self {
+        sum: 0.0,
+        correction: 0.0,
+        flags: 0,
+    };
+
+    #[inline(always)]
+    fn push(&mut self, value: f64) {
+        let av = value.abs();
+        let bad = (av < f64::MIN_POSITIVE && av != 0.0) || av > MAX_SAFE_NORMAL || av.is_nan();
+        self.flags |=
+            u32::from(value > 0.0) | (u32::from(value < 0.0) << 1) | (u32::from(bad) << 2);
+        let next = self.sum + value;
+        let diff = if self.sum.abs() >= av {
+            (self.sum - next) + value
+        } else {
+            (value - next) + self.sum
+        };
+        self.correction += diff;
+        self.sum = next;
+    }
+
+    #[inline]
+    fn is_mixed_or_bad(&self) -> bool {
+        (self.flags & 4) != 0 || (self.flags & 3) == 3
+    }
+
+    #[inline]
+    fn finish_sum(&self, count: usize) -> Option<f64> {
+        if self.is_mixed_or_bad()
+            || count > 1 << 20
+            || !self.sum.is_finite()
+            || self.sum.abs() > MAX_SAFE_NORMAL
+        {
+            return None;
+        }
+        Some(self.sum + self.correction)
+    }
+
+    #[inline]
+    fn finish_mean(&self, count: usize) -> Option<f64> {
+        if self.is_mixed_or_bad()
+            || count <= 2
+            || count > 1 << 20
+            || !self.sum.is_finite()
+            || self.sum.abs() > MAX_SAFE_NORMAL
+            || !self.correction.is_finite()
+        {
+            return None;
+        }
+        let n = count as f64;
+        let mean = self.sum / n + self.correction / n;
+        if self.sum != 0.0 && !mean.is_normal() {
+            return None;
+        }
+        Some(mean)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AggregateFun {
@@ -31,6 +202,7 @@ impl AggregateFun {
         }
     }
 
+    #[cfg(test)]
     fn apply(self, values: &mut [f64]) -> f64 {
         if matches!(self, Self::DefaultMean | Self::Mean) {
             return r_mean(values);
@@ -38,28 +210,25 @@ impl AggregateFun {
         if self == Self::Sum {
             return r_sum(values);
         }
-        if values.iter().any(|value| value.is_nan()) {
+        let mut has_nan = false;
+        let mut has_neg_zero = false;
+        for &value in values.iter() {
+            if value.is_nan() {
+                has_nan = true;
+                break;
+            }
+            if value.to_bits() == NEG_ZERO_BITS {
+                has_neg_zero = true;
+            }
+        }
+        if has_nan {
             return f64::NAN;
         }
         match self {
             Self::DefaultMean | Self::Mean | Self::Sum => {
                 unreachable!("handled before the NaN scan")
             }
-            Self::Median => {
-                let half = values.len() / 2;
-                let even = values.len().is_multiple_of(2);
-                let (lower, middle, _) = values.select_nth_unstable_by(half, f64::total_cmp);
-                if even {
-                    let lower = lower
-                        .iter()
-                        .copied()
-                        .max_by(f64::total_cmp)
-                        .expect("an even group has a lower middle value");
-                    (lower + *middle) / 2.0
-                } else {
-                    *middle
-                }
-            }
+            Self::Median => fast_median(values, false, has_neg_zero),
             Self::Min => values.iter().copied().fold(f64::INFINITY, f64::min),
             Self::Max => values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
         }
@@ -151,33 +320,59 @@ pub struct AggregateSurvfitResult {
 }
 
 struct Grouping {
-    positions: Vec<usize>,
+    group_of: Vec<u32>,
+    counts: Vec<usize>,
+    positions: Vec<u32>,
     bounds: Vec<usize>,
+    n_data: usize,
     n_groups: usize,
     newdata: Option<AggregateGroups>,
 }
 
 impl Grouping {
-    fn new(index: Vec<usize>, n_groups: usize, newdata: Option<AggregateGroups>) -> Self {
-        let mut bounds = vec![0; n_groups + 1];
-        for &group in &index {
-            bounds[group + 1] += 1;
+    fn new(
+        n_data: usize,
+        index: Vec<u32>,
+        counts: Option<Vec<usize>>,
+        n_groups: usize,
+        newdata: Option<AggregateGroups>,
+        need_positions: bool,
+    ) -> Self {
+        let counts = counts.unwrap_or_else(|| {
+            let mut c = vec![0usize; n_groups];
+            if n_groups == 1 {
+                c[0] = n_data;
+            } else {
+                for &g in &index {
+                    c[g as usize] += 1;
+                }
+            }
+            c
+        });
+        let mut bounds = vec![0usize; n_groups + 1];
+        for g in 0..n_groups {
+            bounds[g + 1] = bounds[g] + counts[g];
         }
-        for group in 0..n_groups {
-            bounds[group + 1] += bounds[group];
-        }
-        let mut next = bounds[..n_groups].to_vec();
-        let positions = index
-            .into_iter()
-            .map(|group| {
-                let position = next[group];
-                next[group] += 1;
-                position
-            })
-            .collect();
+        let positions = if need_positions && n_groups > 1 {
+            let mut next: Vec<u32> = bounds[..n_groups].iter().map(|&b| b as u32).collect();
+            index
+                .iter()
+                .map(|&group| {
+                    let slot = &mut next[group as usize];
+                    let position = *slot;
+                    *slot += 1;
+                    position
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Self {
+            group_of: index,
+            counts,
             positions,
             bounds,
+            n_data,
             n_groups,
             newdata,
         }
@@ -200,17 +395,35 @@ fn data_margin(surv: Option<&Array2<f64>>, pstate: Option<&Array3<f64>>) -> Surv
     }
 }
 
-fn grouping(by: &[GroupingFactor], n_data: usize) -> SurvivalResult<Grouping> {
+fn grouping(
+    by: &[GroupingFactor],
+    n_data: usize,
+    need_positions: bool,
+) -> SurvivalResult<Grouping> {
     if by.is_empty() {
-        return Ok(Grouping::new(vec![0; n_data], 1, None));
+        return Ok(Grouping::new(
+            n_data,
+            Vec::new(),
+            Some(vec![n_data]),
+            1,
+            None,
+            false,
+        ));
     }
     for factor in by {
         validate_length(n_data, factor.codes.len(), "by")?;
         factor.validate_codes()?;
     }
-    let (index, labels) = group_combinations(by, n_data);
+    let (index, counts, labels) = group_combinations(by, n_data);
     if labels.len() == 1 {
-        return Ok(Grouping::new(index, 1, None));
+        return Ok(Grouping::new(
+            n_data,
+            Vec::new(),
+            Some(vec![n_data]),
+            1,
+            None,
+            false,
+        ));
     }
 
     let names: Vec<String> = if by.len() == 1 && by[0].name.is_none() {
@@ -227,51 +440,99 @@ fn grouping(by: &[GroupingFactor], n_data: usize) -> SurvivalResult<Grouping> {
             .collect()
     };
     Ok(Grouping::new(
+        n_data,
         index,
+        counts,
         labels.len(),
         Some(AggregateGroups { names, labels }),
+        need_positions,
     ))
 }
 
-fn group_combinations(by: &[GroupingFactor], n_data: usize) -> (Vec<usize>, Vec<Vec<String>>) {
-    let mut keys = vec![0usize; n_data];
+fn group_combinations(
+    by: &[GroupingFactor],
+    n_data: usize,
+) -> (Vec<u32>, Option<Vec<usize>>, Vec<Vec<String>>) {
     let mut stride = 1usize;
     for factor in by {
         let Some(next_stride) = stride.checked_mul(factor.levels.len()) else {
-            return group_combinations_by_tuple(by, n_data);
+            let (index, labels) = group_combinations_by_tuple(by, n_data);
+            return (index, None, labels);
         };
-        for (key, &code) in keys.iter_mut().zip(&factor.codes) {
-            *key += code * stride;
-        }
         stride = next_stride;
     }
-    let mut present = keys.clone();
+
+    let keys: std::borrow::Cow<'_, [usize]> = if let [factor] = by {
+        std::borrow::Cow::Borrowed(&factor.codes)
+    } else {
+        let mut keys = vec![0usize; n_data];
+        let mut s = 1usize;
+        for factor in by {
+            if s == 1 {
+                keys.copy_from_slice(&factor.codes);
+            } else {
+                for (key, &code) in keys.iter_mut().zip(&factor.codes) {
+                    *key += code * s;
+                }
+            }
+            s *= factor.levels.len();
+        }
+        std::borrow::Cow::Owned(keys)
+    };
+
+    let decode_label = |mut rest: usize| -> Vec<String> {
+        by.iter()
+            .map(|factor| {
+                let code = rest % factor.levels.len();
+                rest /= factor.levels.len();
+                factor.levels[code].clone()
+            })
+            .collect()
+    };
+
+    if stride <= n_data.max(65_536) && stride <= DIRECT_TABLE_LIMIT {
+        let mut raw_counts = vec![0usize; stride];
+        for &key in keys.iter() {
+            raw_counts[key] += 1;
+        }
+        let mut remap = vec![0u32; stride];
+        let mut counts = Vec::new();
+        let mut labels = Vec::new();
+        let mut identity = true;
+        for (key, &cnt) in raw_counts.iter().enumerate() {
+            if cnt > 0 {
+                let g = labels.len();
+                if g != key {
+                    identity = false;
+                }
+                remap[key] = g as u32;
+                counts.push(cnt);
+                labels.push(decode_label(key));
+            }
+        }
+        let index: Vec<u32> = if identity {
+            keys.iter().map(|&k| k as u32).collect()
+        } else {
+            keys.iter().map(|&key| remap[key]).collect()
+        };
+        return (index, Some(counts), labels);
+    }
+
+    let mut present = keys.to_vec();
     present.sort_unstable();
     present.dedup();
-    let index = keys
+    let index: Vec<u32> = keys
         .iter()
-        .map(|key| present.binary_search(key).expect("every key is present"))
+        .map(|key| present.binary_search(key).expect("every key is present") as u32)
         .collect();
-    let labels = present
-        .iter()
-        .map(|&key| {
-            let mut rest = key;
-            by.iter()
-                .map(|factor| {
-                    let code = rest % factor.levels.len();
-                    rest /= factor.levels.len();
-                    factor.levels[code].clone()
-                })
-                .collect()
-        })
-        .collect();
-    (index, labels)
+    let labels = present.iter().map(|&key| decode_label(key)).collect();
+    (index, None, labels)
 }
 
 fn group_combinations_by_tuple(
     by: &[GroupingFactor],
     n_data: usize,
-) -> (Vec<usize>, Vec<Vec<String>>) {
+) -> (Vec<u32>, Vec<Vec<String>>) {
     let mut order: Vec<usize> = (0..n_data).collect();
     order.sort_unstable_by(|&a, &b| {
         by.iter()
@@ -279,7 +540,7 @@ fn group_combinations_by_tuple(
             .map(|factor| factor.codes[a])
             .cmp(by.iter().rev().map(|factor| factor.codes[b]))
     });
-    let mut index = vec![0; n_data];
+    let mut index = vec![0u32; n_data];
     let mut labels = Vec::new();
     for (position, &row) in order.iter().enumerate() {
         if position == 0
@@ -293,14 +554,20 @@ fn group_combinations_by_tuple(
                     .collect(),
             );
         }
-        index[row] = labels.len() - 1;
+        index[row] = (labels.len() - 1) as u32;
     }
     (index, labels)
 }
 
 fn gather(grouping: &Grouping, column: impl Fn(usize) -> f64, scratch: &mut [f64]) {
-    for (j, &position) in grouping.positions.iter().enumerate() {
-        scratch[position] = column(j);
+    if grouping.n_groups == 1 {
+        for (j, slot) in scratch.iter_mut().enumerate() {
+            *slot = column(j);
+        }
+    } else {
+        for (j, &position) in grouping.positions.iter().enumerate() {
+            scratch[position as usize] = column(j);
+        }
     }
 }
 
@@ -322,6 +589,7 @@ fn prepare_grouping(
     surv: Option<&Array2<f64>>,
     pstate: Option<&Array3<f64>>,
     by: &[GroupingFactor],
+    need_positions: bool,
 ) -> SurvivalResult<Grouping> {
     let n_data = data_margin(surv, pstate)?;
     if n_data == 0 {
@@ -329,7 +597,7 @@ fn prepare_grouping(
             "survfit object does not have a 'data' margin",
         ));
     }
-    grouping(by, n_data)
+    grouping(by, n_data, need_positions)
 }
 
 #[derive(Clone, Copy)]
@@ -348,16 +616,39 @@ fn aggregate_curves<E>(
 ) -> Result<AggregateSurvfitResult, E> {
     let surv = surv
         .map(|surv| {
-            (0..surv.nrows())
-                .map(|t| {
-                    collapse(
-                        &grouping,
-                        &mut |values| fun(CurveComponent::Survival, values),
-                        |j| surv[[t, j]],
-                        scratch,
-                    )
-                })
-                .collect::<Result<Vec<_>, E>>()
+            let n_data = surv.ncols();
+            if let Some(slice) = surv.as_slice() {
+                (0..surv.nrows())
+                    .map(|t| {
+                        let row = &slice[t * n_data..(t + 1) * n_data];
+                        if grouping.n_groups == 1 {
+                            scratch[..n_data].copy_from_slice(row);
+                        } else {
+                            for (&v, &pos) in row.iter().zip(grouping.positions.iter()) {
+                                scratch[pos as usize] = v;
+                            }
+                        }
+                        grouping
+                            .bounds
+                            .windows(2)
+                            .map(|range| {
+                                fun(CurveComponent::Survival, &mut scratch[range[0]..range[1]])
+                            })
+                            .collect()
+                    })
+                    .collect::<Result<Vec<_>, E>>()
+            } else {
+                (0..surv.nrows())
+                    .map(|t| {
+                        collapse(
+                            &grouping,
+                            &mut |values| fun(CurveComponent::Survival, values),
+                            |j| surv[[t, j]],
+                            scratch,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, E>>()
+            }
         })
         .transpose()?;
     let pstate = pstate
@@ -408,31 +699,441 @@ fn aggregate_curves<E>(
     })
 }
 
+#[inline]
+fn median_of_scattered_groups(
+    grouping: &Grouping,
+    scratch: &mut [f64],
+    any_nan: bool,
+    any_neg_zero: bool,
+) -> Vec<f64> {
+    let n_groups = grouping.n_groups;
+    if !any_nan && !any_neg_zero {
+        (0..n_groups)
+            .map(|g| {
+                let start = grouping.bounds[g];
+                let end = grouping.bounds[g + 1];
+                fast_median(&mut scratch[start..end], false, false)
+            })
+            .collect()
+    } else {
+        (0..n_groups)
+            .map(|g| {
+                let start = grouping.bounds[g];
+                let end = grouping.bounds[g + 1];
+                let slice = &mut scratch[start..end];
+                let mut g_nan = false;
+                let mut g_neg_zero = false;
+                for &v in slice.iter() {
+                    if v.is_nan() {
+                        g_nan = true;
+                        break;
+                    }
+                    if v.to_bits() == NEG_ZERO_BITS {
+                        g_neg_zero = true;
+                    }
+                }
+                fast_median(slice, g_nan, g_neg_zero)
+            })
+            .collect()
+    }
+}
+
+#[inline]
+fn reduce_sum_or_mean(
+    grouping: &Grouping,
+    n_data: usize,
+    read: impl Fn(usize) -> f64,
+    is_mean: bool,
+    use_row_mean: bool,
+) -> Vec<f64> {
+    let finish = |acc: &NormalAcc, count: usize| {
+        if is_mean {
+            acc.finish_mean(count)
+        } else {
+            acc.finish_sum(count)
+        }
+    };
+    let fallback = |vals: &[f64]| {
+        if !is_mean {
+            r_sum(vals)
+        } else if use_row_mean {
+            r_row_mean(vals)
+        } else {
+            r_mean(vals)
+        }
+    };
+    let n_groups = grouping.n_groups;
+    if n_groups == 1 {
+        let mut acc = NormalAcc::ZERO;
+        for j in 0..n_data {
+            acc.push(read(j));
+        }
+        if let Some(val) = finish(&acc, n_data) {
+            vec![val]
+        } else {
+            let vals: Vec<f64> = (0..n_data).map(&read).collect();
+            vec![fallback(&vals)]
+        }
+    } else {
+        let mut accs = vec![NormalAcc::ZERO; n_groups];
+        for (j, &g) in grouping.group_of.iter().enumerate() {
+            accs[g as usize].push(read(j));
+        }
+        let mut out = vec![0.0; n_groups];
+        let mut needs_fallback = vec![false; n_groups];
+        let mut any_fallback = false;
+        for g in 0..n_groups {
+            if let Some(val) = finish(&accs[g], grouping.counts[g]) {
+                out[g] = val;
+            } else {
+                needs_fallback[g] = true;
+                any_fallback = true;
+            }
+        }
+        if any_fallback {
+            let mut bufs: Vec<Vec<f64>> = (0..n_groups)
+                .map(|g| {
+                    if needs_fallback[g] {
+                        Vec::with_capacity(grouping.counts[g])
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+            for (j, &g) in grouping.group_of.iter().enumerate() {
+                let gu = g as usize;
+                if needs_fallback[gu] {
+                    bufs[gu].push(read(j));
+                }
+            }
+            for g in 0..n_groups {
+                if needs_fallback[g] {
+                    out[g] = if is_mean {
+                        r_mean(&bufs[g])
+                    } else {
+                        r_sum(&bufs[g])
+                    };
+                }
+            }
+        }
+        out
+    }
+}
+
+#[inline]
+fn reduce_minmax(
+    grouping: &Grouping,
+    n_data: usize,
+    read: impl Fn(usize) -> f64,
+    is_max: bool,
+) -> Vec<f64> {
+    let init = if is_max {
+        f64::NEG_INFINITY
+    } else {
+        f64::INFINITY
+    };
+    let step = |a: f64, b: f64| if is_max { a.max(b) } else { a.min(b) };
+    let n_groups = grouping.n_groups;
+    if n_groups == 1 {
+        let mut best = init;
+        for j in 0..n_data {
+            let v = read(j);
+            if v.is_nan() {
+                return vec![f64::NAN];
+            }
+            best = step(best, v);
+        }
+        vec![best]
+    } else {
+        let mut best = vec![init; n_groups];
+        let mut has_nan = vec![false; n_groups];
+        for (j, &g) in grouping.group_of.iter().enumerate() {
+            let v = read(j);
+            let gu = g as usize;
+            if v.is_nan() {
+                has_nan[gu] = true;
+            } else {
+                best[gu] = step(best[gu], v);
+            }
+        }
+        for g in 0..n_groups {
+            if has_nan[g] {
+                best[g] = f64::NAN;
+            }
+        }
+        best
+    }
+}
+
+#[inline]
+fn reduce_row_builtin(
+    grouping: &Grouping,
+    fun: AggregateFun,
+    use_row_mean: bool,
+    n_data: usize,
+    read: impl Fn(usize) -> f64,
+    scratch: &mut Vec<f64>,
+) -> Vec<f64> {
+    let n_groups = grouping.n_groups;
+    match fun {
+        AggregateFun::Median => {
+            if scratch.len() < n_data {
+                scratch.resize(n_data, 0.0);
+            }
+            if n_groups == 1 {
+                let mut has_nan = false;
+                let mut has_neg_zero = false;
+                for (j, slot) in scratch.iter_mut().enumerate().take(n_data) {
+                    let v = read(j);
+                    if v.is_nan() {
+                        has_nan = true;
+                        break;
+                    }
+                    if v.to_bits() == NEG_ZERO_BITS {
+                        has_neg_zero = true;
+                    }
+                    *slot = v;
+                }
+                vec![fast_median(&mut scratch[..n_data], has_nan, has_neg_zero)]
+            } else {
+                let mut any_nan = false;
+                let mut any_neg_zero = false;
+                for (j, &pos) in grouping.positions.iter().enumerate() {
+                    let v = read(j);
+                    scratch[pos as usize] = v;
+                    if v.is_nan() {
+                        any_nan = true;
+                    } else if v.to_bits() == NEG_ZERO_BITS {
+                        any_neg_zero = true;
+                    }
+                }
+                median_of_scattered_groups(grouping, scratch, any_nan, any_neg_zero)
+            }
+        }
+        AggregateFun::Sum => reduce_sum_or_mean(grouping, n_data, read, false, false),
+        AggregateFun::DefaultMean | AggregateFun::Mean => {
+            reduce_sum_or_mean(grouping, n_data, read, true, use_row_mean)
+        }
+        AggregateFun::Min => reduce_minmax(grouping, n_data, read, false),
+        AggregateFun::Max => reduce_minmax(grouping, n_data, read, true),
+    }
+}
+
 pub fn aggregate_survfit(
     surv: Option<&Array2<f64>>,
     pstate: Option<&Array3<f64>>,
     by: &[GroupingFactor],
     fun: AggregateFun,
 ) -> SurvivalResult<AggregateSurvfitResult> {
-    let grouping = prepare_grouping(surv, pstate, by)?;
-    let use_row_mean = fun == AggregateFun::DefaultMean && grouping.n_groups == 1;
-    let mut scratch = vec![0.0; grouping.positions.len()];
-    aggregate_curves(
-        surv,
-        pstate,
-        grouping,
-        &mut scratch,
-        &mut |component, values| {
-            Ok(
-                if use_row_mean && matches!(component, CurveComponent::Survival) {
-                    r_row_mean(values)
-                } else {
-                    fun.apply(values)
-                },
-            )
-        },
-        false,
-    )
+    let need_positions = fun == AggregateFun::Median;
+    let grouping = prepare_grouping(surv, pstate, by, need_positions)?;
+    let n_data = grouping.n_data;
+    let n_groups = grouping.n_groups;
+    let use_row_mean = fun == AggregateFun::DefaultMean && n_groups == 1;
+    let init_scratch = || {
+        if need_positions {
+            vec![0.0; n_data]
+        } else {
+            Vec::new()
+        }
+    };
+
+    let surv_out = surv.map(|surv| {
+        let n_time = surv.nrows();
+        let contiguous = surv.as_slice();
+        let run_row = |t: usize, scratch: &mut Vec<f64>| {
+            if let Some(slice) = contiguous {
+                let row = &slice[t * n_data..(t + 1) * n_data];
+                if fun == AggregateFun::Median && n_groups == 1 {
+                    if scratch.len() < n_data {
+                        scratch.resize(n_data, 0.0);
+                    }
+                    let mut has_neg_zero = false;
+                    for &v in row {
+                        if v.is_nan() {
+                            return vec![f64::NAN];
+                        }
+                        if v.to_bits() == NEG_ZERO_BITS {
+                            has_neg_zero = true;
+                        }
+                    }
+                    scratch[..n_data].copy_from_slice(row);
+                    return vec![fast_median(&mut scratch[..n_data], false, has_neg_zero)];
+                }
+                reduce_row_builtin(&grouping, fun, use_row_mean, n_data, |j| row[j], scratch)
+            } else {
+                reduce_row_builtin(
+                    &grouping,
+                    fun,
+                    use_row_mean,
+                    n_data,
+                    |j| surv[[t, j]],
+                    scratch,
+                )
+            }
+        };
+        if n_time > 1
+            && n_time * n_data >= PARALLEL_WORK_THRESHOLD
+            && rayon::current_num_threads() > 1
+        {
+            (0..n_time)
+                .into_par_iter()
+                .map_init(init_scratch, |scratch, t| run_row(t, scratch))
+                .collect()
+        } else {
+            let mut scratch = init_scratch();
+            (0..n_time).map(|t| run_row(t, &mut scratch)).collect()
+        }
+    });
+
+    let pstate_out = pstate.map(|pstate| {
+        let (n_time, _, n_state) = pstate.dim();
+        if n_time == 0 {
+            return Vec::new();
+        }
+        let contiguous = pstate.as_slice();
+        // Fast fused single-pass deinterleave + scatter for contiguous C-order pstate median.
+        if fun == AggregateFun::Median
+            && (2..=8).contains(&n_state)
+            && let Some(slice) = contiguous
+            && n_time * n_data * n_state >= PARALLEL_WORK_THRESHOLD
+            && rayon::current_num_threads() > 1
+        {
+            let stride_t = n_data * n_state;
+            let positions = &grouping.positions;
+            return (0..n_time)
+                .into_par_iter()
+                .map_init(
+                    || vec![0.0_f64; n_state * n_data],
+                    |buf, t| {
+                        let t_slice = &slice[t * stride_t..(t + 1) * stride_t];
+                        let mut any_nan = [false; 8];
+                        let mut any_neg_zero = [false; 8];
+                        if n_groups == 1 {
+                            for (j, chunk) in t_slice.chunks_exact(n_state).enumerate() {
+                                for s in 0..n_state {
+                                    let v = chunk[s];
+                                    buf[s * n_data + j] = v;
+                                    if v.is_nan() {
+                                        any_nan[s] = true;
+                                    } else if v.to_bits() == NEG_ZERO_BITS {
+                                        any_neg_zero[s] = true;
+                                    }
+                                }
+                            }
+                        } else if n_state == 3 {
+                            let (b0, rest) = buf.split_at_mut(n_data);
+                            let (b1, b2) = rest.split_at_mut(n_data);
+                            let b2 = &mut b2[..n_data];
+                            for (chunk, &pos) in t_slice.chunks_exact(3).zip(positions.iter()) {
+                                let p = pos as usize;
+                                for (s, (&v, dst)) in chunk
+                                    .iter()
+                                    .zip([&mut b0[p], &mut b1[p], &mut b2[p]])
+                                    .enumerate()
+                                {
+                                    *dst = v;
+                                    if v.is_nan() {
+                                        any_nan[s] = true;
+                                    } else if v.to_bits() == NEG_ZERO_BITS {
+                                        any_neg_zero[s] = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (chunk, &pos) in t_slice.chunks_exact(n_state).zip(positions.iter())
+                            {
+                                let p = pos as usize;
+                                for s in 0..n_state {
+                                    let v = chunk[s];
+                                    buf[s * n_data + p] = v;
+                                    if v.is_nan() {
+                                        any_nan[s] = true;
+                                    } else if v.to_bits() == NEG_ZERO_BITS {
+                                        any_neg_zero[s] = true;
+                                    }
+                                }
+                            }
+                        }
+                        let mut time_row = vec![vec![0.0; n_state]; n_groups];
+                        for s in 0..n_state {
+                            let s_buf = &mut buf[s * n_data..(s + 1) * n_data];
+                            let vals = if n_groups == 1 {
+                                vec![fast_median(s_buf, any_nan[s], any_neg_zero[s])]
+                            } else {
+                                median_of_scattered_groups(
+                                    &grouping,
+                                    s_buf,
+                                    any_nan[s],
+                                    any_neg_zero[s],
+                                )
+                            };
+                            for (group, val) in time_row.iter_mut().zip(vals) {
+                                group[s] = val;
+                            }
+                        }
+                        time_row
+                    },
+                )
+                .collect();
+        }
+
+        let run_cell = |t: usize, s: usize, scratch: &mut Vec<f64>| {
+            if let Some(slice) = contiguous {
+                let base = t * n_data * n_state + s;
+                reduce_row_builtin(
+                    &grouping,
+                    fun,
+                    false,
+                    n_data,
+                    |j| slice[base + j * n_state],
+                    scratch,
+                )
+            } else {
+                reduce_row_builtin(
+                    &grouping,
+                    fun,
+                    false,
+                    n_data,
+                    |j| pstate[[t, j, s]],
+                    scratch,
+                )
+            }
+        };
+        let total_cells = n_time * n_state;
+        let cells: Vec<Vec<f64>> = if total_cells > 1
+            && total_cells * n_data >= PARALLEL_WORK_THRESHOLD
+            && rayon::current_num_threads() > 1
+        {
+            (0..total_cells)
+                .into_par_iter()
+                .map_init(init_scratch, |scratch, cell| {
+                    run_cell(cell / n_state, cell % n_state, scratch)
+                })
+                .collect()
+        } else {
+            let mut scratch = init_scratch();
+            (0..total_cells)
+                .map(|cell| run_cell(cell / n_state, cell % n_state, &mut scratch))
+                .collect()
+        };
+        let mut result: Vec<_> = (0..n_time)
+            .map(|_| vec![vec![0.0; n_state]; n_groups])
+            .collect();
+        for (cell, values) in cells.into_iter().enumerate() {
+            let (t, s) = (cell / n_state, cell % n_state);
+            for (group, value) in result[t].iter_mut().zip(values) {
+                group[s] = value;
+            }
+        }
+        result
+    });
+
+    Ok(AggregateSurvfitResult {
+        surv: surv_out,
+        pstate: pstate_out,
+        newdata: grouping.newdata,
+    })
 }
 
 pub fn aggregate_survfit_with(
@@ -441,8 +1142,8 @@ pub fn aggregate_survfit_with(
     by: &[GroupingFactor],
     mut fun: impl FnMut(&[f64]) -> SurvivalResult<f64>,
 ) -> SurvivalResult<AggregateSurvfitResult> {
-    let grouping = prepare_grouping(surv, pstate, by)?;
-    let mut scratch = vec![0.0; grouping.positions.len()];
+    let grouping = prepare_grouping(surv, pstate, by, true)?;
+    let mut scratch = vec![0.0; grouping.n_data];
     collapse(
         &grouping,
         &mut |values| fun(values),
@@ -501,8 +1202,8 @@ pub(crate) fn aggregate_survfit_py(
             "FUN must be a supported name or a callable",
         ));
     }
-    let grouping = prepare_grouping(surv.as_ref(), pstate.as_ref(), &by)?;
-    let mut scratch = vec![0.0; grouping.positions.len()];
+    let grouping = prepare_grouping(surv.as_ref(), pstate.as_ref(), &by, true)?;
+    let mut scratch = vec![0.0; grouping.n_data];
     gather(&grouping, |j| (j + 1) as f64, &mut scratch);
     let checked = grouping
         .bounds

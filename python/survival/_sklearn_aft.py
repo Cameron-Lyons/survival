@@ -119,7 +119,7 @@ class AFTEstimator(SurvivalScoreMixin, BaseEstimator, RegressorMixin):
         X_with_intercept = np.column_stack([np.ones(n), X])
 
         self.model_ = _surv.survreg_fit(
-            _surv.SurvregData(time.tolist(), status.tolist(), X_with_intercept.tolist()),
+            _surv.SurvregData(time, status, X_with_intercept),
             _surv.SurvregDistribution(self.distribution),
             control=_surv.SurvregControl(iter_max=self.max_iter, rel_tolerance=self.tol),
         )
@@ -133,9 +133,9 @@ class AFTEstimator(SurvivalScoreMixin, BaseEstimator, RegressorMixin):
         self.is_fitted_ = True
         return self
 
-    def _design(self, X: ArrayLike) -> list[list[float]]:
+    def _design(self, X: ArrayLike) -> NDArray[np.float64]:
         X_array = _check_prediction_input(self, X)
-        return np.column_stack([np.ones(X_array.shape[0]), X_array]).tolist()
+        return np.column_stack([np.ones(X_array.shape[0]), X_array])
 
     def predict(self, X: ArrayLike) -> NDArray[np.float64]:
         """Predict the expected response (R's ``predict(type = "response")``).
